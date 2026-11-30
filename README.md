@@ -269,3 +269,11 @@ Regressions to check on iPhone: repeatedly double-tap and use the heart button, 
 The single-item Return icon now slides the current photo out and advances within the open viewer. The Photos/app review state changes only after the 0.22-second slide completes. A captured next asset ID preserves the intended neighbor as the collection reorders; at the last item it uses the previous item. With no remaining items, the viewer shows a completion message and Done stays available. It no longer closes the viewer automatically. Applies to Kept and Recently Removed; album membership and Favorites remain unchanged.
 
 Validate first/middle/last/only-item return, repeated returns, mixed photos/videos, opening from the middle of a large collection, and cancellation/permission changes while browsing. Confirm each restored item appears in All Photos after closing, item counts update, and no wrong-photo jump occurs. Reduce Motion skips the slide. Compilation/animation testing remains an Xcode/device step.
+
+## Return confirmation preference and Settings tab
+
+The floating bottom bar now contains Swipe and Settings. Settings → Confirmations → Return to Swipe Queue controls a persistent AppStorage preference that defaults to enabled.
+
+Single-item Return, selected-item Return, and Return All show a count-aware confirmation sheet while enabled. “Don’t show next time” is saved only when the user confirms; cancelling or swiping the sheet away leaves items and the preference unchanged. After opting out, returns execute directly. Turning the Settings toggle back on restores the prompt. The photo viewer captures the confirmed item ID and waits until the sheet has dismissed before starting its existing slide-to-next animation. The setting never disables deletion confirmations or favorite protection.
+
+Validate defaults on a fresh install, repeated confirmation, Cancel (with the opt-out switch on), confirm-and-opt-out, relaunch persistence, re-enable in Settings, all three Return paths, and multi-item counts. Verify returning in the viewer still animates to the next/previous item and handles an empty collection. Check the compact tab bar and large text. iOS compilation, AppStorage propagation across sheets, and modal/animation timing require Xcode/device validation.

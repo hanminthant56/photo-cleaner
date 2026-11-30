@@ -17,6 +17,15 @@ private enum LibrarySection: String, CaseIterable, Hashable {
     }
 }
 
+private enum AppTab: String, CaseIterable, Hashable {
+    case swipe = "Swipe", settings = "Settings"
+    var symbol: String { self == .swipe ? "hand.draw.fill" : "gearshape" }
+}
+
+private enum AppPreferences {
+    static let confirmQueueReturn = "PhotoCleaner.confirmQueueReturn.v1"
+}
+
 @MainActor
 private final class PhotoLibrary: ObservableObject {
     @Published var assets: [PHAsset] = []
@@ -326,6 +335,8 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var section: LibrarySection = .all
+    @State private var appTab: AppTab = .swipe
+    @AppStorage(AppPreferences.confirmQueueReturn) private var askBeforeQueueReturn = true
     @State private var offset: CGSize = .zero
     @State private var isDismissing = false
     @State private var playing: MediaSelection?
@@ -374,7 +385,7 @@ struct ContentView: View {
                 }
         }
         .preferredColorScheme(.dark)
-        .background(ShakeUndoReceiver(enabled: section == .all && inspected == nil && albumTarget == nil && playing == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
+        .background(ShakeUndoReceiver(enabled: appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && playing == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
             undoPreviousAction()
         })
     }
@@ -382,7 +393,9 @@ struct ContentView: View {
     private var mainContent: some View {
         VStack(spacing: 12) {
             header
-            if library.hasAccess {
+            if appTab == .settings {
+                settingsContent
+            } else if library.hasAccess {
                 if library.authorization == .limited { limitedAccessNotice }
                 if section == .all { swipeArea }
                 else { collection(for: section) }
@@ -394,7 +407,7 @@ struct ContentView: View {
         .padding(.top, 12)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .foregroundStyle(.white)
-        .safeAreaInset(edge: .bottom) { swipeTab.padding(.vertical, 8) }
+        .safeAreaInset(edge: .bottom) { appTabBar.padding(.vertical, 8) }
         .preferredColorScheme(.dark)
         .overlay(alignment: .top) {
             if let albumNotice {
@@ -445,9 +458,9 @@ struct ContentView: View {
 
     private var header: some View {
         HStack {
-            TabPageTitle(title: "Swipe")
+            TabPageTitle(title: appTab.rawValue)
             Spacer()
-            collectionMenu
+            if appTab == .swipe { collectionMenu }
         }
         .padding(.horizontal, 8)
     }
@@ -757,15 +770,41 @@ struct ContentView: View {
         .id(destination)
     }
 
-    private var swipeTab: some View {
-        Button { switchSection(.all) } label: {
-            Label("Swipe", systemImage: "hand.draw.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .padding(.horizontal, 22).frame(height: 48)
+    private var appTabBar: some View {
+        HStack(spacing: 4) {
+            ForEach(AppTab.allCases, id: \.self) { tab in
+                Button {
+                    guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing else { return }
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        appTab = tab
+                        if tab == .swipe { section = .all; offset = .zero }
+                    }
+                } label: {
+                    Label(tab.rawValue, systemImage: tab.symbol)
+                        .font(.system(size: 13, weight: .semibold))
+                        .padding(.horizontal, 16).frame(height: 44)
+                        .background(appTab == tab ? Color.mint.opacity(0.12) : .clear, in: Capsule())
+                        .foregroundStyle(appTab == tab ? Color.mint : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(appTab == tab ? .isSelected : [])
+            }
         }
-        .buttonStyle(.plain).foregroundStyle(.mint)
+        .padding(4)
         .modifier(FloatingTabGlass())
-        .accessibilityAddTraits(.isSelected)
+    }
+
+    private var settingsContent: some View {
+        Form {
+            Section {
+                Toggle("Return to Swipe Queue", isOn: $askBeforeQueueReturn)
+            } header: { Text("Confirmations") }
+              footer: { Text("Ask before returning an item, a selection, or all kept items to the swipe queue. Turn this on to restore confirmations after choosing Don’t show next time.") }
+        }
+        .scrollContentBackground(.hidden)
+        .tint(.mint)
     }
 
     private func toggleFavorite(_ asset: PHAsset) {
@@ -882,7 +921,9 @@ private struct CollectionBrowser: View {
     @State private var dragLocation: CGPoint?
     @GestureState private var selectionTouchActive = false
     @State private var deletion: DeletionRequest?
-    @State private var returnAll: [PHAsset]?
+    @State private var queueReturn: QueueReturnRequest?
+    @State private var confirmedReturn: QueueReturnRequest?
+    @AppStorage(AppPreferences.confirmQueueReturn) private var askBeforeQueueReturn = true
     @State private var isDeleting = false
     @State private var errorMessage: String?
     @State private var albumSelection: AlbumSelection?
@@ -975,18 +1016,16 @@ private struct CollectionBrowser: View {
             Button("OK", role: .cancel) { sharing.error = nil }
         } message: { Text(sharing.error ?? "Please try again.") }
         .overlay { if sharing.isPreparing { ProgressView("Preparing to share…").padding(20).background(.regularMaterial, in: Capsule()) } }
-        .confirmationDialog("Return all kept items?", isPresented: Binding(
-            get: { returnAll != nil }, set: { if !$0 { returnAll = nil } }
-        ), titleVisibility: .visible, presenting: returnAll) { assets in
-            Button("Return All to Swipe Queue") {
-                library.restore(assets)
-                selected.removeAll()
-                endSelectionDrag()
-                returnAll = nil
+        .sheet(item: $queueReturn, onDismiss: {
+            if let request = confirmedReturn {
+                confirmedReturn = nil
+                performQueueReturn(request.assets)
             }
-            Button("Cancel", role: .cancel) { returnAll = nil }
-        } message: { assets in
-            Text("All \(assets.count) kept items will return to the swipe queue. Your Apple Photos albums and favorites stay unchanged.")
+        }) { request in
+            QueueReturnConfirmation(count: request.assets.count) {
+                confirmedReturn = request
+                queueReturn = nil
+            }
         }
         .confirmationDialog("Delete from Apple Photos?", isPresented: Binding(
             get: { deletion != nil },
@@ -1040,7 +1079,7 @@ private struct CollectionBrowser: View {
                 }
                 Spacer()
                 if section == .kept && selected.isEmpty && !items.isEmpty {
-                    Button { returnAll = items } label: {
+                    Button { requestQueueReturn(items) } label: {
                         Label("Return All to Swipe Queue", systemImage: "arrow.uturn.backward")
                     }
                     .font(.subheadline.weight(.semibold)).tint(.mint)
@@ -1162,8 +1201,7 @@ private struct CollectionBrowser: View {
             Text("\(selected.count) selected").font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 8) {
                 Button {
-                    library.restore(chosen)
-                    selected.removeAll()
+                    requestQueueReturn(chosen)
                 } label: {
                     Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
                 }.accessibilityLabel("Return selected items to Swipe Queue")
@@ -1188,6 +1226,18 @@ private struct CollectionBrowser: View {
             .modifier(FloatingTabGlass())
         }
         .padding(.vertical, 8)
+    }
+
+    private func requestQueueReturn(_ assets: [PHAsset]) {
+        guard !assets.isEmpty, !isDeleting, !sharing.isPreparing else { return }
+        if askBeforeQueueReturn { queueReturn = QueueReturnRequest(assets: assets) }
+        else { performQueueReturn(assets) }
+    }
+
+    private func performQueueReturn(_ assets: [PHAsset]) {
+        library.restore(assets)
+        selected.subtract(assets.map(\.localIdentifier))
+        endSelectionDrag()
     }
 
     private func reloadItems() {
@@ -1691,6 +1741,9 @@ private struct CollectionDetail: View {
     @State private var confirmation: MediaSelection?
     @State private var isDeleting = false
     @State private var isRestoring = false
+    @State private var queueReturn: QueueReturnRequest?
+    @State private var confirmedReturn: QueueReturnRequest?
+    @AppStorage(AppPreferences.confirmQueueReturn) private var askBeforeQueueReturn = true
     @State private var isUpdatingMedia = false
     @State private var memberships: [PHAssetCollection] = []
     @State private var choosingMembership = false
@@ -1818,6 +1871,18 @@ private struct CollectionDetail: View {
 
     var body: some View {
         detailContent
+        .sheet(item: $queueReturn, onDismiss: {
+            if let request = confirmedReturn {
+                confirmedReturn = nil
+                guard request.assets.first?.localIdentifier == currentID else { return }
+                restoreCurrentAndAdvance()
+            }
+        }) { request in
+            QueueReturnConfirmation(count: request.assets.count) {
+                confirmedReturn = request
+                queueReturn = nil
+            }
+        }
         .sheet(item: $albumSelection, onDismiss: { updateMemberships() }) { AlbumPicker(library: library, assets: $0.assets) }
         .sheet(item: $sharing.payload, onDismiss: { sharing.cleanUp() }) { payload in
             SystemMediaShare(urls: payload.urls) { sharing.payload = nil }
@@ -1871,7 +1936,7 @@ private struct CollectionDetail: View {
             if let current {
                 HStack(spacing: 4) {
                     Button {
-                        restoreCurrentAndAdvance()
+                        requestCurrentReturn()
                     } label: {
                         Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
                     }.accessibilityLabel("Return to Swipe Queue")
@@ -1909,6 +1974,12 @@ private struct CollectionDetail: View {
                 .frame(maxWidth: section == .kept ? 380 : 180)
             }
         }.padding(.horizontal, 20)
+    }
+
+    private func requestCurrentReturn() {
+        guard let current, !isRestoring, !isDeleting, !isUpdatingMedia, !sharing.isPreparing else { return }
+        if askBeforeQueueReturn { queueReturn = QueueReturnRequest(assets: [current]) }
+        else { restoreCurrentAndAdvance() }
     }
 
     private func restoreCurrentAndAdvance() {
@@ -2185,6 +2256,46 @@ private struct CollectionDetail: View {
             } catch { deletionError = error.localizedDescription }
             isDeleting = false
         }
+    }
+}
+
+private struct QueueReturnRequest: Identifiable {
+    let id = UUID()
+    let assets: [PHAsset]
+}
+
+private struct QueueReturnConfirmation: View {
+    let count: Int
+    let onConfirm: () -> Void
+    @AppStorage(AppPreferences.confirmQueueReturn) private var askBeforeQueueReturn = true
+    @Environment(\.dismiss) private var dismiss
+    @State private var dontShowNextTime = false
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 20) {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.system(size: 28, weight: .medium)).foregroundStyle(.mint)
+                Text(count == 1 ? "Return to Swipe Queue?" : "Return \(count) items to Swipe Queue?")
+                    .font(.title3.weight(.semibold)).multilineTextAlignment(.center)
+                Text("You can review \(count == 1 ? "this item" : "these items") again. Albums, Favorites, and originals in Apple Photos stay unchanged.")
+                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Toggle("Don’t show next time", isOn: $dontShowNextTime)
+                    .font(.subheadline).tint(.mint)
+                Button {
+                    if dontShowNextTime { askBeforeQueueReturn = false }
+                    onConfirm()
+                } label: {
+                    Text("Return to Swipe Queue").font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity).padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent).tint(.mint).foregroundStyle(.black)
+                Button("Cancel", role: .cancel) { dismiss() }.font(.subheadline)
+            }.padding(24)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .preferredColorScheme(.dark)
     }
 }
 

@@ -22,6 +22,7 @@ private final class PhotoLibrary: ObservableObject {
     @Published var assets: [PHAsset] = []
     @Published private(set) var reviewRevision = 0
     @Published var decisions: [String: String]
+    @Published private(set) var favoriteStates: [String: Bool] = [:]
     @Published private(set) var decisionDates: [String: Double]
     @Published var authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published private(set) var pending: [PHAsset] = []
@@ -75,7 +76,12 @@ private final class PhotoLibrary: ObservableObject {
         refresh()
     }
 
-    func refresh() {
+    func isFavorite(_ asset: PHAsset) -> Bool {
+        favoriteStates[asset.localIdentifier] ?? asset.isFavorite
+    }
+
+    func refresh(synchronizeFavorites: Bool = false) {
+        if synchronizeFavorites { favoriteStates.removeAll() }
         authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard hasAccess else { assets = []; pending = []; kept = []; removed = []; reviewRevision += 1; return }
         let options = PHFetchOptions()
@@ -125,7 +131,7 @@ private final class PhotoLibrary: ObservableObject {
         var candidates: [PHAsset] = []
         fetched.enumerateObjects { asset, _, _ in candidates.append(asset) }
         guard !candidates.isEmpty else { return }
-        guard !candidates.contains(where: { $0.isFavorite }) else {
+        guard !candidates.contains(where: { isFavorite($0) }) else {
             throw NSError(domain: "PhotoCleaner", code: 2, userInfo: [NSLocalizedDescriptionKey: "Favorites are protected. Remove the heart in Apple Photos before deleting these items. Nothing in this selection was deleted."])
         }
         try await PHPhotoLibrary.shared().performChanges {
@@ -146,11 +152,14 @@ private final class PhotoLibrary: ObservableObject {
         guard let current, current.canPerform(.properties) else {
             throw NSError(domain: "PhotoCleaner", code: 1, userInfo: [NSLocalizedDescriptionKey: "This item’s favorite status can’t be changed. Check Photos access in Settings."])
         }
-        let wasFavorite = current.isFavorite
+        let wasFavorite = isFavorite(current)
         let favorite = !wasFavorite
         try await PHPhotoLibrary.shared().performChanges {
             PHAssetChangeRequest(for: current).isFavorite = favorite
         }
+        // PHAsset snapshots can lag behind a completed write. Publish the
+        // confirmed target state so feedback, icons, and the next toggle agree.
+        favoriteStates[current.localIdentifier] = favorite
         lastAction = .favorite(id: current.localIdentifier, wasFavorite: wasFavorite)
         refresh()
         return favorite
@@ -181,10 +190,10 @@ private final class PhotoLibrary: ObservableObject {
     }
 
     func add(_ asset: PHAsset, to album: PHAssetCollection) async throws {
-        try await add([asset], to: album, recordReviewUndo: true)
+        _ = try await add([asset], to: album, recordReviewUndo: true)
     }
 
-    func add(_ assets: [PHAsset], to album: PHAssetCollection, recordReviewUndo: Bool = false) async throws {
+    func add(_ assets: [PHAsset], to album: PHAssetCollection, recordReviewUndo: Bool = false) async throws -> Int {
         guard album.canPerform(.addContent) else {
             throw NSError(domain: "PhotoCleaner", code: 3, userInfo: [NSLocalizedDescriptionKey: "This album can’t be edited. Choose another album."])
         }
@@ -202,6 +211,7 @@ private final class PhotoLibrary: ObservableObject {
         } else { lastAction = nil }
         rememberAlbum(album.localIdentifier)
         refresh()
+        return missing.count
     }
 
     func createAlbum(named name: String, adding asset: PHAsset) async throws {
@@ -277,6 +287,7 @@ private final class PhotoLibrary: ObservableObject {
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest(for: asset).isFavorite = wasFavorite
             }
+            favoriteStates[id] = wasFavorite
             lastAction = nil
             refresh()
         }
@@ -399,7 +410,7 @@ struct ContentView: View {
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
             albumNotice = nil
         }
-        .task { library.refresh() }
+        .task { library.refresh(synchronizeFavorites: true) }
         .onChange(of: library.pending.first?.localIdentifier) { _, _ in cardZoom = PhotoZoom() }
         .onChange(of: cardPinching) { _, active in
             guard !active else { return }
@@ -409,7 +420,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active && !isDismissing { library.refresh() }
+            if phase == .active && !isDismissing && !isUpdatingFavorite && !isUndoing { library.refresh(synchronizeFavorites: true) }
         }
         .alert("Couldn’t update photo", isPresented: Binding(
             get: { photoActionError != nil }, set: { if !$0 { photoActionError = nil } }
@@ -544,7 +555,7 @@ struct ContentView: View {
         let front = depth == 0
         let scale: CGFloat = front ? 1 : 1 - CGFloat(depth) * 0.035 + progress * 0.035
         let lift: CGFloat = front ? 0 : CGFloat(depth) * 10 - progress * 10
-        return MediaCard(asset: asset, size: size, zoom: front ? cardZoom : PhotoZoom()) { playing = MediaSelection(asset: asset) }
+        return MediaCard(asset: asset, size: size, zoom: front ? cardZoom : PhotoZoom(), favorite: library.isFavorite(asset)) { playing = MediaSelection(asset: asset) }
             .overlay(alignment: removing ? .topTrailing : .topLeading) {
                 if front && abs(offset.width) >= abs(offset.height) {
                     decisionBadge.opacity(Double(progress)).padding(20).allowsHitTesting(false)
@@ -616,7 +627,7 @@ struct ContentView: View {
             }
             .accessibilityAction(named: Text("Reset zoom")) { withAnimation { cardZoom = PhotoZoom() } }
             .simultaneousGesture(TapGesture(count: 2).onEnded { toggleFavorite(asset) })
-            .accessibilityAction(named: Text(asset.isFavorite ? "Remove from Favorites" : "Add to Favorites")) { toggleFavorite(asset) }
+            .accessibilityAction(named: Text(library.isFavorite(asset) ? "Remove from Favorites" : "Add to Favorites")) { toggleFavorite(asset) }
             .accessibilityAction(named: Text("Add to album")) { openAlbums(for: asset) }
             .accessibilityAction(named: Text("Add to last album")) { reuseAlbum(for: asset, size: size) }
             .accessibilityAction(named: Text("Keep")) { decide(asset, keep: true, size: size) }
@@ -711,7 +722,7 @@ struct ContentView: View {
         guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing else { return }
         if !keep {
             let current = PHAsset.fetchAssets(withLocalIdentifiers: [asset.localIdentifier], options: nil).firstObject
-            if current?.isFavorite == true {
+            if let current, library.isFavorite(current) {
                 withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.85)) { offset = .zero }
                 photoActionError = "Favorites are protected. Double-tap the card to remove it from Favorites before swiping left."
                 UINotificationFeedbackGenerator().notificationOccurred(.warning)
@@ -939,7 +950,7 @@ private struct CollectionBrowser: View {
         // Reserve the action area before dragging starts so the grid does not jump
         // when the first item is selected or the last item is deselected.
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if isSelecting { Color.clear.frame(height: section == .kept ? 226 : 184) }
+            if isSelecting { Color.clear.frame(height: 108) }
         }
         .overlay(alignment: .bottom) {
             Group {
@@ -1001,11 +1012,11 @@ private struct CollectionBrowser: View {
             HStack {
                 Text(section.rawValue).font(.title2.weight(.semibold))
                 Spacer()
-                if section == .kept {
-                    Button { isSelecting = true } label: {
+                if section == .kept && !selected.isEmpty {
+                    Button { sharing.prepare(chosen) } label: {
                         Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
                     }
-                    .accessibilityLabel("Select items to share").disabled(items.isEmpty)
+                    .accessibilityLabel("Share selected items")
                 }
                 if !items.isEmpty {
                     Button(isSelecting ? "Done" : "Select") {
@@ -1015,6 +1026,7 @@ private struct CollectionBrowser: View {
                     .font(.subheadline.weight(.semibold)).tint(.mint)
                 }
             }
+            .frame(minHeight: 44)
             if section == .removed {
                 Text("Staged here until you confirm deletion from Apple Photos.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -1146,37 +1158,35 @@ private struct CollectionBrowser: View {
     }
 
     private var selectionTray: some View {
-        VStack(spacing: 12) {
-            Text("\(selected.count) selected").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Button {
-                library.restore(chosen)
-                selected.removeAll()
-            } label: {
-                Label("Return to Swipe Queue", systemImage: "arrow.uturn.backward")
-                    .frame(maxWidth: .infinity).padding(.vertical, 10)
-            }
-            .buttonStyle(.bordered).tint(.mint)
-            if section == .kept {
-                HStack(spacing: 20) {
+        VStack(spacing: 8) {
+            Text("\(selected.count) selected").font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Button {
+                    library.restore(chosen)
+                    selected.removeAll()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
+                }.accessibilityLabel("Return selected items to Swipe Queue")
+                Spacer(minLength: 8)
+                if section == .kept {
                     Button { albumSelection = AlbumSelection(assets: chosen) } label: {
-                        Label("Album", systemImage: "rectangle.stack.badge.plus")
-                    }
-                    Spacer()
+                        Image(systemName: "rectangle.stack.badge.plus").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Add selected items to Album")
+                    Spacer(minLength: 8)
                     Button { sharing.prepare(chosen) } label: {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                    }
-                }.font(.subheadline.weight(.medium)).padding(.vertical, 4)
-            }
-            if section == .kept || section == .removed {
-                Button(role: .destructive) { deletion = DeletionRequest(assets: chosen) } label: {
-                    Label("Delete", systemImage: "trash")
-                        .frame(maxWidth: .infinity).padding(.vertical, 10)
+                        Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Share selected items")
+                    Spacer(minLength: 8)
                 }
-                .buttonStyle(.bordered).tint(.red)
+                Button(role: .destructive) { deletion = DeletionRequest(assets: chosen) } label: {
+                    Image(systemName: "trash").foregroundStyle(.red).frame(width: 44, height: 44)
+                }.accessibilityLabel("Delete selected items")
             }
+            .font(.system(size: 19, weight: .medium))
+            .buttonStyle(.plain).tint(.mint)
+            .padding(.horizontal, 12).padding(.vertical, 5)
+            .modifier(FloatingTabGlass())
         }
-        .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
         .padding(.vertical, 8)
     }
 
@@ -1424,6 +1434,7 @@ private struct MediaCard: View {
     let asset: PHAsset
     let size: CGSize
     var zoom = PhotoZoom()
+    var favorite = false
     let play: () -> Void
 
     var body: some View {
@@ -1447,7 +1458,7 @@ private struct MediaCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 28))
         .overlay(RoundedRectangle(cornerRadius: 28).strokeBorder(.white.opacity(0.12)))
         .overlay(alignment: .bottomTrailing) {
-            if asset.isFavorite {
+            if favorite {
                 Image(systemName: "heart.fill")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.pink)
@@ -1846,50 +1857,50 @@ private struct CollectionDetail: View {
     }
 
     private var viewerActions: some View {
-    VStack(spacing: 16) {
-    HStack(spacing: 24) {
-        Button { pageBy(-1) } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
-            .disabled(currentIndex == 0).accessibilityLabel("Previous item")
-        Text(position).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-        Button { pageBy(1) } label: { Image(systemName: "chevron.right").frame(width: 44, height: 44) }
-            .disabled(currentIndex >= items.count - 1).accessibilityLabel("Next item")
-    }
-    if section == .kept, let current {
-        HStack(spacing: 28) {
-            Button { toggleViewerFavorite() } label: {
-                Image(systemName: current.isFavorite ? "heart.fill" : "heart")
-                    .foregroundStyle(current.isFavorite ? Color.pink : Color.primary)
-                    .frame(width: 44, height: 44)
-            }.accessibilityLabel(current.isFavorite ? "Remove from Favorites" : "Add to Favorites")
-            Button { openAlbumControl() } label: {
-                Image(systemName: memberships.isEmpty ? "rectangle.stack.badge.plus" : "rectangle.stack.fill")
-                    .frame(width: 44, height: 44)
-                    .overlay(alignment: .topTrailing) {
-                        if !memberships.isEmpty {
-                            Image(systemName: "checkmark.circle.fill").font(.caption)
-                                .foregroundStyle(.mint).background(.black, in: Circle())
-                        }
+        VStack(spacing: 10) {
+            Text(position).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            if let current {
+                HStack(spacing: 4) {
+                    Button {
+                        library.restore(current)
+                        onClose()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Return to Swipe Queue")
+                    Spacer(minLength: 8)
+                    if section == .kept {
+                        Button { toggleViewerFavorite() } label: {
+                            Image(systemName: library.isFavorite(current) ? "heart.fill" : "heart")
+                                .foregroundStyle(library.isFavorite(current) ? Color.pink : Color.primary)
+                                .frame(width: 44, height: 44)
+                        }.accessibilityLabel(library.isFavorite(current) ? "Remove from Favorites" : "Add to Favorites")
+                        Spacer(minLength: 8)
+                        Button { openAlbumControl() } label: {
+                            Image(systemName: memberships.isEmpty ? "rectangle.stack.badge.plus" : "rectangle.stack.fill")
+                                .frame(width: 44, height: 44)
+                                .overlay(alignment: .topTrailing) {
+                                    if !memberships.isEmpty {
+                                        Image(systemName: "checkmark.circle.fill").font(.caption)
+                                            .foregroundStyle(.mint).background(.black, in: Circle())
+                                    }
+                                }
+                        }.accessibilityLabel(memberships.isEmpty ? "Add to Album" : "Manage Album Membership")
+                        Spacer(minLength: 8)
+                        Button { sharing.prepare([current]) } label: {
+                            Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
+                        }.accessibilityLabel("Share item")
+                        Spacer(minLength: 8)
                     }
-            }.accessibilityLabel(memberships.isEmpty ? "Add to Album" : "Manage Album Membership")
-            Button { sharing.prepare([current]) } label: {
-                Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
-            }.accessibilityLabel("Share item")
-        }.font(.title3).tint(.mint)
-    }
-    if let current {
-        Button("Return to Swipe Queue", systemImage: "arrow.uturn.backward") {
-            library.restore(current)
-            onClose()
-        }
-        .buttonStyle(.bordered)
-        if section == .kept || section == .removed {
-            Button("Delete", systemImage: "trash", role: .destructive) {
-                confirmation = MediaSelection(asset: current)
+                    Button(role: .destructive) { confirmation = MediaSelection(asset: current) } label: {
+                        Image(systemName: "trash").foregroundStyle(.red).frame(width: 44, height: 44)
+                    }.accessibilityLabel("Delete item")
+                }
+                .font(.system(size: 19, weight: .medium)).buttonStyle(.plain).tint(.mint)
+                .padding(.horizontal, 12).padding(.vertical, 5)
+                .modifier(FloatingTabGlass())
+                .frame(maxWidth: section == .kept ? 380 : 180)
             }
-            .buttonStyle(.bordered).tint(.red)
-        }
-    }
-    }
+        }.padding(.horizontal, 20)
     }
 
     private func updateMemberships() {
@@ -2238,6 +2249,8 @@ private struct AlbumPicker: View {
     @State private var errorMessage: String?
     @State private var saved = false
     @State private var savedAlbumTitle = ""
+    @State private var savedCount = 0
+    @State private var skippedCount = 0
 
     init(library: PhotoLibrary, asset: PHAsset) {
         self.library = library
@@ -2286,8 +2299,12 @@ private struct AlbumPicker: View {
                     VStack(spacing: 12) {
                         if saved { Image(systemName: "checkmark").font(.title2).foregroundStyle(.mint) }
                         else { ProgressView() }
-                        Text(saved ? "Added to \(savedAlbumTitle)" + (markKept ? " · Kept" : "") : "Saving…")
+                        Text(saved ? (savedCount == 0 ? "Already in \(savedAlbumTitle)" : "Added to \(savedAlbumTitle)") + (markKept ? " · Kept" : "") : "Saving…")
                             .font(.subheadline.weight(.medium)).multilineTextAlignment(.center)
+                        if saved && skippedCount > 0 && savedCount > 0 {
+                            Text("\(savedCount) added · \(skippedCount) already there")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }.padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22))
                 }
             }
@@ -2317,8 +2334,14 @@ private struct AlbumPicker: View {
         isSaving = true
         Task { @MainActor in
             do {
-                if let album { try await library.add(assets, to: album, recordReviewUndo: markKept) }
-                else { try await library.createAlbum(named: albumName, adding: assets, recordReviewUndo: markKept) }
+                let uniqueCount = Set(assets.map(\.localIdentifier)).count
+                if let album {
+                    savedCount = try await library.add(assets, to: album, recordReviewUndo: markKept)
+                } else {
+                    try await library.createAlbum(named: albumName, adding: assets, recordReviewUndo: markKept)
+                    savedCount = uniqueCount
+                }
+                skippedCount = uniqueCount - savedCount
                 // Album writes must succeed before changing the review decision.
                 if markKept { for asset in assets { library.decide(asset, section: .kept) } }
                 savedAlbumTitle = albumName

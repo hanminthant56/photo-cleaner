@@ -253,3 +253,13 @@ All Photos, Kept, and Recently Removed switch in an animation-disabled transacti
 7. Recheck sharp thumbnails, pinch, photo paging/open/return, favorite deletion protection, quick album swipes, and undo.
 
 Linux source checks cannot establish PhotoKit behavior, AirDrop availability, or iOS compilation; these remain Xcode/device checks.
+
+## Confirmed Favorites and compact action bars
+
+Favorite icon rendering, double-tap toggling, undo, card badges, and delete protection now read one confirmed favorite-state map. A completed PhotoKit write updates that map before refreshing assets; an older PHAsset snapshot cannot immediately reverse the icon or the next toggle. Foreground refresh resynchronizes from Apple Photos so external changes can appear. Failed writes never publish a new favorite value.
+
+Individual viewers now use a compact glass icon bar (return, favorite, album, share, delete in Kept; return/delete in Recently Removed), with a small position label. All icons retain 44-point tap targets and accessibility labels. Selected-item trays also use icons, reserving less grid space. The Kept header Share button appears only with a nonempty selection and directly shares those items; its row keeps a fixed minimum height to avoid shifting the grid on first selection.
+
+Bulk album writes skip existing members and repeated input IDs. The picker reports “Already in [album]” when nothing new was needed, or counts added/already-present items for a mixed batch. Existing membership is never duplicated or removed by Add.
+
+Regressions to check on iPhone: repeatedly double-tap and use the heart button, confirm the filled/outlined icon and Apple Photos Favorites agree, undo a favorite toggle, change Favorites in Apple Photos and return, test a denied write, inspect compact bars on small screens/VoiceOver, and check selection/Share visibility. Add a batch with existing members twice and verify counts and album contents. iOS compilation and real PhotoKit callback timing remain device checks.

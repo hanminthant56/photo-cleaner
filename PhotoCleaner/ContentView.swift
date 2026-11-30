@@ -801,7 +801,7 @@ struct ContentView: View {
             Section {
                 Toggle("Return to Swipe Queue", isOn: $askBeforeQueueReturn)
             } header: { Text("Confirmations") }
-              footer: { Text("Ask before returning an item, a selection, or all kept items to the swipe queue. Turn this on to restore confirmations after choosing Don’t show next time.") }
+              footer: { Text("Ask when using the Return icon on a photo or selection. Turn this on to restore prompts after choosing Don’t show next time. Return All always requires confirmation.") }
         }
         .scrollContentBackground(.hidden)
         .tint(.mint)
@@ -1022,7 +1022,7 @@ private struct CollectionBrowser: View {
                 performQueueReturn(request.assets)
             }
         }) { request in
-            QueueReturnConfirmation(count: request.assets.count) {
+            QueueReturnConfirmation(count: request.assets.count, isReturnAll: request.isReturnAll) {
                 confirmedReturn = request
                 queueReturn = nil
             }
@@ -1079,7 +1079,7 @@ private struct CollectionBrowser: View {
                 }
                 Spacer()
                 if section == .kept && selected.isEmpty && !items.isEmpty {
-                    Button { requestQueueReturn(items) } label: {
+                    Button { requestQueueReturn(items, returnAll: true) } label: {
                         Label("Return All to Swipe Queue", systemImage: "arrow.uturn.backward")
                     }
                     .font(.subheadline.weight(.semibold)).tint(.mint)
@@ -1228,9 +1228,11 @@ private struct CollectionBrowser: View {
         .padding(.vertical, 8)
     }
 
-    private func requestQueueReturn(_ assets: [PHAsset]) {
+    private func requestQueueReturn(_ assets: [PHAsset], returnAll: Bool = false) {
         guard !assets.isEmpty, !isDeleting, !sharing.isPreparing else { return }
-        if askBeforeQueueReturn { queueReturn = QueueReturnRequest(assets: assets) }
+        if returnAll || askBeforeQueueReturn {
+            queueReturn = QueueReturnRequest(assets: assets, isReturnAll: returnAll)
+        }
         else { performQueueReturn(assets) }
     }
 
@@ -1878,7 +1880,7 @@ private struct CollectionDetail: View {
                 restoreCurrentAndAdvance()
             }
         }) { request in
-            QueueReturnConfirmation(count: request.assets.count) {
+            QueueReturnConfirmation(count: request.assets.count, isReturnAll: request.isReturnAll) {
                 confirmedReturn = request
                 queueReturn = nil
             }
@@ -2262,10 +2264,12 @@ private struct CollectionDetail: View {
 private struct QueueReturnRequest: Identifiable {
     let id = UUID()
     let assets: [PHAsset]
+    var isReturnAll = false
 }
 
 private struct QueueReturnConfirmation: View {
     let count: Int
+    var isReturnAll = false
     let onConfirm: () -> Void
     @AppStorage(AppPreferences.confirmQueueReturn) private var askBeforeQueueReturn = true
     @Environment(\.dismiss) private var dismiss
@@ -2276,17 +2280,19 @@ private struct QueueReturnConfirmation: View {
             VStack(spacing: 20) {
                 Image(systemName: "arrow.uturn.backward")
                     .font(.system(size: 28, weight: .medium)).foregroundStyle(.mint)
-                Text(count == 1 ? "Return to Swipe Queue?" : "Return \(count) items to Swipe Queue?")
+                Text(isReturnAll ? "Return all \(count) kept items?" : (count == 1 ? "Return to Swipe Queue?" : "Return \(count) items to Swipe Queue?"))
                     .font(.title3.weight(.semibold)).multilineTextAlignment(.center)
                 Text("You can review \(count == 1 ? "this item" : "these items") again. Albums, Favorites, and originals in Apple Photos stay unchanged.")
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Toggle("Don’t show next time", isOn: $dontShowNextTime)
-                    .font(.subheadline).tint(.mint)
+                if !isReturnAll {
+                    Toggle("Don’t show next time", isOn: $dontShowNextTime)
+                        .font(.subheadline).tint(.mint)
+                }
                 Button {
-                    if dontShowNextTime { askBeforeQueueReturn = false }
+                    if !isReturnAll && dontShowNextTime { askBeforeQueueReturn = false }
                     onConfirm()
                 } label: {
-                    Text("Return to Swipe Queue").font(.subheadline.weight(.semibold))
+                    Text(isReturnAll ? "Return All to Swipe Queue" : "Return to Swipe Queue").font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity).padding(.vertical, 8)
                 }
                 .buttonStyle(.borderedProminent).tint(.mint).foregroundStyle(.black)

@@ -167,33 +167,87 @@ private final class PhotoLibrary: ObservableObject {
         return albums
     }
 
+    func albums(containing asset: PHAsset) -> [PHAssetCollection] {
+        let result = PHAssetCollection.fetchAssetCollectionsContaining(asset, with: .album, options: nil)
+        var albums: [PHAssetCollection] = []
+        result.enumerateObjects { album, _, _ in albums.append(album) }
+        return albums.sorted { ($0.localizedTitle ?? "") < ($1.localizedTitle ?? "") }
+    }
+
+    private func normalizedAlbumName(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCanonicalMapping
+            .folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+    }
+
     func add(_ asset: PHAsset, to album: PHAssetCollection) async throws {
+        try await add([asset], to: album, recordReviewUndo: true)
+    }
+
+    func add(_ assets: [PHAsset], to album: PHAssetCollection, recordReviewUndo: Bool = false) async throws {
         guard album.canPerform(.addContent) else {
             throw NSError(domain: "PhotoCleaner", code: 3, userInfo: [NSLocalizedDescriptionKey: "This album can’t be edited. Choose another album."])
         }
-        let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "localIdentifier == %@", asset.localIdentifier)
-        let alreadyAdded = PHAsset.fetchAssets(in: album, options: options).count > 0
-        try await PHPhotoLibrary.shared().performChanges {
-            PHAssetCollectionChangeRequest(for: album)?.addAssets([asset] as NSArray)
+        let existing = PHAsset.fetchAssets(in: album, options: nil)
+        var ids: Set<String> = []
+        existing.enumerateObjects { asset, _, _ in ids.insert(asset.localIdentifier) }
+        let missing = assets.filter { ids.insert($0.localIdentifier).inserted }
+        if !missing.isEmpty {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetCollectionChangeRequest(for: album)?.addAssets(missing as NSArray)
+            }
         }
-        if !alreadyAdded { addedAlbumForReview[asset.localIdentifier] = album.localIdentifier }
+        if recordReviewUndo {
+            for asset in missing { addedAlbumForReview[asset.localIdentifier] = album.localIdentifier }
+        } else { lastAction = nil }
         rememberAlbum(album.localIdentifier)
+        refresh()
     }
 
     func createAlbum(named name: String, adding asset: PHAsset) async throws {
+        try await createAlbum(named: name, adding: [asset], recordReviewUndo: true)
+    }
+
+    func createAlbum(named name: String, adding assets: [PHAsset], recordReviewUndo: Bool = false) async throws {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return }
+        guard !title.isEmpty else {
+            throw NSError(domain: "PhotoCleaner", code: 7, userInfo: [NSLocalizedDescriptionKey: "Enter an album name."])
+        }
+        // Check all visible user albums, including read-only ones, immediately before creation.
+        let existing = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+        var duplicate = false
+        existing.enumerateObjects { album, _, _ in
+            if self.normalizedAlbumName(album.localizedTitle ?? "") == self.normalizedAlbumName(title) { duplicate = true }
+        }
+        guard !duplicate else {
+            throw NSError(domain: "PhotoCleaner", code: 8, userInfo: [NSLocalizedDescriptionKey: "An album named “\(title)” already exists. Choose that album or use a different name."])
+        }
+        var ids: Set<String> = []
+        let unique = assets.filter { ids.insert($0.localIdentifier).inserted }
         var createdID: String?
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: title)
-            request.addAssets([asset] as NSArray)
+            request.addAssets(unique as NSArray)
             createdID = request.placeholderForCreatedAssetCollection.localIdentifier
         }
         if let createdID {
-            addedAlbumForReview[asset.localIdentifier] = createdID
+            if recordReviewUndo {
+                for asset in unique { addedAlbumForReview[asset.localIdentifier] = createdID }
+            } else { lastAction = nil }
             rememberAlbum(createdID)
         }
+        refresh()
+    }
+
+    func remove(_ asset: PHAsset, from album: PHAssetCollection) async throws {
+        guard album.canPerform(.removeContent) else {
+            throw NSError(domain: "PhotoCleaner", code: 9, userInfo: [NSLocalizedDescriptionKey: "This album is read-only. The photo remains in it."])
+        }
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetCollectionChangeRequest(for: album)?.removeAssets([asset] as NSArray)
+        }
+        lastAction = nil
+        refresh()
     }
 
     func undoPreviousAction() async throws -> Bool {
@@ -820,6 +874,8 @@ private struct CollectionBrowser: View {
     @State private var returnAll: [PHAsset]?
     @State private var isDeleting = false
     @State private var errorMessage: String?
+    @State private var albumSelection: AlbumSelection?
+    @StateObject private var sharing = MediaSharePreparation()
 
     init(library: PhotoLibrary, section: LibrarySection, slots: PhotoSlotFrames,
          viewedID: String?, inspect: @escaping (PHAsset) -> Void) {
@@ -835,7 +891,7 @@ private struct CollectionBrowser: View {
 
     private var chosen: [PHAsset] { items.filter { selected.contains($0.localIdentifier) } }
 
-    var body: some View {
+    private var collectionContent: some View {
         VStack(spacing: 12) {
             collectionToolbar
             ScrollViewReader { scrollProxy in
@@ -879,11 +935,11 @@ private struct CollectionBrowser: View {
             }
             }
         }
-        .disabled(isDeleting)
+        .disabled(isDeleting || sharing.isPreparing)
         // Reserve the action area before dragging starts so the grid does not jump
         // when the first item is selected or the last item is deselected.
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if isSelecting { Color.clear.frame(height: 184) }
+            if isSelecting { Color.clear.frame(height: section == .kept ? 226 : 184) }
         }
         .overlay(alignment: .bottom) {
             Group {
@@ -896,6 +952,18 @@ private struct CollectionBrowser: View {
         }
         .onDisappear { endSelectionDrag() }
         .onChange(of: library.reviewRevision) { _, _ in reloadItems() }
+    }
+
+    var body: some View {
+        collectionContent
+        .sheet(item: $albumSelection) { AlbumPicker(library: library, assets: $0.assets) }
+        .sheet(item: $sharing.payload, onDismiss: { sharing.cleanUp() }) { payload in
+            SystemMediaShare(urls: payload.urls) { sharing.payload = nil }
+        }
+        .alert("Couldn’t share", isPresented: Binding(get: { sharing.error != nil }, set: { if !$0 { sharing.error = nil } })) {
+            Button("OK", role: .cancel) { sharing.error = nil }
+        } message: { Text(sharing.error ?? "Please try again.") }
+        .overlay { if sharing.isPreparing { ProgressView("Preparing to share…").padding(20).background(.regularMaterial, in: Capsule()) } }
         .confirmationDialog("Return all kept items?", isPresented: Binding(
             get: { returnAll != nil }, set: { if !$0 { returnAll = nil } }
         ), titleVisibility: .visible, presenting: returnAll) { assets in
@@ -933,6 +1001,12 @@ private struct CollectionBrowser: View {
             HStack {
                 Text(section.rawValue).font(.title2.weight(.semibold))
                 Spacer()
+                if section == .kept {
+                    Button { isSelecting = true } label: {
+                        Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Select items to share").disabled(items.isEmpty)
+                }
                 if !items.isEmpty {
                     Button(isSelecting ? "Done" : "Select") {
                         isSelecting.toggle()
@@ -1082,6 +1156,17 @@ private struct CollectionBrowser: View {
                     .frame(maxWidth: .infinity).padding(.vertical, 10)
             }
             .buttonStyle(.bordered).tint(.mint)
+            if section == .kept {
+                HStack(spacing: 20) {
+                    Button { albumSelection = AlbumSelection(assets: chosen) } label: {
+                        Label("Album", systemImage: "rectangle.stack.badge.plus")
+                    }
+                    Spacer()
+                    Button { sharing.prepare(chosen) } label: {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                    }
+                }.font(.subheadline.weight(.medium)).padding(.vertical, 4)
+            }
             if section == .kept || section == .removed {
                 Button(role: .destructive) { deletion = DeletionRequest(assets: chosen) } label: {
                     Label("Delete", systemImage: "trash")
@@ -1594,6 +1679,13 @@ private struct CollectionDetail: View {
     @State private var playing: MediaSelection?
     @State private var confirmation: MediaSelection?
     @State private var isDeleting = false
+    @State private var isUpdatingMedia = false
+    @State private var memberships: [PHAssetCollection] = []
+    @State private var choosingMembership = false
+    @State private var removalRequest: AlbumRemoval?
+    @State private var albumSelection: AlbumSelection?
+    @State private var favoriteFeedback: HeartFeedback?
+    @StateObject private var sharing = MediaSharePreparation()
     @State private var deletionError: String?
     @State private var pageDrag: CGFloat = 0
     @State private var returnDrag: CGSize = .zero
@@ -1642,7 +1734,7 @@ private struct CollectionDetail: View {
         return "\(index + 1) of \(items.count)"
     }
 
-    var body: some View {
+    private var detailContent: some View {
         ZStack {
             Color.black.opacity(returningAsset == nil ? max(0, 1 - Double(returnDrag.height / 400)) : returnBackdrop).ignoresSafeArea()
             VStack(spacing: 16) {
@@ -1663,7 +1755,7 @@ private struct CollectionDetail: View {
             .padding(.leading, screenInsets.leading)
             .padding(.trailing, screenInsets.trailing)
             .opacity(returningAsset == nil ? 1 : 0)
-            .disabled(isDeleting || returningAsset != nil)
+            .disabled(isDeleting || isUpdatingMedia || sharing.isPreparing || returningAsset != nil)
             .overlay { if isDeleting { ProgressView("Deleting…").padding().background(.regularMaterial, in: Capsule()) } }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1685,7 +1777,7 @@ private struct CollectionDetail: View {
                 }
             }
         }
-        .onChange(of: currentID) { _, id in zoom = PhotoZoom(); returnDrag = .zero; onPage(id) }
+        .onChange(of: currentID) { _, id in zoom = PhotoZoom(); returnDrag = .zero; favoriteFeedback = nil; onPage(id) }
         .onChange(of: pinching) { _, active in
             guard !active else { return }
             pinchEnded = Date()
@@ -1693,13 +1785,50 @@ private struct CollectionDetail: View {
                 zoom = PhotoZoom()
             }
         }
+        .task(id: currentID) { updateMemberships() }
         .onChange(of: library.reviewRevision) { _, _ in
+            updateMemberships()
             items = library.items(in: section)
             itemIndices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.localIdentifier, $0.offset) })
             if itemIndices[currentID] == nil, let first = items.first {
                 currentID = first.localIdentifier
             }
         }
+    }
+
+    var body: some View {
+        detailContent
+        .sheet(item: $albumSelection, onDismiss: { updateMemberships() }) { AlbumPicker(library: library, assets: $0.assets) }
+        .sheet(item: $sharing.payload, onDismiss: { sharing.cleanUp() }) { payload in
+            SystemMediaShare(urls: payload.urls) { sharing.payload = nil }
+        }
+        .confirmationDialog("Albums", isPresented: $choosingMembership, titleVisibility: .visible) {
+            ForEach(memberships, id: \.localIdentifier) { album in
+                Button("Remove from \(album.localizedTitle ?? "Album")", role: .destructive) {
+                    guard let current else { return }
+                    let request = AlbumRemoval(asset: current, album: album)
+                    choosingMembership = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { removalRequest = request }
+                }
+            }
+            Button("Add to Another Album") {
+                guard let current else { return }
+                let selection = AlbumSelection(assets: [current])
+                choosingMembership = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { albumSelection = selection }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog("Remove from album?", isPresented: Binding(get: { removalRequest != nil }, set: { if !$0 { removalRequest = nil } }), titleVisibility: .visible, presenting: removalRequest) { request in
+            Button("Remove from Album", role: .destructive) { removeFromAlbum(request) }
+            Button("Cancel", role: .cancel) { removalRequest = nil }
+        } message: { request in
+            Text("Remove this item from “\(request.album.localizedTitle ?? "Album")”? It will stay in Kept and your iPhone photo library.")
+        }
+        .alert("Couldn’t share", isPresented: Binding(get: { sharing.error != nil }, set: { if !$0 { sharing.error = nil } })) {
+            Button("OK", role: .cancel) { sharing.error = nil }
+        } message: { Text(sharing.error ?? "Please try again.") }
+        .overlay { if sharing.isPreparing { ProgressView("Preparing to share…").padding(20).background(.regularMaterial, in: Capsule()) } }
         .sheet(item: $playing) { VideoPlayback(asset: $0.asset) }
         .confirmationDialog("Delete from Apple Photos?", isPresented: Binding(
             get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
@@ -1709,7 +1838,7 @@ private struct CollectionDetail: View {
         } message: { _ in
             Text("This item will be deleted from your iPhone library and synced devices. Apple Photos normally keeps it in Recently Deleted for 30 days.")
         }
-        .alert("Couldn’t delete item", isPresented: Binding(
+        .alert("Couldn’t update item", isPresented: Binding(
             get: { deletionError != nil }, set: { if !$0 { deletionError = nil } }
         )) {
             Button("OK", role: .cancel) { deletionError = nil }
@@ -1725,6 +1854,28 @@ private struct CollectionDetail: View {
         Button { pageBy(1) } label: { Image(systemName: "chevron.right").frame(width: 44, height: 44) }
             .disabled(currentIndex >= items.count - 1).accessibilityLabel("Next item")
     }
+    if section == .kept, let current {
+        HStack(spacing: 28) {
+            Button { toggleViewerFavorite() } label: {
+                Image(systemName: current.isFavorite ? "heart.fill" : "heart")
+                    .foregroundStyle(current.isFavorite ? Color.pink : Color.primary)
+                    .frame(width: 44, height: 44)
+            }.accessibilityLabel(current.isFavorite ? "Remove from Favorites" : "Add to Favorites")
+            Button { openAlbumControl() } label: {
+                Image(systemName: memberships.isEmpty ? "rectangle.stack.badge.plus" : "rectangle.stack.fill")
+                    .frame(width: 44, height: 44)
+                    .overlay(alignment: .topTrailing) {
+                        if !memberships.isEmpty {
+                            Image(systemName: "checkmark.circle.fill").font(.caption)
+                                .foregroundStyle(.mint).background(.black, in: Circle())
+                        }
+                    }
+            }.accessibilityLabel(memberships.isEmpty ? "Add to Album" : "Manage Album Membership")
+            Button { sharing.prepare([current]) } label: {
+                Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
+            }.accessibilityLabel("Share item")
+        }.font(.title3).tint(.mint)
+    }
     if let current {
         Button("Return to Swipe Queue", systemImage: "arrow.uturn.backward") {
             library.restore(current)
@@ -1739,6 +1890,44 @@ private struct CollectionDetail: View {
         }
     }
     }
+    }
+
+    private func updateMemberships() {
+        if let current, section == .kept { memberships = library.albums(containing: current) }
+        else { memberships = [] }
+    }
+
+    private func openAlbumControl() {
+        guard let current else { return }
+        updateMemberships()
+        if memberships.isEmpty { albumSelection = AlbumSelection(assets: [current]) }
+        else if memberships.count == 1 { removalRequest = AlbumRemoval(asset: current, album: memberships[0]) }
+        else { choosingMembership = true }
+    }
+
+    private func removeFromAlbum(_ request: AlbumRemoval) {
+        guard !isUpdatingMedia else { return }
+        isUpdatingMedia = true
+        removalRequest = nil
+        Task { @MainActor in
+            do { try await library.remove(request.asset, from: request.album); updateMemberships() }
+            catch { deletionError = error.localizedDescription }
+            isUpdatingMedia = false
+        }
+    }
+
+    private func toggleViewerFavorite() {
+        guard section == .kept, let current, !isUpdatingMedia, !isDeleting, !sharing.isPreparing, returningAsset == nil,
+              returnDrag == .zero, abs(pageDrag) < 1, !pinching else { return }
+        isUpdatingMedia = true
+        Task { @MainActor in
+            do {
+                let favorite = try await library.toggleFavorite(current)
+                favoriteFeedback = HeartFeedback(favorite: favorite)
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            } catch { deletionError = error.localizedDescription }
+            isUpdatingMedia = false
+        }
     }
 
     private var currentIndex: Int {
@@ -1786,8 +1975,15 @@ private struct CollectionDetail: View {
             }
             .coordinateSpace(name: "detailViewport")
             .simultaneousGesture(pageGesture(size: geometry.size))
+            .simultaneousGesture(TapGesture(count: 2).onEnded { toggleViewerFavorite() })
             .overlay {
-                PinchMotionSurface(active: !isDeleting && returningAsset == nil && confirmation == nil && playing == nil) { motion in
+                if let favoriteFeedback {
+                    HeartCelebration(favorite: favoriteFeedback.favorite).id(favoriteFeedback.id)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .overlay {
+                PinchMotionSurface(active: !isDeleting && !isUpdatingMedia && !sharing.isPreparing && returningAsset == nil && confirmation == nil && playing == nil) { motion in
                     if motion.ended { pinching = false }
                     else {
                         pinching = true
@@ -1807,7 +2003,7 @@ private struct CollectionDetail: View {
     private func pageGesture(size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .named("detailViewport"))
             .onChanged { value in
-                guard !isDeleting, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
+                guard !isDeleting, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
                 if zoom.scale > 1.01 { zoom.pan(value.translation, in: size); return }
                 if value.translation.height > abs(value.translation.width) {
                     pageDrag = 0
@@ -1821,7 +2017,7 @@ private struct CollectionDetail: View {
                 pageDrag = beyondEdge ? translation * 0.2 : translation
             }
             .onEnded { value in
-                guard !isDeleting, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
+                guard !isDeleting, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
                 if zoom.scale > 1.01 { zoom.finishPan(); return }
                 let translation = value.translation
                 let predicted = value.predictedEndTranslation.width
@@ -1861,7 +2057,7 @@ private struct CollectionDetail: View {
     }
 
     private func returnToSlot() {
-        guard !isDeleting, returningAsset == nil, confirmation == nil else { return }
+        guard !isDeleting, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil else { return }
         guard !reduceMotion, let asset = current,
               let target = slots.frames[asset.localIdentifier], target.width > 0,
               viewportFrame.width > 0, slots.viewport.width > 0 else { onClose(); return }
@@ -1941,9 +2137,99 @@ private struct CollectionDetail: View {
     }
 }
 
+private struct AlbumSelection: Identifiable {
+    let id = UUID()
+    let assets: [PHAsset]
+}
+
+private struct AlbumRemoval: Identifiable {
+    let id = UUID()
+    let asset: PHAsset
+    let album: PHAssetCollection
+}
+
+private struct MediaSharePayload: Identifiable {
+    let id = UUID()
+    let urls: [URL]
+}
+
+@MainActor
+private final class MediaSharePreparation: ObservableObject {
+    @Published var payload: MediaSharePayload?
+    @Published var isPreparing = false
+    @Published var error: String?
+    private var directory: URL?
+
+    func prepare(_ assets: [PHAsset]) {
+        guard !isPreparing, payload == nil, !assets.isEmpty else { return }
+        cleanUp()
+        error = nil
+        isPreparing = true
+        var ids: Set<String> = []
+        let unique = assets.filter { ids.insert($0.localIdentifier).inserted }
+        Task { @MainActor in
+            do {
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent("PhotoCleaner-Share-\(UUID().uuidString)", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                directory = folder
+                var urls: [URL] = []
+                for (index, asset) in unique.enumerated() {
+                    let resources = PHAssetResource.assetResources(for: asset)
+                    let preferred: PHAssetResourceType = asset.mediaType == .video ? .fullSizeVideo : .fullSizePhoto
+                    let fallback: PHAssetResourceType = asset.mediaType == .video ? .video : .photo
+                    guard let resource = resources.first(where: { $0.type == preferred }) ?? resources.first(where: { $0.type == fallback }) else {
+                        throw NSError(domain: "PhotoCleaner", code: 10, userInfo: [NSLocalizedDescriptionKey: "One of these items could not be prepared for sharing."])
+                    }
+                    let name = URL(fileURLWithPath: resource.originalFilename).lastPathComponent
+                    let url = folder.appendingPathComponent("\(index)-\(name)")
+                    let options = PHAssetResourceRequestOptions()
+                    options.isNetworkAccessAllowed = true
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: options) { error in
+                            if let error { continuation.resume(throwing: error) }
+                            else { continuation.resume(returning: ()) }
+                        }
+                    }
+                    urls.append(url)
+                }
+                payload = MediaSharePayload(urls: urls)
+            } catch {
+                cleanUp()
+                self.error = error.localizedDescription
+            }
+            isPreparing = false
+        }
+    }
+
+    func cleanUp() {
+        if let directory { try? FileManager.default.removeItem(at: directory) }
+        directory = nil
+    }
+}
+
+private struct SystemMediaShare: UIViewControllerRepresentable {
+    let urls: [URL]
+    let onFinish: () -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: urls, applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            DispatchQueue.main.async { onFinish() }
+        }
+        if let popover = controller.popoverPresentationController {
+            popover.sourceView = controller.view
+            popover.sourceRect = CGRect(x: controller.view.bounds.midX, y: controller.view.bounds.midY, width: 1, height: 1)
+            popover.permittedArrowDirections = []
+        }
+        return controller
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
 private struct AlbumPicker: View {
     @ObservedObject var library: PhotoLibrary
-    let asset: PHAsset
+    let assets: [PHAsset]
+    let markKept: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var albums: [PHAssetCollection] = []
     @State private var creating = false
@@ -1952,6 +2238,18 @@ private struct AlbumPicker: View {
     @State private var errorMessage: String?
     @State private var saved = false
     @State private var savedAlbumTitle = ""
+
+    init(library: PhotoLibrary, asset: PHAsset) {
+        self.library = library
+        self.assets = [asset]
+        self.markKept = true
+    }
+
+    init(library: PhotoLibrary, assets: [PHAsset]) {
+        self.library = library
+        self.assets = assets
+        self.markKept = false
+    }
 
     var body: some View {
         NavigationStack {
@@ -1988,7 +2286,7 @@ private struct AlbumPicker: View {
                     VStack(spacing: 12) {
                         if saved { Image(systemName: "checkmark").font(.title2).foregroundStyle(.mint) }
                         else { ProgressView() }
-                        Text(saved ? "Added to \(savedAlbumTitle) · Kept" : "Saving…")
+                        Text(saved ? "Added to \(savedAlbumTitle)" + (markKept ? " · Kept" : "") : "Saving…")
                             .font(.subheadline.weight(.medium)).multilineTextAlignment(.center)
                     }.padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22))
                 }
@@ -2004,7 +2302,7 @@ private struct AlbumPicker: View {
             Button("Create & Add") { save(to: nil) }
                 .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) {}
-        } message: { Text("Create an album in Apple Photos and add this item.") }
+        } message: { Text("Create an album in Apple Photos and add \(assets.count) item(s). Album names must be unique.") }
         .alert("Couldn’t add to album", isPresented: Binding(
             get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
         )) {
@@ -2019,10 +2317,10 @@ private struct AlbumPicker: View {
         isSaving = true
         Task { @MainActor in
             do {
-                if let album { try await library.add(asset, to: album) }
-                else { try await library.createAlbum(named: albumName, adding: asset) }
+                if let album { try await library.add(assets, to: album, recordReviewUndo: markKept) }
+                else { try await library.createAlbum(named: albumName, adding: assets, recordReviewUndo: markKept) }
                 // Album writes must succeed before changing the review decision.
-                library.decide(asset, section: .kept)
+                if markKept { for asset in assets { library.decide(asset, section: .kept) } }
                 savedAlbumTitle = albumName
                 withAnimation(.easeInOut(duration: 0.2)) { saved = true }
                 UINotificationFeedbackGenerator().notificationOccurred(.success)

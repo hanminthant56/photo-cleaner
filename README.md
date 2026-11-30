@@ -232,3 +232,24 @@ The collection navigation stack/interactive edge-back feature has been removed a
 ## Immediate section switching
 
 All Photos, Kept, and Recently Removed switch in an animation-disabled transaction from either the menu or floating Swipe tab. No content crossfade is requested. Card gestures, image opening/return, and selection-tray animations remain separate and unchanged.
+
+## Kept albums, Favorites, and sharing
+
+- Album creation trims surrounding whitespace, normalizes Unicode, and compares existing visible user-album names case-insensitively. “Trips” and “trips” are treated as the same name. Existing names are checked again immediately before requesting creation. Albums outside the app’s Photos access cannot be inspected; changes made concurrently in other apps are controlled by Photos.
+- All album additions deduplicate the input asset identifiers and subtract existing album membership before submitting a Photos change request. Bulk selections containing already-added items add only missing items. Existing single-card album/undo behavior is preserved.
+- Kept’s individual viewer shows a filled/outlined Favorites icon. Tap it or double-tap the image to change the actual Apple Photos favorite flag; the existing heart feedback confirms success. Paging refreshes the displayed status.
+- Its album icon shows a checkmark when the item belongs to a user album. Tap to confirm removal from a single album; for multiple memberships, choose a specific album first. Removal leaves the original in Apple Photos and Kept, and updates the indicator. Read-only album removal fails visibly. With no memberships the icon opens the existing/new-album picker. Multiple-membership controls also offer Add to Another Album.
+- In Kept’s grid, select one or more (or Select All), then use Album or Share in the action tray. The toolbar Share icon enters selection mode. Collection album additions leave items in Kept and do not rewrite their review timestamps.
+- Individual Kept viewers also have Share. Photo/video resources are exported to unique app-owned temporary files, then passed to UIActivityViewController. The system offers AirDrop and supported installed app extensions according to device, connectivity, permissions, and content. AirDrop order/availability is controlled by iOS. Export errors show a message and do not present a partial batch. Temporary copies are cleaned up after sharing/cancelling; originals are untouched.
+
+### Device validation
+
+1. Create “Test Album”, then reject “test album”, “TEST ALBUM”, and surrounding-whitespace variants. Check whitespace-only names and an already-existing read-only album name.
+2. Add an item twice, and a mixed bulk set containing existing members. Inspect Apple Photos: each asset should appear only once.
+3. In Kept, toggle Favorites with the icon and double-tap; verify both icon and actual Apple Photos Favorites, then page to another item and back.
+4. Add/remove a single membership and cancel its removal; verify originals stay in Kept and Apple Photos. Test multiple albums and read-only membership.
+5. Use Select All in Kept and add to an existing/new album. Confirm selection remains valid and all items remain in Kept.
+6. Share one photo, one video, and a mixed selection via AirDrop on physical devices and another installed sharing app. Test cancel, iCloud downloads, unavailable media, export failure, and file cleanup after dismissal.
+7. Recheck sharp thumbnails, pinch, photo paging/open/return, favorite deletion protection, quick album swipes, and undo.
+
+Linux source checks cannot establish PhotoKit behavior, AirDrop availability, or iOS compilation; these remain Xcode/device checks.

@@ -1690,6 +1690,7 @@ private struct CollectionDetail: View {
     @State private var playing: MediaSelection?
     @State private var confirmation: MediaSelection?
     @State private var isDeleting = false
+    @State private var isRestoring = false
     @State private var isUpdatingMedia = false
     @State private var memberships: [PHAssetCollection] = []
     @State private var choosingMembership = false
@@ -1752,11 +1753,18 @@ private struct CollectionDetail: View {
                 HStack {
                     Text(section.rawValue).font(.headline)
                     Spacer()
-                    Button("Done") { returnToSlot() }.disabled(isDeleting)
+                    Button("Done") { returnToSlot() }.disabled(isDeleting || isRestoring)
                 }.padding(.horizontal, 20)
                     .opacity(chromeVisible ? 1 : 0)
                     .allowsHitTesting(chromeVisible)
-                pager
+                if items.isEmpty {
+                    ContentUnavailableView("Returned to Swipe Queue", systemImage: "checkmark.circle",
+                        description: Text("No items remain in this collection. Tap Done to return."))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .transition(.identity)
+                } else {
+                    pager
+                }
                 viewerActions
                 .opacity(chromeVisible ? 1 : 0)
                 .allowsHitTesting(chromeVisible)
@@ -1766,7 +1774,7 @@ private struct CollectionDetail: View {
             .padding(.leading, screenInsets.leading)
             .padding(.trailing, screenInsets.trailing)
             .opacity(returningAsset == nil ? 1 : 0)
-            .disabled(isDeleting || isUpdatingMedia || sharing.isPreparing || returningAsset != nil)
+            .disabled(isDeleting || isRestoring || isUpdatingMedia || sharing.isPreparing || returningAsset != nil)
             .overlay { if isDeleting { ProgressView("Deleting…").padding().background(.regularMaterial, in: Capsule()) } }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1798,6 +1806,7 @@ private struct CollectionDetail: View {
         }
         .task(id: currentID) { updateMemberships() }
         .onChange(of: library.reviewRevision) { _, _ in
+            guard !isRestoring else { return }
             updateMemberships()
             items = library.items(in: section)
             itemIndices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.localIdentifier, $0.offset) })
@@ -1862,8 +1871,7 @@ private struct CollectionDetail: View {
             if let current {
                 HStack(spacing: 4) {
                     Button {
-                        library.restore(current)
-                        onClose()
+                        restoreCurrentAndAdvance()
                     } label: {
                         Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
                     }.accessibilityLabel("Return to Swipe Queue")
@@ -1903,6 +1911,38 @@ private struct CollectionDetail: View {
         }.padding(.horizontal, 20)
     }
 
+    private func restoreCurrentAndAdvance() {
+        guard let asset = current, !isRestoring, !isDeleting, !isUpdatingMedia,
+              !sharing.isPreparing, returningAsset == nil, confirmation == nil else { return }
+        let index = currentIndex
+        let nextIndex = index + 1 < items.count ? index + 1 : (index > 0 ? index - 1 : nil)
+        let nextID = nextIndex.map { items[$0].localIdentifier }
+        let direction: CGFloat = nextIndex.map { $0 < index ? 1 : -1 } ?? -1
+        isRestoring = true
+        favoriteFeedback = nil
+        zoom = PhotoZoom()
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22), completionCriteria: .logicallyComplete) {
+            pageDrag = direction * max(1, viewportFrame.width)
+        } completion: {
+            // Keep the outgoing item until its slide finishes, then refresh the
+            // collection and pin the viewer to the captured next/previous ID.
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                library.restore(asset)
+                items = library.items(in: section)
+                itemIndices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.localIdentifier, $0.offset) })
+                if let nextID, itemIndices[nextID] != nil { currentID = nextID }
+                else { currentID = items.first?.localIdentifier ?? "" }
+                pageDrag = 0
+                returnDrag = .zero
+                isRestoring = false
+                updateMemberships()
+            }
+            UIAccessibility.post(notification: .announcement, argument: "Returned to Swipe Queue")
+        }
+    }
+
     private func updateMemberships() {
         if let current, section == .kept { memberships = library.albums(containing: current) }
         else { memberships = [] }
@@ -1928,7 +1968,7 @@ private struct CollectionDetail: View {
     }
 
     private func toggleViewerFavorite() {
-        guard section == .kept, let current, !isUpdatingMedia, !isDeleting, !sharing.isPreparing, returningAsset == nil,
+        guard section == .kept, let current, !isUpdatingMedia, !isDeleting, !isRestoring, !sharing.isPreparing, returningAsset == nil,
               returnDrag == .zero, abs(pageDrag) < 1, !pinching else { return }
         isUpdatingMedia = true
         Task { @MainActor in
@@ -1994,7 +2034,7 @@ private struct CollectionDetail: View {
                 }
             }
             .overlay {
-                PinchMotionSurface(active: !isDeleting && !isUpdatingMedia && !sharing.isPreparing && returningAsset == nil && confirmation == nil && playing == nil) { motion in
+                PinchMotionSurface(active: !isDeleting && !isRestoring && !isUpdatingMedia && !sharing.isPreparing && returningAsset == nil && confirmation == nil && playing == nil) { motion in
                     if motion.ended { pinching = false }
                     else {
                         pinching = true
@@ -2014,7 +2054,7 @@ private struct CollectionDetail: View {
     private func pageGesture(size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .named("detailViewport"))
             .onChanged { value in
-                guard !isDeleting, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
+                guard !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
                 if zoom.scale > 1.01 { zoom.pan(value.translation, in: size); return }
                 if value.translation.height > abs(value.translation.width) {
                     pageDrag = 0
@@ -2028,7 +2068,7 @@ private struct CollectionDetail: View {
                 pageDrag = beyondEdge ? translation * 0.2 : translation
             }
             .onEnded { value in
-                guard !isDeleting, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
+                guard !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
                 if zoom.scale > 1.01 { zoom.finishPan(); return }
                 let translation = value.translation
                 let predicted = value.predictedEndTranslation.width
@@ -2068,7 +2108,7 @@ private struct CollectionDetail: View {
     }
 
     private func returnToSlot() {
-        guard !isDeleting, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil else { return }
+        guard !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil else { return }
         guard !reduceMotion, let asset = current,
               let target = slots.frames[asset.localIdentifier], target.width > 0,
               viewportFrame.width > 0, slots.viewport.width > 0 else { onClose(); return }
@@ -2098,7 +2138,7 @@ private struct CollectionDetail: View {
 
     private func animatePage(_ step: Int) {
         let next = currentIndex + step
-        guard items.indices.contains(next), !isDeleting, returningAsset == nil, confirmation == nil else {
+        guard items.indices.contains(next), !isDeleting, !isRestoring, returningAsset == nil, confirmation == nil else {
             withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.92)) { pageDrag = 0 }
             return
         }

@@ -263,3 +263,9 @@ Individual viewers now use a compact glass icon bar (return, favorite, album, sh
 Bulk album writes skip existing members and repeated input IDs. The picker reports “Already in [album]” when nothing new was needed, or counts added/already-present items for a mixed batch. Existing membership is never duplicated or removed by Add.
 
 Regressions to check on iPhone: repeatedly double-tap and use the heart button, confirm the filled/outlined icon and Apple Photos Favorites agree, undo a favorite toggle, change Favorites in Apple Photos and return, test a denied write, inspect compact bars on small screens/VoiceOver, and check selection/Share visibility. Add a batch with existing members twice and verify counts and album contents. iOS compilation and real PhotoKit callback timing remain device checks.
+
+## Animated Return to Swipe Queue in the item viewer
+
+The single-item Return icon now slides the current photo out and advances within the open viewer. The Photos/app review state changes only after the 0.22-second slide completes. A captured next asset ID preserves the intended neighbor as the collection reorders; at the last item it uses the previous item. With no remaining items, the viewer shows a completion message and Done stays available. It no longer closes the viewer automatically. Applies to Kept and Recently Removed; album membership and Favorites remain unchanged.
+
+Validate first/middle/last/only-item return, repeated returns, mixed photos/videos, opening from the middle of a large collection, and cancellation/permission changes while browsing. Confirm each restored item appears in All Photos after closing, item counts update, and no wrong-photo jump occurs. Reduce Motion skips the slide. Compilation/animation testing remains an Xcode/device step.

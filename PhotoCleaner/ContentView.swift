@@ -705,22 +705,7 @@ struct ContentView: View {
             header
             if library.hasAccess {
                 if library.authorization == .limited { limitedAccessNotice }
-                if section == .all {
-                    if let asset = library.pending.first {
-                        HStack(spacing: 8) {
-                            Color.clear.frame(width: 48, height: 48).accessibilityHidden(true)
-                            PhotoDateHeader(library: library, asset: asset) {
-                                mainInfoTarget = MediaSelection(asset: asset)
-                            }
-                            .id(asset.localIdentifier)
-                            .frame(maxWidth: .infinity)
-                            PhotoInfoButton { mainInfoTarget = MediaSelection(asset: asset) }
-                        }
-                        .padding(.horizontal, 8)
-                        .disabled(isDismissing || isSavingAlbum || isUpdatingFavorite)
-                    }
-                    swipeArea
-                }
+                if section == .all { swipeArea }
                 else if !library.collectionReady(section) {
                     ProgressView("Loading your collection…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else { collection(for: section) }
@@ -907,6 +892,13 @@ struct ContentView: View {
                     }
                     .buttonStyle(.plain).font(.system(size: 17, weight: .medium))
                     .padding(5).background(.ultraThinMaterial, in: Capsule()).padding(16)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if front {
+                    PhotoInfoButton { mainInfoTarget = MediaSelection(asset: asset) }
+                        .padding(16)
+                        .disabled(isDismissing || isSavingAlbum || isUpdatingFavorite)
                 }
             }
             .overlay(alignment: .top) {
@@ -2149,10 +2141,15 @@ private struct CollectionDetail: View {
                     } else {
                         Text(section.rawValue).font(.headline).frame(maxWidth: .infinity)
                     }
-                    PhotoInfoButton {
-                        if let current { infoTarget = MediaSelection(asset: current) }
+                    if section == .kept {
+                        // Balance Done so the tappable place/date pill stays centered.
+                        Color.clear.frame(width: 48, height: 48).accessibilityHidden(true)
+                    } else {
+                        PhotoInfoButton {
+                            if let current { infoTarget = MediaSelection(asset: current) }
+                        }
+                        .disabled(current == nil)
                     }
-                    .disabled(current == nil)
                 }.padding(.horizontal, 20)
                     .opacity(chromeVisible ? 1 : 0)
                     .allowsHitTesting(chromeVisible)
@@ -2580,7 +2577,7 @@ private enum PhotoPlaceNames {
     }
 }
 
-/// A dedicated top-level action, outside photo gestures and image overlays.
+/// Compact information action used on the card and collection viewer.
 private struct PhotoInfoButton: View {
     let action: () -> Void
     var body: some View {

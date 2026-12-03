@@ -705,7 +705,22 @@ struct ContentView: View {
             header
             if library.hasAccess {
                 if library.authorization == .limited { limitedAccessNotice }
-                if section == .all { swipeArea }
+                if section == .all {
+                    if let asset = library.pending.first {
+                        HStack(spacing: 8) {
+                            Color.clear.frame(width: 48, height: 48).accessibilityHidden(true)
+                            PhotoDateHeader(library: library, asset: asset) {
+                                mainInfoTarget = MediaSelection(asset: asset)
+                            }
+                            .id(asset.localIdentifier)
+                            .frame(maxWidth: .infinity)
+                            PhotoInfoButton { mainInfoTarget = MediaSelection(asset: asset) }
+                        }
+                        .padding(.horizontal, 8)
+                        .disabled(isDismissing || isSavingAlbum || isUpdatingFavorite)
+                    }
+                    swipeArea
+                }
                 else if !library.collectionReady(section) {
                     ProgressView("Loading your collection…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else { collection(for: section) }
@@ -889,10 +904,6 @@ struct ContentView: View {
                         Button { openAlbums(for: asset) } label: {
                             Image(systemName: "rectangle.stack").frame(width: 44, height: 44)
                         }.accessibilityLabel("Add to Album")
-                        Button { mainInfoTarget = MediaSelection(asset: asset) } label: {
-                            Label("Info", systemImage: "info.circle")
-                                .font(.caption.weight(.semibold)).padding(.horizontal, 12).frame(height: 44)
-                        }.accessibilityLabel("Photo information")
                     }
                     .buttonStyle(.plain).font(.system(size: 17, weight: .medium))
                     .padding(5).background(.ultraThinMaterial, in: Capsule()).padding(16)
@@ -2126,19 +2137,22 @@ private struct CollectionDetail: View {
         ZStack {
             Color.black.opacity(returningAsset == nil ? max(0, 1 - Double(returnDrag.height / 400)) : returnBackdrop).ignoresSafeArea()
             VStack(spacing: 16) {
-                HStack {
-                    Button {
-                        if let current { infoTarget = MediaSelection(asset: current) }
-                    } label: {
-                        Label("Info", systemImage: "info.circle").font(.caption.weight(.semibold)).frame(minWidth: 48, minHeight: 44)
-                    }
-                    .disabled(current == nil).accessibilityLabel("Photo information")
-                    Spacer(minLength: 8)
+                HStack(spacing: 8) {
+                    Button("Done") { returnToSlot() }
+                        .font(.subheadline.weight(.medium))
+                        .frame(width: 48, height: 48)
+                        .disabled(isDeleting || isRestoring)
                     if let current {
                         PhotoDateHeader(library: library, asset: current) { infoTarget = MediaSelection(asset: current) }
-                    } else { Text(section.rawValue).font(.headline) }
-                    Spacer(minLength: 8)
-                    Button("Done") { returnToSlot() }.disabled(isDeleting || isRestoring)
+                            .id(current.localIdentifier)
+                            .frame(maxWidth: .infinity)
+                    } else {
+                        Text(section.rawValue).font(.headline).frame(maxWidth: .infinity)
+                    }
+                    PhotoInfoButton {
+                        if let current { infoTarget = MediaSelection(asset: current) }
+                    }
+                    .disabled(current == nil)
                 }.padding(.horizontal, 20)
                     .opacity(chromeVisible ? 1 : 0)
                     .allowsHitTesting(chromeVisible)
@@ -2566,6 +2580,24 @@ private enum PhotoPlaceNames {
     }
 }
 
+/// A dedicated top-level action, outside photo gestures and image overlays.
+private struct PhotoInfoButton: View {
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 22, weight: .medium))
+                .foregroundStyle(.primary)
+                .frame(width: 48, height: 48)
+                .modifier(FloatingTabGlass())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Photo information")
+        .accessibilityHint("Show file details, date, camera and location")
+    }
+}
+
 private struct PhotoDateHeader: View {
     @ObservedObject var library: PhotoLibrary
     let asset: PHAsset
@@ -2591,9 +2623,10 @@ private struct PhotoDateHeader: View {
                 Text(dateLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             .padding(.horizontal, 16).padding(.vertical, 8)
-            .background(.white.opacity(0.07), in: Capsule())
+            .modifier(FloatingTabGlass())
         }
-        .buttonStyle(.plain).accessibilityHint("Show photo information")
+        .buttonStyle(.plain).foregroundStyle(.primary)
+        .accessibilityHint("Show photo information")
         .task(id: lookupID) {
             place = location.flatMap(PhotoPlaceNames.cached)
             if let location {

@@ -31,55 +31,95 @@ private enum AppPreferences {
     static let confirmAlbumAdd = "PhotoCleaner.confirmAlbumAdd.v1"
 }
 
-private struct PhotoLibraryIndex {
-    let assets: [PHAsset]
-    let positions: [String: Int]
-    let pending: [PHAsset]
-    let kept: [PHAsset]
-    let removed: [PHAsset]
+private struct PhotoLibraryPage {
+    struct Entry {
+        let asset: PHAsset
+        let id: String
+        let position: Int
+    }
+    let entries: [Entry]
+    let hasMore: Bool
+}
 
-    static func fetch(limit: Int? = nil) async -> [PHAsset] {
-        await Task.detached(priority: .userInitiated) {
-            let options = PHFetchOptions()
-            options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
-            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-            options.wantsIncrementalChangeDetails = false
-            if let limit { options.fetchLimit = limit }
-            let result = PHAsset.fetchAssets(with: options)
-            var assets: [PHAsset] = []
-            assets.reserveCapacity(result.count)
-            result.enumerateObjects { asset, _, stop in
-                if Task.isCancelled { stop.pointee = true }
-                else { assets.append(asset) }
-            }
-            return assets
-        }.value
+/// Holds a lazy Photos query off the UI thread. Never enumerates the complete
+/// library at launch; every read materializes at most 128 asset records.
+private actor PhotoLibraryPager {
+    private var result: PHFetchResult<PHAsset>?
+    private var cursor = 0
+    private var fetchLimit = 128
+    private var generation = UUID()
+
+    private func fetchPrefix() -> PHFetchResult<PHAsset> {
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        options.wantsIncrementalChangeDetails = false
+        options.fetchLimit = fetchLimit
+        return PHAsset.fetchAssets(with: options)
     }
 
-    static func build(assets: [PHAsset], decisions: [String: String], dates: [String: Double]) async -> PhotoLibraryIndex {
-        await Task.detached(priority: .userInitiated) {
-            var pending: [PHAsset] = [], kept: [PHAsset] = [], removed: [PHAsset] = []
-            var positions: [String: Int] = [:]
-            positions.reserveCapacity(assets.count)
-            for (index, asset) in assets.enumerated() {
-                positions[asset.localIdentifier] = index
-                switch decisions[asset.localIdentifier] {
-                case LibrarySection.kept.rawValue: kept.append(asset)
-                case LibrarySection.removed.rawValue: removed.append(asset)
-                case nil: pending.append(asset)
-                default: break
-                }
+    private nonisolated func rank(_ asset: PHAsset) -> Int {
+        guard let date = asset.creationDate?.timeIntervalSince1970, date.isFinite else { return Int.max }
+        return -Int((date * 1000).rounded())
+    }
+
+    func reset(generation: UUID) {
+        fetchLimit = 128
+        result = fetchPrefix()
+        cursor = 0
+        self.generation = generation
+    }
+
+    func next(generation: UUID) -> PhotoLibraryPage? {
+        guard generation == self.generation, var result else { return nil }
+        if cursor >= result.count && result.count == fetchLimit {
+            let anchor = cursor > 0 ? result.object(at: min(cursor - 1, result.count - 1)) : nil
+            fetchLimit += 128
+            result = fetchPrefix()
+            self.result = result
+            if let anchor {
+                let newIndex = result.index(of: anchor)
+                // Library changes can shift offsets. Revisit a bounded prefix if
+                // the anchor was deleted; ID filtering prevents duplicates.
+                cursor = newIndex == NSNotFound ? 0 : newIndex + 1
             }
-            let before: (PHAsset, PHAsset) -> Bool = { lhs, rhs in
+        }
+        cursor = min(cursor, result.count)
+        let end = min(cursor + 128, result.count)
+        var entries: [PhotoLibraryPage.Entry] = []
+        for index in cursor..<end {
+            let asset = result.object(at: index)
+            entries.append(.init(asset: asset, id: asset.localIdentifier, position: rank(asset)))
+        }
+        cursor = end
+        return PhotoLibraryPage(entries: entries, hasMore: end < result.count || result.count == fetchLimit)
+    }
+
+    func lookup(_ ids: [String], generation: UUID) -> [PhotoLibraryPage.Entry] {
+        guard generation == self.generation else { return [] }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+        var entries: [PhotoLibraryPage.Entry] = []
+        fetched.enumerateObjects { asset, _, _ in
+            entries.append(.init(asset: asset, id: asset.localIdentifier, position: self.rank(asset)))
+        }
+        return entries
+    }
+}
+
+private enum PhotoLibraryIndex {
+    static func reviewed(_ assets: [PHAsset], section: LibrarySection, decisions: [String: String], dates: [String: Double]) async -> [PHAsset] {
+        await Task.detached(priority: .userInitiated) {
+            var seen: Set<String> = []
+            return assets.filter {
+                let id = $0.localIdentifier
+                return seen.insert(id).inserted && decisions[id] == section.rawValue
+            }.sorted { lhs, rhs in
                 let left = dates[lhs.localIdentifier] ?? 0, right = dates[rhs.localIdentifier] ?? 0
                 if left != right { return left > right }
                 let l = lhs.creationDate ?? .distantPast, r = rhs.creationDate ?? .distantPast
                 if l != r { return l > r }
                 return lhs.localIdentifier < rhs.localIdentifier
             }
-            kept.sort(by: before)
-            removed.sort(by: before)
-            return PhotoLibraryIndex(assets: assets, positions: positions, pending: pending, kept: kept, removed: removed)
         }.value
     }
 }
@@ -90,9 +130,17 @@ private final class PhotoLibrary: ObservableObject {
     @Published private(set) var reviewRevision = 0
     @Published private(set) var isLoading = true
     @Published private(set) var hasLoadedSnapshot = false
+    @Published private(set) var libraryHasMedia = false
     private var refreshTask: Task<Void, Never>?
     private var refreshGeneration = UUID()
     private var preferencesLoaded = false
+    private var pager = PhotoLibraryPager()
+    private var pageTask: Task<Void, Never>?
+    private var collectionTasks: [LibrarySection: Task<Void, Never>] = [:]
+    @Published private(set) var readyCollections: Set<LibrarySection> = []
+    private var requestedCollection: LibrarySection?
+    private var hasMorePages = true
+    private var excludedAssetIDs: Set<String> = []
     private var metadataRevision = 0
     private var assetPositions: [String: Int] = [:]
     private let persistenceQueue = DispatchQueue(label: "PhotoCleaner.review.persistence", qos: .utility)
@@ -140,21 +188,23 @@ private final class PhotoLibrary: ObservableObject {
 
     func refresh(synchronizeEdits: Bool = false) {
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        // Startup/foreground callbacks can arrive together. Do not restart the
-        // same read while it is in progress; mutations never use this shortcut.
-        if synchronizeEdits && status == authorization && isLoading && refreshTask != nil { return }
-        refreshTask?.cancel()
+        if synchronizeEdits && status == authorization && refreshTask != nil { return }
+        refreshTask?.cancel(); pageTask?.cancel(); pageTask = nil
+        for task in collectionTasks.values { task.cancel() }
+        collectionTasks.removeAll(); readyCollections.removeAll()
         refreshGeneration = UUID()
         let generation = refreshGeneration
-        authorization = status
         let metadataAtStart = metadataRevision
+        authorization = status
         guard hasAccess else {
             assets = []; pending = []; kept = []; removed = []; assetPositions = [:]
             favoriteStates.removeAll(); locationStates.removeAll()
-            isLoading = false; hasLoadedSnapshot = false; reviewRevision += 1
+            isLoading = false; hasLoadedSnapshot = false; libraryHasMedia = false; reviewRevision += 1
             return
         }
-        isLoading = true
+        isLoading = pending.isEmpty
+        let worker = PhotoLibraryPager()
+        pager = worker
         refreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             if !preferencesLoaded {
@@ -166,31 +216,96 @@ private final class PhotoLibrary: ObservableObject {
                 guard !Task.isCancelled, generation == refreshGeneration else { return }
                 decisions = stored.0; decisionDates = stored.1; preferencesLoaded = true
             }
-            if !hasLoadedSnapshot {
-                let starter = await PhotoLibraryIndex.fetch(limit: 64)
-                guard !Task.isCancelled, generation == refreshGeneration else { return }
-                assets = starter
-                assetPositions = Dictionary(uniqueKeysWithValues: starter.enumerated().map { ($0.element.localIdentifier, $0.offset) })
-                pending = starter.filter { decisions[$0.localIdentifier] == nil }
-            }
-            let allAssets = await PhotoLibraryIndex.fetch()
+            await worker.reset(generation: generation)
             guard !Task.isCancelled, generation == refreshGeneration else { return }
-            // A user may sort a starter card while indexing. Rebuild from the
-            // latest decisions rather than publishing a stale background result.
+            // Publish only one bounded page. Do not start an unrestricted scan.
+            guard let first = await worker.next(generation: generation), !Task.isCancelled,
+                  generation == refreshGeneration else { return }
+            excludedAssetIDs.removeAll()
+            assets = []; assetPositions = [:]; pending = []
+            hasMorePages = first.hasMore
+            libraryHasMedia = !first.entries.isEmpty
+            mergePage(first.entries, intoQueue: true)
+            hasLoadedSnapshot = true
+            isLoading = pending.isEmpty && first.hasMore
+            if synchronizeEdits && metadataAtStart == metadataRevision {
+                favoriteStates.removeAll(); locationStates.removeAll()
+            }
+            reviewRevision += 1
+            refreshTask = nil
+            ensureQueueBuffer()
+            if let requestedCollection { prepareCollection(requestedCollection) }
+        }
+    }
+
+    private func mergePage(_ entries: [PhotoLibraryPage.Entry], intoQueue: Bool) {
+        var queueIDs = Set(pending.map(\.localIdentifier))
+        for entry in entries where !excludedAssetIDs.contains(entry.id) {
+            // Skipped reviewed records are not retained by the swipe queue.
+            if intoQueue && decisions[entry.id] != nil { continue }
+            if assetPositions[entry.id] == nil { assets.append(entry.asset) }
+            assetPositions[entry.id] = entry.position
+            if intoQueue && queueIDs.insert(entry.id).inserted { pending.append(entry.asset) }
+        }
+        if intoQueue { pending.sort { (assetPositions[$0.localIdentifier] ?? Int.max) < (assetPositions[$1.localIdentifier] ?? Int.max) } }
+    }
+
+    private func ensureQueueBuffer() {
+        guard refreshTask == nil, pageTask == nil, hasMorePages, pending.count < 12, hasAccess else { return }
+        let generation = refreshGeneration
+        let worker = pager
+        isLoading = pending.isEmpty
+        pageTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            while pending.count < 12 && hasMorePages && !Task.isCancelled {
+                guard let page = await worker.next(generation: generation), !Task.isCancelled,
+                      generation == refreshGeneration else { return }
+                hasMorePages = page.hasMore
+                mergePage(page.entries, intoQueue: true)
+                isLoading = pending.isEmpty && hasMorePages
+                if !pending.isEmpty { reviewRevision += 1 }
+                // Release Photos/CPU pressure between bounded reads, even when
+                // many recent records have already been reviewed.
+                do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+            }
+            guard generation == refreshGeneration else { return }
+            isLoading = false
+            pageTask = nil
+        }
+    }
+
+    func collectionReady(_ section: LibrarySection) -> Bool { readyCollections.contains(section) }
+
+    func prepareCollection(_ section: LibrarySection) {
+        requestedCollection = section == .all ? nil : section
+        for other in Array(collectionTasks.keys) where other != section {
+            collectionTasks.removeValue(forKey: other)?.cancel()
+        }
+        guard section != .all, preferencesLoaded, refreshTask == nil, hasAccess,
+              !readyCollections.contains(section), collectionTasks[section] == nil else { return }
+        let generation = refreshGeneration
+        let worker = pager
+        let ids = decisions.compactMap { $0.value == section.rawValue ? $0.key : nil }
+        collectionTasks[section] = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var loaded: [PhotoLibraryPage.Entry] = []
+            for start in stride(from: 0, to: ids.count, by: 128) {
+                let chunk = Array(ids[start..<min(start + 128, ids.count)])
+                let entries = await worker.lookup(chunk, generation: generation)
+                guard !Task.isCancelled, generation == refreshGeneration else { return }
+                loaded.append(contentsOf: entries)
+                await Task.yield()
+            }
             while !Task.isCancelled {
                 let revision = reviewRevision
-                let indexed = await PhotoLibraryIndex.build(assets: allAssets, decisions: decisions, dates: decisionDates)
+                let reviewed = await PhotoLibraryIndex.reviewed(loaded.map(\.asset) + assets, section: section, decisions: decisions, dates: decisionDates)
                 guard !Task.isCancelled, generation == refreshGeneration else { return }
                 if revision != reviewRevision { continue }
-                assets = indexed.assets; assetPositions = indexed.positions
-                if synchronizeEdits && metadataAtStart == metadataRevision {
-                    favoriteStates.removeAll(); locationStates.removeAll()
-                }
-                pending = indexed.pending; kept = indexed.kept; removed = indexed.removed
-                hasLoadedSnapshot = true; isLoading = false
-                refreshRecentAlbum()
+                mergePage(loaded, intoQueue: false)
+                if section == .kept { kept = reviewed } else { removed = reviewed }
+                readyCollections.insert(section)
+                collectionTasks[section] = nil
                 reviewRevision += 1
-                refreshTask = nil
                 return
             }
         }
@@ -245,9 +360,10 @@ private final class PhotoLibrary: ObservableObject {
         }
         let deletedIDs = Set(candidates.map(\.localIdentifier))
         assets.removeAll { deletedIDs.contains($0.localIdentifier) }
+        excludedAssetIDs.formUnion(deletedIDs)
         for id in deletedIDs { assetPositions.removeValue(forKey: id) }
         save(changed: candidates)
-        if isLoading { refresh() }
+        ensureQueueBuffer()
     }
 
     func toggleFavorite(_ asset: PHAsset) async throws -> Bool {
@@ -493,6 +609,7 @@ private final class PhotoLibrary: ObservableObject {
             UserDefaults.standard.set(savedDates, forKey: dateKey)
         }
         reviewRevision += 1
+        ensureQueueBuffer()
     }
 
     func flushPendingWrites() { persistenceQueue.sync {} }
@@ -513,6 +630,7 @@ struct ContentView: View {
     @State private var viewedID: String?
     @StateObject private var photoSlots = PhotoSlotFrames()
     @State private var albumTarget: MediaSelection?
+    @State private var mainInfoTarget: MediaSelection?
     @State private var heartFeedback: HeartFeedback?
     @State private var isUpdatingFavorite = false
     @State private var isUndoing = false
@@ -558,6 +676,7 @@ struct ContentView: View {
         .task { library.refresh(synchronizeEdits: true) }
         .onChange(of: appTab) { _, tab in
             if tab == .swipe { switchSection(.all) }
+            else { library.prepareCollection(.all) }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
@@ -568,7 +687,7 @@ struct ContentView: View {
                 library.refresh(synchronizeEdits: true)
             }
         }
-        .background(ShakeUndoReceiver(enabled: appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && playing == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
+        .background(ShakeUndoReceiver(enabled: appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && mainInfoTarget == nil && playing == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
             undoPreviousAction()
         })
     }
@@ -579,7 +698,7 @@ struct ContentView: View {
             if library.hasAccess {
                 if library.authorization == .limited { limitedAccessNotice }
                 if section == .all { swipeArea }
-                else if library.isLoading && !library.hasLoadedSnapshot {
+                else if !library.collectionReady(section) {
                     ProgressView("Loading your collection…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else { collection(for: section) }
             } else {
@@ -619,6 +738,7 @@ struct ContentView: View {
             Button("OK", role: .cancel) { photoActionError = nil }
         } message: { Text(photoActionError ?? "Please try again.") }
         .sheet(item: $playing) { selection in VideoPlayback(asset: selection.asset) }
+        .sheet(item: $mainInfoTarget) { PhotoInformation(library: library, asset: $0.asset) }
         .sheet(item: $albumTarget) { selection in
             AlbumPicker(library: library, asset: selection.asset)
         }
@@ -631,6 +751,7 @@ struct ContentView: View {
         withTransaction(transaction) {
             section = destination
             offset = .zero
+            library.prepareCollection(destination)
         }
     }
 
@@ -723,7 +844,7 @@ struct ContentView: View {
                 } else if library.isLoading {
                     ProgressView("Loading photos…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ContentUnavailableView(library.assets.isEmpty ? "No photos yet" : "All caught up", systemImage: "checkmark.circle", description: Text("Your kept and removed items are in the menu. New photos will appear here."))
+                    ContentUnavailableView(library.libraryHasMedia ? "All caught up" : "No photos yet", systemImage: "checkmark.circle", description: Text("Your kept and removed items are in the menu. New photos will appear here."))
                 }
                 Spacer(minLength: 8)
             }
@@ -756,14 +877,17 @@ struct ContentView: View {
             }
             .overlay(alignment: .bottomLeading) {
                 if front {
-                    Button { openAlbums(for: asset) } label: {
-                        Image(systemName: "rectangle.stack.badge.plus")
-                            .font(.system(size: 17, weight: .medium))
-                            .frame(width: 44, height: 44)
-                            .background(.ultraThinMaterial, in: Circle())
+                    HStack(spacing: 10) {
+                        Button { openAlbums(for: asset) } label: {
+                            Image(systemName: "rectangle.stack").frame(width: 44, height: 44)
+                        }.accessibilityLabel("Add to Album")
+                        Button { mainInfoTarget = MediaSelection(asset: asset) } label: {
+                            Label("Info", systemImage: "info.circle")
+                                .font(.caption.weight(.semibold)).padding(.horizontal, 12).frame(height: 44)
+                        }.accessibilityLabel("Photo information")
                     }
-                    .buttonStyle(.plain).padding(16)
-                    .accessibilityLabel("Add to album")
+                    .buttonStyle(.plain).font(.system(size: 17, weight: .medium))
+                    .padding(5).background(.ultraThinMaterial, in: Capsule()).padding(16)
                 }
             }
             .overlay(alignment: .top) {
@@ -809,7 +933,7 @@ struct ContentView: View {
             .contentShape(RoundedRectangle(cornerRadius: 28))
             .highPriorityGesture(swipeGesture(for: asset, size: size))
             .overlay {
-                PinchMotionSurface(active: front && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && albumTarget == nil && playing == nil) { motion in
+                PinchMotionSurface(active: front && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && albumTarget == nil && mainInfoTarget == nil && playing == nil) { motion in
                     if motion.ended { cardPinching = false }
                     else {
                         cardPinching = true
@@ -1995,7 +2119,7 @@ private struct CollectionDetail: View {
                     Button {
                         if let current { infoTarget = MediaSelection(asset: current) }
                     } label: {
-                        Image(systemName: "info.circle").font(.title3).frame(width: 44, height: 44)
+                        Label("Info", systemImage: "info.circle").font(.caption.weight(.semibold)).frame(minWidth: 48, minHeight: 44)
                     }
                     .disabled(current == nil).accessibilityLabel("Photo information")
                     Spacer(minLength: 8)

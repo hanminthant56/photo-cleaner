@@ -285,3 +285,15 @@ Return All is now a separate request kind and always opens confirmation, even if
 ## Kept header and thumbnail favorites
 
 The Kept header no longer includes Share, including during selection. Sharing remains in the selected-item bottom bar and individual viewer. Favorited Kept thumbnails show a small bottom-left heart badge, using the same confirmed Photos favorite state as the viewer. The badge stays clear of the selection/video indicator, does not intercept taps, and is included in the thumbnail’s accessibility value.
+
+## Multiple-album manager and separate add confirmation
+
+The Kept individual viewer now has one plain album icon that always opens the album manager. It lists Saved Albums (each with a confirmed, album-specific remove control), New Album, and Other Albums. The manager stays open after adding/removing so the same photo can be saved to multiple albums. Removing membership never deletes the original or removes membership from other albums. Read-only saved albums remain visible with removal disabled. Name collision checks remain case-insensitive.
+
+Selection-toolbar album access is strictly add-only, even if just one item is selected. It shows New Album and existing editable Albums, without saved-membership lists or removal actions. Multiple-item calls cannot enable membership management. The existing add service subtracts current album members and deduplicates input IDs, so mixed selections skip already-present items and continue with the others; no removal request is made during addition.
+
+Tapping an existing album opens Add to Album confirmation by default. Confirming with “Don’t show next time” disables future album-manager add prompts; Cancel does not change the preference or album contents. Settings → Albums → Confirm Adding to Album restores them. This preference is independent of Return-icon prompts and Return All, which still always confirms. New Album uses its explicit Create & Add confirmation. Existing swipe-up quick-save behavior is unchanged.
+
+Album metadata for the manager loads off the main actor. Selection mode does not load individual membership details. Successful writes refresh the list and show a short notice; card-save flows still move the item to Kept and close as before.
+
+Device validation: save a single Kept photo to A and B; confirm both memberships in Photos; remove A with confirmation and verify B/original/Kept remain; cancel removal; re-add A. Test readonly albums, case-insensitive name rejection, default/opt-out/cancel/re-enable add prompts, and independence from Return All. Select one/many/all items from the grid: verify add-only UI, add a mixed-existing batch to A, repeat it, and verify no duplicates or unintended removals. Xcode compilation and real PhotoKit/modal timing require device testing.

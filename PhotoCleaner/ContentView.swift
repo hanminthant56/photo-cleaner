@@ -24,6 +24,7 @@ private enum AppTab: String, CaseIterable, Hashable {
 
 private enum AppPreferences {
     static let confirmQueueReturn = "PhotoCleaner.confirmQueueReturn.v1"
+    static let confirmAlbumAdd = "PhotoCleaner.confirmAlbumAdd.v1"
 }
 
 @MainActor
@@ -259,14 +260,25 @@ private final class PhotoLibrary: ObservableObject {
     }
 
     func remove(_ asset: PHAsset, from album: PHAssetCollection) async throws {
+        _ = try await remove([asset], from: album)
+    }
+
+    func remove(_ assets: [PHAsset], from album: PHAssetCollection) async throws -> Int {
         guard album.canPerform(.removeContent) else {
-            throw NSError(domain: "PhotoCleaner", code: 9, userInfo: [NSLocalizedDescriptionKey: "This album is read-only. The photo remains in it."])
+            throw NSError(domain: "PhotoCleaner", code: 9, userInfo: [NSLocalizedDescriptionKey: "This album is read-only. Its items were not changed."])
         }
-        try await PHPhotoLibrary.shared().performChanges {
-            PHAssetCollectionChangeRequest(for: album)?.removeAssets([asset] as NSArray)
+        let existing = PHAsset.fetchAssets(in: album, options: nil)
+        var ids: Set<String> = []
+        existing.enumerateObjects { asset, _, _ in ids.insert(asset.localIdentifier) }
+        let present = assets.filter { ids.remove($0.localIdentifier) != nil }
+        if !present.isEmpty {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetCollectionChangeRequest(for: album)?.removeAssets(present as NSArray)
+            }
         }
         lastAction = nil
         refresh()
+        return present.count
     }
 
     func undoPreviousAction() async throws -> Bool {
@@ -337,6 +349,7 @@ struct ContentView: View {
     @State private var section: LibrarySection = .all
     @State private var appTab: AppTab = .swipe
     @AppStorage(AppPreferences.confirmQueueReturn) private var askBeforeQueueReturn = true
+    @AppStorage(AppPreferences.confirmAlbumAdd) private var askBeforeAlbumAdd = true
     @State private var offset: CGSize = .zero
     @State private var isDismissing = false
     @State private var playing: MediaSelection?
@@ -802,6 +815,10 @@ struct ContentView: View {
                 Toggle("Return to Swipe Queue", isOn: $askBeforeQueueReturn)
             } header: { Text("Confirmations") }
               footer: { Text("Ask when using the Return icon on a photo or selection. Turn this on to restore prompts after choosing Don’t show next time. Return All always requires confirmation.") }
+            Section {
+                Toggle("Confirm Adding to Album", isOn: $askBeforeAlbumAdd)
+            } header: { Text("Albums") }
+              footer: { Text("Ask before adding items to an existing album from the album manager. Turn this on to restore prompts after choosing Don’t show next time. Items already in that album are always skipped.") }
         }
         .scrollContentBackground(.hidden)
         .tint(.mint)
@@ -1008,7 +1025,7 @@ private struct CollectionBrowser: View {
 
     var body: some View {
         collectionContent
-        .sheet(item: $albumSelection) { AlbumPicker(library: library, assets: $0.assets) }
+        .sheet(item: $albumSelection) { AlbumPicker(library: library, assets: $0.assets, manageMemberships: false) }
         .sheet(item: $sharing.payload, onDismiss: { sharing.cleanUp() }) { payload in
             SystemMediaShare(urls: payload.urls) { sharing.payload = nil }
         }
@@ -1214,7 +1231,7 @@ private struct CollectionBrowser: View {
                 Spacer(minLength: 8)
                 if section == .kept {
                     Button { albumSelection = AlbumSelection(assets: chosen) } label: {
-                        Image(systemName: "rectangle.stack.badge.plus").frame(width: 44, height: 44)
+                        Image(systemName: "rectangle.stack").frame(width: 44, height: 44)
                     }.accessibilityLabel("Add selected items to Album")
                     Spacer(minLength: 8)
                     Button { sharing.prepare(chosen) } label: {
@@ -1753,9 +1770,6 @@ private struct CollectionDetail: View {
     @State private var confirmedReturn: QueueReturnRequest?
     @AppStorage(AppPreferences.confirmQueueReturn) private var askBeforeQueueReturn = true
     @State private var isUpdatingMedia = false
-    @State private var memberships: [PHAssetCollection] = []
-    @State private var choosingMembership = false
-    @State private var removalRequest: AlbumRemoval?
     @State private var albumSelection: AlbumSelection?
     @State private var favoriteFeedback: HeartFeedback?
     @StateObject private var sharing = MediaSharePreparation()
@@ -1865,10 +1879,8 @@ private struct CollectionDetail: View {
                 zoom = PhotoZoom()
             }
         }
-        .task(id: currentID) { updateMemberships() }
         .onChange(of: library.reviewRevision) { _, _ in
             guard !isRestoring else { return }
-            updateMemberships()
             items = library.items(in: section)
             itemIndices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.localIdentifier, $0.offset) })
             if itemIndices[currentID] == nil, let first = items.first {
@@ -1891,32 +1903,9 @@ private struct CollectionDetail: View {
                 queueReturn = nil
             }
         }
-        .sheet(item: $albumSelection, onDismiss: { updateMemberships() }) { AlbumPicker(library: library, assets: $0.assets) }
+        .sheet(item: $albumSelection) { AlbumPicker(library: library, assets: $0.assets) }
         .sheet(item: $sharing.payload, onDismiss: { sharing.cleanUp() }) { payload in
             SystemMediaShare(urls: payload.urls) { sharing.payload = nil }
-        }
-        .confirmationDialog("Albums", isPresented: $choosingMembership, titleVisibility: .visible) {
-            ForEach(memberships, id: \.localIdentifier) { album in
-                Button("Remove from \(album.localizedTitle ?? "Album")", role: .destructive) {
-                    guard let current else { return }
-                    let request = AlbumRemoval(asset: current, album: album)
-                    choosingMembership = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { removalRequest = request }
-                }
-            }
-            Button("Add to Another Album") {
-                guard let current else { return }
-                let selection = AlbumSelection(assets: [current])
-                choosingMembership = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { albumSelection = selection }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
-        .confirmationDialog("Remove from album?", isPresented: Binding(get: { removalRequest != nil }, set: { if !$0 { removalRequest = nil } }), titleVisibility: .visible, presenting: removalRequest) { request in
-            Button("Remove from Album", role: .destructive) { removeFromAlbum(request) }
-            Button("Cancel", role: .cancel) { removalRequest = nil }
-        } message: { request in
-            Text("Remove this item from “\(request.album.localizedTitle ?? "Album")”? It will stay in Kept and your iPhone photo library.")
         }
         .alert("Couldn’t share", isPresented: Binding(get: { sharing.error != nil }, set: { if !$0 { sharing.error = nil } })) {
             Button("OK", role: .cancel) { sharing.error = nil }
@@ -1957,15 +1946,8 @@ private struct CollectionDetail: View {
                         }.accessibilityLabel(library.isFavorite(current) ? "Remove from Favorites" : "Add to Favorites")
                         Spacer(minLength: 8)
                         Button { openAlbumControl() } label: {
-                            Image(systemName: memberships.isEmpty ? "rectangle.stack.badge.plus" : "rectangle.stack.fill")
-                                .frame(width: 44, height: 44)
-                                .overlay(alignment: .topTrailing) {
-                                    if !memberships.isEmpty {
-                                        Image(systemName: "checkmark.circle.fill").font(.caption)
-                                            .foregroundStyle(.mint).background(.black, in: Circle())
-                                    }
-                                }
-                        }.accessibilityLabel(memberships.isEmpty ? "Add to Album" : "Manage Album Membership")
+                            Image(systemName: "rectangle.stack").frame(width: 44, height: 44)
+                        }.accessibilityLabel("Manage Albums")
                         Spacer(minLength: 8)
                         Button { sharing.prepare([current]) } label: {
                             Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
@@ -2016,34 +1998,14 @@ private struct CollectionDetail: View {
                 pageDrag = 0
                 returnDrag = .zero
                 isRestoring = false
-                updateMemberships()
-            }
+                }
             UIAccessibility.post(notification: .announcement, argument: "Returned to Swipe Queue")
         }
     }
 
-    private func updateMemberships() {
-        if let current, section == .kept { memberships = library.albums(containing: current) }
-        else { memberships = [] }
-    }
-
     private func openAlbumControl() {
         guard let current else { return }
-        updateMemberships()
-        if memberships.isEmpty { albumSelection = AlbumSelection(assets: [current]) }
-        else if memberships.count == 1 { removalRequest = AlbumRemoval(asset: current, album: memberships[0]) }
-        else { choosingMembership = true }
-    }
-
-    private func removeFromAlbum(_ request: AlbumRemoval) {
-        guard !isUpdatingMedia else { return }
-        isUpdatingMedia = true
-        removalRequest = nil
-        Task { @MainActor in
-            do { try await library.remove(request.asset, from: request.album); updateMemberships() }
-            catch { deletionError = error.localizedDescription }
-            isUpdatingMedia = false
-        }
+        albumSelection = AlbumSelection(assets: [current])
     }
 
     private func toggleViewerFavorite() {
@@ -2316,12 +2278,6 @@ private struct AlbumSelection: Identifiable {
     let assets: [PHAsset]
 }
 
-private struct AlbumRemoval: Identifiable {
-    let id = UUID()
-    let asset: PHAsset
-    let album: PHAssetCollection
-}
-
 private struct MediaSharePayload: Identifiable {
     let id = UUID()
     let urls: [URL]
@@ -2400,75 +2356,210 @@ private struct SystemMediaShare: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
+private struct AlbumDestination: Identifiable {
+    let album: PHAssetCollection
+    var id: String { album.localIdentifier }
+}
+
+private struct AlbumOverview {
+    let albums: [PHAssetCollection]
+    let counts: [String: Int]
+
+    static func load(assetIDs: Set<String>) async -> AlbumOverview {
+        await Task.detached(priority: .userInitiated) {
+            let options = PHFetchOptions()
+            options.sortDescriptors = [NSSortDescriptor(key: "localizedTitle", ascending: true)]
+            let fetched = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: options)
+            var albums: [PHAssetCollection] = []
+            var counts: [String: Int] = [:]
+            fetched.enumerateObjects { album, _, stop in
+                guard !Task.isCancelled else { stop.pointee = true; return }
+                albums.append(album)
+                if !assetIDs.isEmpty {
+                    let members = PHAsset.fetchAssets(in: album, options: nil)
+                    var count = 0
+                    members.enumerateObjects { asset, _, stop in
+                        if assetIDs.contains(asset.localIdentifier) { count += 1 }
+                        if count == assetIDs.count { stop.pointee = true }
+                    }
+                    counts[album.localIdentifier] = count
+                }
+            }
+            return AlbumOverview(albums: albums, counts: counts)
+        }.value
+    }
+}
+
+private struct AlbumAddConfirmation: View {
+    let name: String
+    let count: Int
+    let confirm: () -> Void
+    @AppStorage(AppPreferences.confirmAlbumAdd) private var askBeforeAlbumAdd = true
+    @Environment(\.dismiss) private var dismiss
+    @State private var dontShowNextTime = false
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 20) {
+                Image(systemName: "rectangle.stack.badge.plus").font(.title).foregroundStyle(.mint)
+                Text("Add to “\(name)”?").font(.title3.weight(.semibold)).multilineTextAlignment(.center)
+                Text("Add \(count) selected item(s). Items already in this album will be skipped. Other albums stay unchanged.")
+                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Toggle("Don’t show next time", isOn: $dontShowNextTime).font(.subheadline).tint(.mint)
+                Button {
+                    if dontShowNextTime { askBeforeAlbumAdd = false }
+                    confirm()
+                } label: {
+                    Text("Add to Album").font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity).padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent).tint(.mint).foregroundStyle(.black)
+                Button("Cancel", role: .cancel) { dismiss() }
+            }.padding(24)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .preferredColorScheme(.dark)
+    }
+}
+
 private struct AlbumPicker: View {
     @ObservedObject var library: PhotoLibrary
     let assets: [PHAsset]
     let markKept: Bool
+    let manageMemberships: Bool
+    @AppStorage(AppPreferences.confirmAlbumAdd) private var askBeforeAlbumAdd = true
     @Environment(\.dismiss) private var dismiss
     @State private var albums: [PHAssetCollection] = []
+    @State private var counts: [String: Int] = [:]
+    @State private var isLoading = true
     @State private var creating = false
     @State private var title = ""
     @State private var isSaving = false
     @State private var errorMessage: String?
-    @State private var saved = false
-    @State private var savedAlbumTitle = ""
-    @State private var savedCount = 0
-    @State private var skippedCount = 0
+    @State private var notice: String?
+    @State private var addRequest: AlbumDestination?
+    @State private var confirmedAdd: AlbumDestination?
+    @State private var removeRequest: AlbumDestination?
 
     init(library: PhotoLibrary, asset: PHAsset) {
         self.library = library
         self.assets = [asset]
         self.markKept = true
+        self.manageMemberships = false
     }
 
-    init(library: PhotoLibrary, assets: [PHAsset]) {
+    init(library: PhotoLibrary, assets: [PHAsset], manageMemberships: Bool = true) {
         self.library = library
-        self.assets = assets
+        var ids: Set<String> = []
+        let unique = assets.filter { ids.insert($0.localIdentifier).inserted }
+        self.assets = unique
         self.markKept = false
+        self.manageMemberships = manageMemberships && unique.count == 1
+    }
+
+    private var savedAlbums: [PHAssetCollection] {
+        albums.filter { (counts[$0.localIdentifier] ?? 0) > 0 }
+    }
+    private var availableAlbums: [PHAssetCollection] {
+        albums.filter { $0.canPerform(.addContent) && (!manageMemberships || (counts[$0.localIdentifier] ?? 0) == 0) }
     }
 
     var body: some View {
+        albumList
+            .sheet(item: $addRequest, onDismiss: {
+                if let request = confirmedAdd {
+                    confirmedAdd = nil
+                    save(to: request.album)
+                }
+            }) { request in
+                AlbumAddConfirmation(name: request.album.localizedTitle ?? "Album", count: assets.count) {
+                    confirmedAdd = request
+                    addRequest = nil
+                }
+            }
+            .confirmationDialog("Remove from album?", isPresented: Binding(
+                get: { removeRequest != nil }, set: { if !$0 { removeRequest = nil } }
+            ), titleVisibility: .visible, presenting: removeRequest) { request in
+                Button("Remove from Album", role: .destructive) { remove(from: request.album) }
+                Button("Cancel", role: .cancel) { removeRequest = nil }
+            } message: { request in
+                Text("Remove this item from “\(request.album.localizedTitle ?? "Album")”? It will remain in Kept, Apple Photos, and its other albums.")
+            }
+            .alert("New Album", isPresented: $creating) {
+                TextField("Album name", text: $title)
+                Button("Create & Add") { save(to: nil) }
+                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("Create a uniquely named album and add the selected items. Capitalization does not make a name unique.") }
+            .alert("Couldn’t update album", isPresented: Binding(
+                get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { errorMessage = nil }
+            } message: { Text(errorMessage ?? "Please try again.") }
+    }
+
+    private var albumList: some View {
         NavigationStack {
             List {
-                Button { title = ""; creating = true } label: {
-                    Label("New Album", systemImage: "plus")
-                        .font(.body.weight(.medium)).foregroundStyle(.mint)
-                        .padding(.vertical, 8)
+                if manageMemberships {
+                    Section("Saved Albums") {
+                        if savedAlbums.isEmpty && !isLoading {
+                            Text("Not saved to an album yet").font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        ForEach(savedAlbums, id: \.localIdentifier) { album in
+                            HStack(spacing: 14) {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.mint)
+                                Text(album.localizedTitle ?? "Untitled Album")
+                                Spacer()
+                                Button(role: .destructive) { removeRequest = AlbumDestination(album: album) } label: {
+                                    Image(systemName: "minus.circle").frame(width: 44, height: 44)
+                                }
+                                .buttonStyle(.plain).foregroundStyle(.red)
+                                .disabled(!album.canPerform(.removeContent))
+                                .accessibilityLabel("Remove from \(album.localizedTitle ?? "album")")
+                            }
+                        }
+                    }
                 }
                 Section {
-                    ForEach(albums, id: \.localIdentifier) { album in
-                        Button { save(to: album) } label: {
+                    Button { title = ""; creating = true } label: {
+                        Label("New Album", systemImage: "plus").foregroundStyle(.mint).padding(.vertical, 8)
+                    }.buttonStyle(.plain)
+                }
+                Section(manageMemberships ? "Other Albums" : "Albums") {
+                    ForEach(availableAlbums, id: \.localIdentifier) { album in
+                        Button { requestAdd(to: album) } label: {
                             HStack(spacing: 14) {
                                 Image(systemName: "rectangle.stack").foregroundStyle(.secondary)
                                 Text(album.localizedTitle ?? "Untitled Album").foregroundStyle(.primary)
                                 Spacer()
-                                Image(systemName: "plus").font(.caption).foregroundStyle(.tertiary)
-                            }.padding(.vertical, 8)
-                        }
+                                Image(systemName: "plus").font(.caption).foregroundStyle(.mint)
+                            }.padding(.vertical, 10)
+                        }.buttonStyle(.plain)
                     }
-                } header: { Text("Your albums") }
-                if albums.isEmpty {
-                    Text("Create an album to give this memory a home.")
-                        .font(.subheadline).foregroundStyle(.secondary)
+                    if availableAlbums.isEmpty && !isLoading {
+                        Text("Create an album to add your items.").font(.subheadline).foregroundStyle(.secondary)
+                    }
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Add to Album")
+            .navigationTitle(manageMemberships ? "Albums" : "Add to Album")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(isSaving) } }
-            .disabled(isSaving)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(isSaving) } }
+            .disabled(isSaving || isLoading)
             .overlay {
-                if isSaving {
-                    VStack(spacing: 12) {
-                        if saved { Image(systemName: "checkmark").font(.title2).foregroundStyle(.mint) }
-                        else { ProgressView() }
-                        Text(saved ? (savedCount == 0 ? "Already in \(savedAlbumTitle)" : "Added to \(savedAlbumTitle)") + (markKept ? " · Kept" : "") : "Saving…")
-                            .font(.subheadline.weight(.medium)).multilineTextAlignment(.center)
-                        if saved && skippedCount > 0 && savedCount > 0 {
-                            Text("\(savedCount) added · \(skippedCount) already there")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }.padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22))
+                if isSaving || (isLoading && albums.isEmpty) {
+                    ProgressView(isSaving ? "Saving…" : "Loading albums…")
+                        .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if let notice {
+                    Label(notice, systemImage: "checkmark")
+                        .font(.caption.weight(.medium)).multilineTextAlignment(.center)
+                        .padding(14).frame(maxWidth: .infinity)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)).padding(16)
                 }
             }
         }
@@ -2476,46 +2567,69 @@ private struct AlbumPicker: View {
         .presentationDragIndicator(.visible)
         .preferredColorScheme(.dark)
         .interactiveDismissDisabled(isSaving)
-        .task { albums = library.editableAlbums() }
-        .alert("New Album", isPresented: $creating) {
-            TextField("Album name", text: $title)
-            Button("Create & Add") { save(to: nil) }
-                .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            Button("Cancel", role: .cancel) {}
-        } message: { Text("Create an album in Apple Photos and add \(assets.count) item(s). Album names must be unique.") }
-        .alert("Couldn’t add to album", isPresented: Binding(
-            get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) { errorMessage = nil }
-        } message: { Text(errorMessage ?? "Please try again.") }
+        .task { await reloadAlbums() }
+        .task(id: notice) {
+            guard notice != nil else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            notice = nil
+        }
+    }
+
+    private func reloadAlbums() async {
+        isLoading = true
+        // Selection mode never loads or exposes individual photo memberships.
+        let overview = await AlbumOverview.load(assetIDs: manageMemberships ? Set(assets.map(\.localIdentifier)) : [])
+        guard !Task.isCancelled else { return }
+        albums = overview.albums
+        counts = overview.counts
+        isLoading = false
+    }
+
+    private func requestAdd(to album: PHAssetCollection) {
+        guard !isSaving, !isLoading else { return }
+        if askBeforeAlbumAdd { addRequest = AlbumDestination(album: album) }
+        else { save(to: album) }
     }
 
     private func save(to album: PHAssetCollection?) {
         guard !isSaving else { return }
-        let albumName = album?.localizedTitle ?? title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !albumName.isEmpty else { return }
+        let name = album?.localizedTitle ?? title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
         isSaving = true
         Task { @MainActor in
             do {
-                let uniqueCount = Set(assets.map(\.localIdentifier)).count
-                if let album {
-                    savedCount = try await library.add(assets, to: album, recordReviewUndo: markKept)
-                } else {
-                    try await library.createAlbum(named: albumName, adding: assets, recordReviewUndo: markKept)
-                    savedCount = uniqueCount
+                let added: Int
+                if let album { added = try await library.add(assets, to: album, recordReviewUndo: markKept) }
+                else {
+                    try await library.createAlbum(named: name, adding: assets, recordReviewUndo: markKept)
+                    added = assets.count
                 }
-                skippedCount = uniqueCount - savedCount
-                // Album writes must succeed before changing the review decision.
                 if markKept { for asset in assets { library.decide(asset, section: .kept) } }
-                savedAlbumTitle = albumName
-                withAnimation(.easeInOut(duration: 0.2)) { saved = true }
+                let skipped = assets.count - added
+                notice = added == 0 ? "Already in \(name)" : "Added to \(name)" + (skipped > 0 ? " · \(skipped) already there" : "")
+                await reloadAlbums()
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
-                try? await Task.sleep(for: .milliseconds(650))
-                dismiss()
-            } catch {
-                isSaving = false
-                errorMessage = error.localizedDescription
-            }
+                if markKept {
+                    try? await Task.sleep(for: .milliseconds(650))
+                    dismiss()
+                }
+            } catch { errorMessage = error.localizedDescription }
+            isSaving = false
+        }
+    }
+
+    private func remove(from album: PHAssetCollection) {
+        guard manageMemberships, !isSaving else { return }
+        isSaving = true
+        removeRequest = nil
+        Task { @MainActor in
+            do {
+                _ = try await library.remove(assets, from: album)
+                notice = "Removed from \(album.localizedTitle ?? "Album")"
+                await reloadAlbums()
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            } catch { errorMessage = error.localizedDescription }
+            isSaving = false
         }
     }
 }

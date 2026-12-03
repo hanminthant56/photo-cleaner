@@ -28,14 +28,14 @@ private final class MainThreadProbe: @unchecked Sendable {
 
     func setActive(_ active: Bool) {
         queue.async { [self] in
-            generation += 1
-            timer?.cancel(); timer = nil
-            waitingSince = nil; reported = false
+            self.generation += 1
+            self.timer?.cancel(); self.timer = nil
+            self.waitingSince = nil; self.reported = false
             guard active else { return }
-            let source = DispatchSource.makeTimerSource(queue: queue)
+            let source = DispatchSource.makeTimerSource(queue: self.queue)
             source.schedule(deadline: .now(), repeating: 1, leeway: .milliseconds(200))
             source.setEventHandler { [weak self] in self?.tick() }
-            timer = source
+            self.timer = source
             source.resume()
         }
     }
@@ -53,10 +53,10 @@ private final class MainThreadProbe: @unchecked Sendable {
         let token = generation
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.queue.async { [self] in
-                guard token == generation else { return }
-                if reported { LaunchDiagnostics.mark("Main queue responding again after \(ProcessInfo.processInfo.systemUptime - now)s") }
-                waitingSince = nil; reported = false
+            self.queue.async {
+                guard token == self.generation else { return }
+                if self.reported { LaunchDiagnostics.mark("Main queue responding again after \(ProcessInfo.processInfo.systemUptime - now)s") }
+                self.waitingSince = nil; self.reported = false
             }
         }
     }

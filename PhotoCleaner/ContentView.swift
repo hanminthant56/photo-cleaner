@@ -31,14 +31,75 @@ private enum AppPreferences {
     static let confirmAlbumAdd = "PhotoCleaner.confirmAlbumAdd.v1"
 }
 
+private struct PhotoLibraryIndex {
+    let assets: [PHAsset]
+    let positions: [String: Int]
+    let pending: [PHAsset]
+    let kept: [PHAsset]
+    let removed: [PHAsset]
+
+    static func fetch(limit: Int? = nil) async -> [PHAsset] {
+        await Task.detached(priority: .userInitiated) {
+            let options = PHFetchOptions()
+            options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            options.wantsIncrementalChangeDetails = false
+            if let limit { options.fetchLimit = limit }
+            let result = PHAsset.fetchAssets(with: options)
+            var assets: [PHAsset] = []
+            assets.reserveCapacity(result.count)
+            result.enumerateObjects { asset, _, stop in
+                if Task.isCancelled { stop.pointee = true }
+                else { assets.append(asset) }
+            }
+            return assets
+        }.value
+    }
+
+    static func build(assets: [PHAsset], decisions: [String: String], dates: [String: Double]) async -> PhotoLibraryIndex {
+        await Task.detached(priority: .userInitiated) {
+            var pending: [PHAsset] = [], kept: [PHAsset] = [], removed: [PHAsset] = []
+            var positions: [String: Int] = [:]
+            positions.reserveCapacity(assets.count)
+            for (index, asset) in assets.enumerated() {
+                positions[asset.localIdentifier] = index
+                switch decisions[asset.localIdentifier] {
+                case LibrarySection.kept.rawValue: kept.append(asset)
+                case LibrarySection.removed.rawValue: removed.append(asset)
+                case nil: pending.append(asset)
+                default: break
+                }
+            }
+            let before: (PHAsset, PHAsset) -> Bool = { lhs, rhs in
+                let left = dates[lhs.localIdentifier] ?? 0, right = dates[rhs.localIdentifier] ?? 0
+                if left != right { return left > right }
+                let l = lhs.creationDate ?? .distantPast, r = rhs.creationDate ?? .distantPast
+                if l != r { return l > r }
+                return lhs.localIdentifier < rhs.localIdentifier
+            }
+            kept.sort(by: before)
+            removed.sort(by: before)
+            return PhotoLibraryIndex(assets: assets, positions: positions, pending: pending, kept: kept, removed: removed)
+        }.value
+    }
+}
+
 @MainActor
 private final class PhotoLibrary: ObservableObject {
     @Published var assets: [PHAsset] = []
     @Published private(set) var reviewRevision = 0
-    @Published var decisions: [String: String]
+    @Published private(set) var isLoading = true
+    @Published private(set) var hasLoadedSnapshot = false
+    private var refreshTask: Task<Void, Never>?
+    private var refreshGeneration = UUID()
+    private var preferencesLoaded = false
+    private var metadataRevision = 0
+    private var assetPositions: [String: Int] = [:]
+    private let persistenceQueue = DispatchQueue(label: "PhotoCleaner.review.persistence", qos: .utility)
+    @Published var decisions: [String: String] = [:]
     @Published private(set) var favoriteStates: [String: Bool] = [:]
     @Published private(set) var locationStates: [String: CLLocation] = [:]
-    @Published private(set) var decisionDates: [String: Double]
+    @Published private(set) var decisionDates: [String: Double] = [:]
     @Published var authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published private(set) var pending: [PHAsset] = []
     @Published private(set) var kept: [PHAsset] = []
@@ -56,11 +117,7 @@ private final class PhotoLibrary: ObservableObject {
     private let storageKey = "PhotoCleaner.decisions.v1"
     private let datesKey = "PhotoCleaner.decisionDates.v1"
 
-    init() {
-        decisions = UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String] ?? [:]
-        decisionDates = UserDefaults.standard.dictionary(forKey: datesKey) as? [String: Double] ?? [:]
-        refreshRecentAlbum()
-    }
+    init() {}
 
     var hasAccess: Bool { authorization == .authorized || authorization == .limited }
 
@@ -69,20 +126,6 @@ private final class PhotoLibrary: ObservableObject {
         case .all: return pending
         case .kept: return kept
         case .removed: return removed
-        }
-    }
-
-    private func orderedItems(in section: LibrarySection) -> [PHAsset] {
-        return assets.filter { decisions[$0.localIdentifier] == section.rawValue }.sorted { lhs, rhs in
-            let left = decisionDates[lhs.localIdentifier] ?? 0
-            let right = decisionDates[rhs.localIdentifier] ?? 0
-            if left != right { return left > right }
-            // Older installations did not record review times. Keep their
-            // existing newest-photo-first order, with a stable tie-breaker.
-            let leftCreated = lhs.creationDate ?? .distantPast
-            let rightCreated = rhs.creationDate ?? .distantPast
-            if leftCreated != rightCreated { return leftCreated > rightCreated }
-            return lhs.localIdentifier < rhs.localIdentifier
         }
     }
 
@@ -96,19 +139,61 @@ private final class PhotoLibrary: ObservableObject {
     }
 
     func refresh(synchronizeEdits: Bool = false) {
-        if synchronizeEdits { favoriteStates.removeAll(); locationStates.removeAll() }
-        authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        guard hasAccess else { assets = []; pending = []; kept = []; removed = []; reviewRevision += 1; return }
-        let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        let result = PHAsset.fetchAssets(with: options)
-        var loaded: [PHAsset] = []
-        result.enumerateObjects { asset, _, _ in loaded.append(asset) }
-        assets = loaded
-        reviewRevision += 1
-        rebuildQueue()
-        refreshRecentAlbum()
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        // Startup/foreground callbacks can arrive together. Do not restart the
+        // same read while it is in progress; mutations never use this shortcut.
+        if synchronizeEdits && status == authorization && isLoading && refreshTask != nil { return }
+        refreshTask?.cancel()
+        refreshGeneration = UUID()
+        let generation = refreshGeneration
+        authorization = status
+        let metadataAtStart = metadataRevision
+        guard hasAccess else {
+            assets = []; pending = []; kept = []; removed = []; assetPositions = [:]
+            favoriteStates.removeAll(); locationStates.removeAll()
+            isLoading = false; hasLoadedSnapshot = false; reviewRevision += 1
+            return
+        }
+        isLoading = true
+        refreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !preferencesLoaded {
+                let keys = (storageKey, datesKey)
+                let stored = await Task.detached(priority: .userInitiated) {
+                    (UserDefaults.standard.dictionary(forKey: keys.0) as? [String: String] ?? [:],
+                     UserDefaults.standard.dictionary(forKey: keys.1) as? [String: Double] ?? [:])
+                }.value
+                guard !Task.isCancelled, generation == refreshGeneration else { return }
+                decisions = stored.0; decisionDates = stored.1; preferencesLoaded = true
+            }
+            if !hasLoadedSnapshot {
+                let starter = await PhotoLibraryIndex.fetch(limit: 64)
+                guard !Task.isCancelled, generation == refreshGeneration else { return }
+                assets = starter
+                assetPositions = Dictionary(uniqueKeysWithValues: starter.enumerated().map { ($0.element.localIdentifier, $0.offset) })
+                pending = starter.filter { decisions[$0.localIdentifier] == nil }
+            }
+            let allAssets = await PhotoLibraryIndex.fetch()
+            guard !Task.isCancelled, generation == refreshGeneration else { return }
+            // A user may sort a starter card while indexing. Rebuild from the
+            // latest decisions rather than publishing a stale background result.
+            while !Task.isCancelled {
+                let revision = reviewRevision
+                let indexed = await PhotoLibraryIndex.build(assets: allAssets, decisions: decisions, dates: decisionDates)
+                guard !Task.isCancelled, generation == refreshGeneration else { return }
+                if revision != reviewRevision { continue }
+                assets = indexed.assets; assetPositions = indexed.positions
+                if synchronizeEdits && metadataAtStart == metadataRevision {
+                    favoriteStates.removeAll(); locationStates.removeAll()
+                }
+                pending = indexed.pending; kept = indexed.kept; removed = indexed.removed
+                hasLoadedSnapshot = true; isLoading = false
+                refreshRecentAlbum()
+                reviewRevision += 1
+                refreshTask = nil
+                return
+            }
+        }
     }
 
     func decide(_ asset: PHAsset, section: LibrarySection) {
@@ -117,14 +202,14 @@ private final class PhotoLibrary: ObservableObject {
                              addedAlbum: addedAlbumForReview.removeValue(forKey: id))
         decisions[asset.localIdentifier] = section.rawValue
         decisionDates[asset.localIdentifier] = Date().timeIntervalSince1970
-        save()
+        save(changed: [asset])
     }
 
     func restore(_ asset: PHAsset) {
         lastAction = nil
         decisions.removeValue(forKey: asset.localIdentifier)
         decisionDates.removeValue(forKey: asset.localIdentifier)
-        save()
+        save(changed: [asset])
     }
 
     func restore(_ items: [PHAsset]) {
@@ -133,7 +218,7 @@ private final class PhotoLibrary: ObservableObject {
             decisions.removeValue(forKey: asset.localIdentifier)
             decisionDates.removeValue(forKey: asset.localIdentifier)
         }
-        save()
+        save(changed: items)
     }
 
     func deleteReviewed(_ items: [PHAsset], from section: LibrarySection) async throws {
@@ -158,8 +243,11 @@ private final class PhotoLibrary: ObservableObject {
             decisions.removeValue(forKey: asset.localIdentifier)
             decisionDates.removeValue(forKey: asset.localIdentifier)
         }
-        save()
-        refresh()
+        let deletedIDs = Set(candidates.map(\.localIdentifier))
+        assets.removeAll { deletedIDs.contains($0.localIdentifier) }
+        for id in deletedIDs { assetPositions.removeValue(forKey: id) }
+        save(changed: candidates)
+        if isLoading { refresh() }
     }
 
     func toggleFavorite(_ asset: PHAsset) async throws -> Bool {
@@ -175,8 +263,9 @@ private final class PhotoLibrary: ObservableObject {
         // PHAsset snapshots can lag behind a completed write. Publish the
         // confirmed target state so feedback, icons, and the next toggle agree.
         favoriteStates[current.localIdentifier] = favorite
+        metadataRevision += 1
         lastAction = .favorite(id: current.localIdentifier, wasFavorite: wasFavorite)
-        refresh()
+        reviewRevision += 1
         return favorite
     }
 
@@ -192,8 +281,9 @@ private final class PhotoLibrary: ObservableObject {
             PHAssetChangeRequest(for: asset).location = location
         }
         locationStates[asset.localIdentifier] = location
+        metadataRevision += 1
         lastAction = nil
-        refresh()
+        reviewRevision += 1
     }
 
     func editableAlbums() -> [PHAssetCollection] {
@@ -241,7 +331,7 @@ private final class PhotoLibrary: ObservableObject {
             for asset in missing { addedAlbumForReview[asset.localIdentifier] = album.localIdentifier }
         } else { lastAction = nil }
         rememberAlbum(album.localIdentifier)
-        refresh()
+        reviewRevision += 1
         return missing.count
     }
 
@@ -277,7 +367,7 @@ private final class PhotoLibrary: ObservableObject {
             } else { lastAction = nil }
             rememberAlbum(createdID)
         }
-        refresh()
+        reviewRevision += 1
     }
 
     func remove(_ asset: PHAsset, from album: PHAssetCollection) async throws {
@@ -298,7 +388,7 @@ private final class PhotoLibrary: ObservableObject {
             }
         }
         lastAction = nil
-        refresh()
+        reviewRevision += 1
         return present.count
     }
 
@@ -320,8 +410,7 @@ private final class PhotoLibrary: ObservableObject {
             decisions[id] = decision
             decisionDates[id] = date
             lastAction = nil
-            save()
-            refresh()
+            save(changed: [asset])
         case let .favorite(id, wasFavorite):
             guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
                 throw NSError(domain: "PhotoCleaner", code: 5, userInfo: [NSLocalizedDescriptionKey: "This item is no longer available in your photo library."])
@@ -330,8 +419,9 @@ private final class PhotoLibrary: ObservableObject {
                 PHAssetChangeRequest(for: asset).isFavorite = wasFavorite
             }
             favoriteStates[id] = wasFavorite
+            metadataRevision += 1
             lastAction = nil
-            refresh()
+            reviewRevision += 1
         }
         return true
     }
@@ -348,19 +438,64 @@ private final class PhotoLibrary: ObservableObject {
         refreshRecentAlbum()
     }
 
-    private func rebuildQueue() {
-        pending = assets.filter { decisions[$0.localIdentifier] == nil }
-        kept = orderedItems(in: .kept)
-        removed = orderedItems(in: .removed)
-        PhotoPreviewCache.shared.prewarm(Array(kept.prefix(8)) + Array(removed.prefix(8)))
+    private func comesBefore(_ lhs: PHAsset, _ rhs: PHAsset) -> Bool {
+        let l = decisionDates[lhs.localIdentifier] ?? 0, r = decisionDates[rhs.localIdentifier] ?? 0
+        if l != r { return l > r }
+        let ld = lhs.creationDate ?? .distantPast, rd = rhs.creationDate ?? .distantPast
+        if ld != rd { return ld > rd }
+        return lhs.localIdentifier < rhs.localIdentifier
     }
 
-    private func save() {
-        rebuildQueue()
-        UserDefaults.standard.set(decisions, forKey: storageKey)
-        UserDefaults.standard.set(decisionDates, forKey: datesKey)
+    private func inserting(_ asset: PHAsset, into list: inout [PHAsset]) {
+        var lower = 0, upper = list.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if comesBefore(asset, list[middle]) { upper = middle }
+            else { lower = middle + 1 }
+        }
+        list.insert(asset, at: lower)
+    }
+
+    private func save(changed: [PHAsset]) {
+        let changedIDs = Set(changed.map(\.localIdentifier))
+        var updatedPending = pending
+        if changedIDs.count == 1, let first = updatedPending.first, changedIDs.contains(first.localIdentifier) {
+            updatedPending.removeFirst()
+        } else {
+            updatedPending.removeAll { changedIDs.contains($0.localIdentifier) }
+        }
+        var updatedKept = kept.filter { !changedIDs.contains($0.localIdentifier) }
+        var updatedRemoved = removed.filter { !changedIDs.contains($0.localIdentifier) }
+        var seen: Set<String> = []
+        for asset in changed where seen.insert(asset.localIdentifier).inserted {
+            switch decisions[asset.localIdentifier] {
+            case LibrarySection.kept.rawValue: inserting(asset, into: &updatedKept)
+            case LibrarySection.removed.rawValue: inserting(asset, into: &updatedRemoved)
+            case nil:
+                if let position = assetPositions[asset.localIdentifier] {
+                    var lower = 0, upper = updatedPending.count
+                    while lower < upper {
+                        let middle = (lower + upper) / 2
+                        if position < (assetPositions[updatedPending[middle].localIdentifier] ?? Int.max) { upper = middle }
+                        else { lower = middle + 1 }
+                    }
+                    updatedPending.insert(asset, at: lower)
+                }
+            default: break
+            }
+        }
+        pending = updatedPending
+        kept = updatedKept; removed = updatedRemoved
+        let savedDecisions = decisions, savedDates = decisionDates
+        let decisionKey = storageKey, dateKey = datesKey
+        persistenceQueue.async {
+            UserDefaults.standard.set(savedDecisions, forKey: decisionKey)
+            UserDefaults.standard.set(savedDates, forKey: dateKey)
+        }
         reviewRevision += 1
     }
+
+    func flushPendingWrites() { persistenceQueue.sync {} }
 }
 
 struct ContentView: View {
@@ -387,6 +522,7 @@ struct ContentView: View {
     @State private var cardPinching = false
     @State private var cardPinchEnded = Date.distantPast
     @State private var photoActionError: String?
+    @State private var wasBackgrounded = false
 
     private var progress: CGFloat { min(abs(offset.width) / 180, 1) }
     private var removing: Bool { offset.width < 0 }
@@ -423,6 +559,15 @@ struct ContentView: View {
         .onChange(of: appTab) { _, tab in
             if tab == .swipe { switchSection(.all) }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                wasBackgrounded = true
+                library.flushPendingWrites()
+            } else if phase == .active && wasBackgrounded {
+                wasBackgrounded = false
+                library.refresh(synchronizeEdits: true)
+            }
+        }
         .background(ShakeUndoReceiver(enabled: appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && playing == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
             undoPreviousAction()
         })
@@ -434,7 +579,9 @@ struct ContentView: View {
             if library.hasAccess {
                 if library.authorization == .limited { limitedAccessNotice }
                 if section == .all { swipeArea }
-                else { collection(for: section) }
+                else if library.isLoading && !library.hasLoadedSnapshot {
+                    ProgressView("Loading your collection…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else { collection(for: section) }
             } else {
                 permissionView
             }
@@ -465,9 +612,6 @@ struct ContentView: View {
             withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)) {
                 cardZoom = PhotoZoom()
             }
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active && !isDismissing && !isUpdatingFavorite && !isUndoing { library.refresh(synchronizeEdits: true) }
         }
         .alert("Couldn’t update photo", isPresented: Binding(
             get: { photoActionError != nil }, set: { if !$0 { photoActionError = nil } }
@@ -576,6 +720,8 @@ struct ContentView: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityElement(children: .combine)
+                } else if library.isLoading {
+                    ProgressView("Loading photos…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ContentUnavailableView(library.assets.isEmpty ? "No photos yet" : "All caught up", systemImage: "checkmark.circle", description: Text("Your kept and removed items are in the menu. New photos will appear here."))
                 }
@@ -802,6 +948,7 @@ struct ContentView: View {
             }
         }
         .id(destination)
+        .onAppear { PhotoPreviewCache.shared.prewarm(Array(library.items(in: destination).prefix(8))) }
     }
 
     private var appTabs: some View {

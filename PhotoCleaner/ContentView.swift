@@ -1051,12 +1051,6 @@ private struct CollectionBrowser: View {
             HStack {
                 Text(section.rawValue).font(.title2.weight(.semibold))
                 Spacer()
-                if section == .kept && !selected.isEmpty {
-                    Button { sharing.prepare(chosen) } label: {
-                        Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("Share selected items")
-                }
                 if !items.isEmpty {
                     Button(isSelecting ? "Done" : "Select") {
                         isSelecting.toggle()
@@ -1115,6 +1109,18 @@ private struct CollectionBrowser: View {
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .opacity(viewedID == asset.localIdentifier ? 0 : 1)
                 .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(checked ? Color.mint : .clear, lineWidth: 3) }
+                .overlay(alignment: .bottomLeading) {
+                    if section == .kept && library.isFavorite(asset) && viewedID != asset.localIdentifier {
+                        Image(systemName: "heart.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.pink)
+                            .padding(7)
+                            .background(.black.opacity(0.55), in: Circle())
+                            .padding(8)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if isSelecting {
                         Image(systemName: checked ? "checkmark.circle.fill" : "circle")
@@ -1127,7 +1133,7 @@ private struct CollectionBrowser: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(asset.mediaType == .video ? "Video" : "Photo")
-        .accessibilityValue(checked ? "Selected" : "Not selected")
+        .accessibilityValue((checked ? "Selected" : "Not selected") + (section == .kept && library.isFavorite(asset) ? ", Favorite" : ""))
         .background(GeometryReader { proxy in
             Color.clear.preference(key: CollectionFrames.self, value: [asset.localIdentifier: proxy.frame(in: .global)])
         })

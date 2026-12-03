@@ -281,3 +281,7 @@ Validate defaults on a fresh install, repeated confirmation, Cancel (with the op
 ## Return All always confirms
 
 Return All is now a separate request kind and always opens confirmation, even if just one kept item remains or the Return-icon preference is disabled. That prompt has no “Don’t show next time” option and cannot change the saved preference. Only the selected-item Return icon and individual-viewer Return icon respect Settings → Confirmations → Return to Swipe Queue. Selecting every item and tapping the Return icon still uses that preference; the dedicated Return All button always confirms.
+
+## Kept header and thumbnail favorites
+
+The Kept header no longer includes Share, including during selection. Sharing remains in the selected-item bottom bar and individual viewer. Favorited Kept thumbnails show a small bottom-left heart badge, using the same confirmed Photos favorite state as the viewer. The badge stays clear of the selection/video indicator, does not intercept taps, and is included in the thumbnail’s accessibility value.

@@ -22,13 +22,267 @@ private enum LibrarySection: String, CaseIterable, Hashable {
 }
 
 private enum AppTab: String, CaseIterable, Hashable {
-    case swipe = "Swipe", settings = "Settings"
-    var symbol: String { self == .swipe ? "hand.draw.fill" : "gearshape" }
+    case swipe = "Swipe", collection = "Collection", settings = "Settings"
+    var symbol: String {
+        switch self {
+        case .swipe: return "hand.draw.fill"
+        case .collection: return "rectangle.stack"
+        case .settings: return "gearshape"
+        }
+    }
 }
 
 private enum AppPreferences {
     static let confirmQueueReturn = "PhotoCleaner.confirmQueueReturn.v1"
     static let confirmAlbumAdd = "PhotoCleaner.confirmAlbumAdd.v1"
+}
+
+// Album browsing is independent of the cleaner's Kept/Removed decisions.
+private struct BrowsableAlbum: Identifiable {
+    let collection: PHAssetCollection
+    var id: String { collection.localIdentifier }
+    var title: String { collection.localizedTitle ?? "Untitled Album" }
+}
+
+private struct AlbumGroups {
+    var user: [BrowsableAlbum] = []
+    var system: [BrowsableAlbum] = []
+
+    static func fetch() -> AlbumGroups {
+        func albums(_ type: PHAssetCollectionType) -> [BrowsableAlbum] {
+            let result = PHAssetCollection.fetchAssetCollections(with: type, subtype: .any, options: nil)
+            var albums: [BrowsableAlbum] = []
+            result.enumerateObjects { album, _, _ in albums.append(BrowsableAlbum(collection: album)) }
+            return albums.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        }
+        return AlbumGroups(user: albums(.album), system: albums(.smartAlbum))
+    }
+}
+
+/// PHFetchResult can lazily materialize records. Keep both query and page reads
+/// on this actor, never on the UI thread or during Swipe startup.
+private actor AlbumContentsPager {
+    private var result: PHFetchResult<PHAsset>?
+    private var cursor = 0
+
+    func next(in album: PHAssetCollection) -> (assets: [PHAsset], hasMore: Bool) {
+        if result == nil {
+            let options = PHFetchOptions()
+            options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            options.wantsIncrementalChangeDetails = false
+            result = PHAsset.fetchAssets(in: album, options: options)
+        }
+        guard let result else { return ([], false) }
+        let end = min(cursor + 64, result.count)
+        var assets: [PHAsset] = []
+        for index in cursor..<end { assets.append(result.object(at: index)) }
+        cursor = end
+        return (assets, cursor < result.count)
+    }
+}
+
+private struct CollectionAlbumsPage: View {
+    @ObservedObject var library: PhotoLibrary
+    let isActive: Bool
+    @State private var groups = AlbumGroups()
+    @State private var loading = false
+    @State private var loaded = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                TabPageTitle(title: "Collection").padding(.horizontal, 24).padding(.top, 12)
+                if !library.hasAccess {
+                    ContentUnavailableView {
+                        Label("Photo Access", systemImage: "photo.badge.exclamationmark")
+                    } description: {
+                        Text("Allow access to see your albums. Limited access shows only the items you allow.")
+                    } actions: {
+                        Button("Allow Photo Access") { Task { await library.requestAccess() } }
+                        Button("Open Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                        }
+                    }
+                } else if loading && !loaded {
+                    ProgressView("Loading albums…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        Section("Albums") {
+                            if groups.user.isEmpty { Text("No created albums").foregroundStyle(.secondary) }
+                            ForEach(groups.user) { album in albumRow(album, symbol: "rectangle.stack") }
+                        }
+                        Section("From Photos") {
+                            ForEach(groups.system) { album in albumRow(album, symbol: "photo.on.rectangle") }
+                        }
+                        if library.authorization == .limited {
+                            Text("Only photos and albums available through your current Photos permission are shown.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .scrollContentBackground(.hidden)
+                    .refreshable { await reload() }
+                }
+            }
+            .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .task(id: isActive && library.hasAccess) {
+            guard isActive, library.hasAccess else { return }
+            await reload()
+        }
+    }
+
+    private func albumRow(_ album: BrowsableAlbum, symbol: String) -> some View {
+        NavigationLink {
+            AlbumContentsPage(library: library, album: album)
+        } label: {
+            Label(album.title, systemImage: symbol).padding(.vertical, 6)
+        }
+    }
+
+    @MainActor private func reload() async {
+        guard !loading else { return }
+        loading = true
+        defer { loading = false }
+        let fetched = await Task.detached(priority: .userInitiated) { AlbumGroups.fetch() }.value
+        guard !Task.isCancelled else { return }
+        groups = fetched
+        loaded = true
+    }
+}
+
+private struct AlbumContentsPage: View {
+    @ObservedObject var library: PhotoLibrary
+    let album: BrowsableAlbum
+    @Environment(\.displayScale) private var displayScale
+    @State private var pager = AlbumContentsPager()
+    @State private var assets: [PHAsset] = []
+    @State private var loading = false
+    @State private var hasMore = true
+    @State private var selected: MediaSelection?
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
+                ForEach(assets, id: \.localIdentifier) { asset in
+                    Button { selected = MediaSelection(asset: asset) } label: {
+                        GeometryReader { geometry in
+                            AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale))
+                                .frame(width: geometry.size.width, height: geometry.size.height)
+                                .background(.white.opacity(0.05))
+                                .overlay(alignment: .bottomLeading) {
+                                    if library.isFavorite(asset) {
+                                        Image(systemName: "heart.fill").font(.caption.weight(.semibold))
+                                            .foregroundStyle(.white).padding(6)
+                                            .background(.black.opacity(0.45), in: Circle()).padding(5)
+                                    }
+                                }
+                                .overlay(alignment: .bottomTrailing) {
+                                    if asset.mediaType == .video {
+                                        Image(systemName: "play.fill").font(.caption.weight(.semibold))
+                                            .foregroundStyle(.white).padding(8).shadow(radius: 3)
+                                    }
+                                }
+                                .clipped()
+                        }
+                        .aspectRatio(1, contentMode: .fit)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(asset.mediaType == .video ? "Video" : "Photo")
+                    .accessibilityValue(library.isFavorite(asset) ? "Favorite" : "")
+                    .onAppear {
+                        if asset.localIdentifier == assets.last?.localIdentifier {
+                            Task { await loadMore() }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 4)
+            if hasMore {
+                ProgressView("Loading photos…").padding()
+                    .onAppear { Task { await loadMore() } }
+            } else if assets.isEmpty {
+                ContentUnavailableView("No Photos or Videos", systemImage: "photo.on.rectangle",
+                    description: Text("This album is empty or its items aren’t included in your Photos access."))
+                    .padding(.top, 48)
+            }
+        }
+        .navigationTitle(album.title).navigationBarTitleDisplayMode(.inline)
+        .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
+        .refreshable {
+            guard !loading else { return }
+            pager = AlbumContentsPager(); assets = []; hasMore = true
+            await loadMore()
+        }
+        .sheet(item: $selected) { selection in
+            AlbumPhotoPreview(library: library, asset: selection.asset)
+        }
+    }
+
+    @MainActor private func loadMore() async {
+        guard !loading, hasMore else { return }
+        loading = true
+        defer { loading = false }
+        let page = await pager.next(in: album.collection)
+        let known = Set(assets.map(\.localIdentifier))
+        assets.append(contentsOf: page.assets.filter { !known.contains($0.localIdentifier) })
+        hasMore = page.hasMore
+    }
+}
+
+private struct AlbumPhotoPreview: View {
+    @ObservedObject var library: PhotoLibrary
+    let asset: PHAsset
+    @Environment(\.dismiss) private var dismiss
+    @State private var info = false
+    @State private var playing = false
+    @State private var updating = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                PhotoDateHeader(library: library, asset: asset) { info = true }
+                GeometryReader { geometry in
+                    MediaCard(asset: asset, size: geometry.size, favorite: library.isFavorite(asset)) { playing = true }
+                        .onTapGesture(count: 2) { toggleFavorite() }
+                }
+                Button(action: toggleFavorite) {
+                    Image(systemName: library.isFavorite(asset) ? "heart.fill" : "heart")
+                        .font(.title2).foregroundStyle(library.isFavorite(asset) ? Color.pink : Color.primary)
+                        .frame(width: 48, height: 48)
+                }
+                .disabled(updating)
+                .accessibilityLabel(library.isFavorite(asset) ? "Remove from Favorites" : "Add to Favorites")
+            }
+            .padding()
+            .background(Color.black.ignoresSafeArea())
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+        .sheet(isPresented: $info) { PhotoInformation(library: library, asset: asset) }
+        .fullScreenCover(isPresented: $playing) {
+            VideoPlayback(asset: asset)
+                .overlay(alignment: .topTrailing) {
+                    Button("Done") { playing = false }
+                        .padding(12).background(.regularMaterial, in: Capsule()).padding()
+                }
+        }
+        .presentationDetents([.large])
+        .alert("Couldn’t Update Favorite", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK", role: .cancel) { error = nil }
+        } message: { Text(error ?? "") }
+    }
+
+    private func toggleFavorite() {
+        guard !updating else { return }
+        updating = true
+        Task { @MainActor in
+            defer { updating = false }
+            do { _ = try await library.toggleFavorite(asset) }
+            catch { self.error = error.localizedDescription }
+        }
+    }
 }
 
 private struct PhotoLibraryPage {
@@ -1093,6 +1347,9 @@ struct ContentView: View {
             mainContent
                 .tabItem { Label("Swipe", systemImage: "hand.draw.fill") }
                 .tag(AppTab.swipe)
+            CollectionAlbumsPage(library: library, isActive: appTab == .collection)
+                .tabItem { Label("Collection", systemImage: "rectangle.stack") }
+                .tag(AppTab.collection)
             settingsPage
                 .tabItem { Label("Settings", systemImage: "gearshape") }
                 .tag(AppTab.settings)

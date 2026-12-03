@@ -351,3 +351,13 @@ Run with Xcode’s Run button. While the app is unresponsive, choose Debug → P
 The Swipe screen shows only a compact Info icon inside the front card’s bottom-right corner; it has no place/date row above the deck. The Album control stays at bottom-left. Info opens the existing information/location sheet for that card. Kept individual viewers use only the tappable, centered place/date pill to open information, without a separate Info icon; Done remains at the left. Recently Removed retains its separate Info control. Glass surfaces use the existing native iOS 26 modifier with a material fallback.
 
 Validate card Info taps versus drag/pinch/double-tap, current-photo details after paging, long place names, large text, and small-screen layout on iPhone. Source routes were reviewed; Linux cannot compile SwiftUI or validate native appearance.
+
+## Collection tab and album browsing
+
+The native tab bar now includes Collection between Swipe and Settings. Collection lists user-created Photos albums under Albums and public smart albums under From Photos, sorted by localized title. Albums available under the current Photos authorization are shown; private/restricted albums that PhotoKit does not expose cannot be listed. Limited access can show fewer albums/items. Allow Access and Open Settings actions handle missing permission.
+
+Opening an album shows a three-column photo/video grid, newest first, with favorite heart badges and video indicators. Album reads occur on an actor in 64-record pages, triggered by scrolling; only visible cells request thumbnails. The album list loads on selecting Collection, with its metadata query on a detached worker, so hidden Collection content does not enumerate Photos during Swipe launch. Pull to refresh updates album lists or contents. Album browsing does not alter Kept/Removed decisions.
+
+A thumbnail opens a preview with a tappable place/date Info header, actual Photos favorite toggle (also double-tap), and video playback with Done. Confirmed favorite state updates the grid heart immediately. Existing cleaner sections retain their behavior.
+
+Source review checks cover tab registration, background-query boundaries, bounded page reads, pagination triggers, and favorite-state routes. Mac/iPhone validation is still required: build, cold launch without Collection work, navigate/return from albums, scroll beyond 64/128 items, empty/large albums, videos, favorite/unfavorite updates, pull refresh after changes in Photos, and denied/limited/full access. No iOS compilation or runtime performance measurement is available in Linux.

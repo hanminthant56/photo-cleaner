@@ -2,6 +2,10 @@ import SwiftUI
 import Photos
 import AVKit
 import Combine
+import CoreLocation
+import MapKit
+import ImageIO
+import UniformTypeIdentifiers
 
 private enum LibrarySection: String, CaseIterable, Hashable {
     case all = "All Photos"
@@ -33,6 +37,7 @@ private final class PhotoLibrary: ObservableObject {
     @Published private(set) var reviewRevision = 0
     @Published var decisions: [String: String]
     @Published private(set) var favoriteStates: [String: Bool] = [:]
+    @Published private(set) var locationStates: [String: CLLocation] = [:]
     @Published private(set) var decisionDates: [String: Double]
     @Published var authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published private(set) var pending: [PHAsset] = []
@@ -90,8 +95,8 @@ private final class PhotoLibrary: ObservableObject {
         favoriteStates[asset.localIdentifier] ?? asset.isFavorite
     }
 
-    func refresh(synchronizeFavorites: Bool = false) {
-        if synchronizeFavorites { favoriteStates.removeAll() }
+    func refresh(synchronizeEdits: Bool = false) {
+        if synchronizeEdits { favoriteStates.removeAll(); locationStates.removeAll() }
         authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard hasAccess else { assets = []; pending = []; kept = []; removed = []; reviewRevision += 1; return }
         let options = PHFetchOptions()
@@ -173,6 +178,22 @@ private final class PhotoLibrary: ObservableObject {
         lastAction = .favorite(id: current.localIdentifier, wasFavorite: wasFavorite)
         refresh()
         return favorite
+    }
+
+    func location(for asset: PHAsset) -> CLLocation? {
+        locationStates[asset.localIdentifier] ?? asset.location
+    }
+
+    func setLocation(_ location: CLLocation, for asset: PHAsset) async throws {
+        guard CLLocationCoordinate2DIsValid(location.coordinate), asset.canPerform(.properties) else {
+            throw NSError(domain: "PhotoCleaner", code: 11, userInfo: [NSLocalizedDescriptionKey: "This item’s location can’t be changed. Check Photos access in Settings."])
+        }
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest(for: asset).location = location
+        }
+        locationStates[asset.localIdentifier] = location
+        lastAction = nil
+        refresh()
     }
 
     func editableAlbums() -> [PHAssetCollection] {
@@ -398,7 +419,7 @@ struct ContentView: View {
                 }
         }
         .preferredColorScheme(.dark)
-        .task { library.refresh(synchronizeFavorites: true) }
+        .task { library.refresh(synchronizeEdits: true) }
         .onChange(of: appTab) { _, tab in
             if tab == .swipe { switchSection(.all) }
         }
@@ -446,7 +467,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active && !isDismissing && !isUpdatingFavorite && !isUndoing { library.refresh(synchronizeFavorites: true) }
+            if phase == .active && !isDismissing && !isUpdatingFavorite && !isUndoing { library.refresh(synchronizeEdits: true) }
         }
         .alert("Couldn’t update photo", isPresented: Binding(
             get: { photoActionError != nil }, set: { if !$0 { photoActionError = nil } }
@@ -1760,6 +1781,7 @@ private struct CollectionDetail: View {
     let onClose: () -> Void
     @State private var currentID: String
     @State private var playing: MediaSelection?
+    @State private var infoTarget: MediaSelection?
     @State private var confirmation: MediaSelection?
     @State private var isDeleting = false
     @State private var isRestoring = false
@@ -1823,8 +1845,17 @@ private struct CollectionDetail: View {
             Color.black.opacity(returningAsset == nil ? max(0, 1 - Double(returnDrag.height / 400)) : returnBackdrop).ignoresSafeArea()
             VStack(spacing: 16) {
                 HStack {
-                    Text(section.rawValue).font(.headline)
-                    Spacer()
+                    Button {
+                        if let current { infoTarget = MediaSelection(asset: current) }
+                    } label: {
+                        Image(systemName: "info.circle").font(.title3).frame(width: 44, height: 44)
+                    }
+                    .disabled(current == nil).accessibilityLabel("Photo information")
+                    Spacer(minLength: 8)
+                    if let current {
+                        PhotoDateHeader(library: library, asset: current) { infoTarget = MediaSelection(asset: current) }
+                    } else { Text(section.rawValue).font(.headline) }
+                    Spacer(minLength: 8)
                     Button("Done") { returnToSlot() }.disabled(isDeleting || isRestoring)
                 }.padding(.horizontal, 20)
                     .opacity(chromeVisible ? 1 : 0)
@@ -1888,6 +1919,7 @@ private struct CollectionDetail: View {
 
     var body: some View {
         detailContent
+        .sheet(item: $infoTarget) { PhotoInformation(library: library, asset: $0.asset) }
         .sheet(item: $queueReturn, onDismiss: {
             if let request = confirmedReturn {
                 confirmedReturn = nil
@@ -2222,6 +2254,315 @@ private struct CollectionDetail: View {
                 onClose()
             } catch { deletionError = error.localizedDescription }
             isDeleting = false
+        }
+    }
+}
+
+private enum PhotoPlaceNames {
+    private static let cache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 128
+        return cache
+    }()
+
+    static func key(_ location: CLLocation) -> String {
+        String(format: "%.5f,%.5f", location.coordinate.latitude, location.coordinate.longitude)
+    }
+
+    static func cached(_ location: CLLocation) -> String? {
+        cache.object(forKey: key(location) as NSString).map { $0 as String }
+    }
+
+    static func name(_ location: CLLocation) async -> String? {
+        if let cached = cached(location) { return cached }
+        let geocoder = CLGeocoder()
+        let places = try? await geocoder.reverseGeocodeLocation(location)
+        guard !Task.isCancelled, let place = places?.first else { return nil }
+        let name = place.subLocality ?? place.locality ?? place.administrativeArea ?? place.country
+        if let name { cache.setObject(name as NSString, forKey: key(location) as NSString) }
+        return name
+    }
+}
+
+private struct PhotoDateHeader: View {
+    @ObservedObject var library: PhotoLibrary
+    let asset: PHAsset
+    let showInfo: () -> Void
+    @State private var place: String?
+
+    private var location: CLLocation? { library.location(for: asset) }
+    private var lookupID: String { asset.localIdentifier + (location.map(PhotoPlaceNames.key) ?? "none") }
+    private var dateLabel: String {
+        guard let date = asset.creationDate else { return "Date unavailable" }
+        let formatter = DateFormatter()
+        formatter.doesRelativeDateFormatting = true
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter.string(from: date)
+    }
+
+    var body: some View {
+        Button(action: showInfo) {
+            VStack(spacing: 3) {
+                Text(place ?? (asset.mediaType == .video ? "Video" : "Photo"))
+                    .font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                Text(dateLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .background(.white.opacity(0.07), in: Capsule())
+        }
+        .buttonStyle(.plain).accessibilityHint("Show photo information")
+        .task(id: lookupID) {
+            place = location.flatMap(PhotoPlaceNames.cached)
+            if let location {
+                let result = await PhotoPlaceNames.name(location)
+                if !Task.isCancelled { place = result }
+            }
+        }
+    }
+}
+
+private struct PhotoMetadata {
+    var filename: String
+    var format: String
+    var kind: String
+    var camera: String?
+    var lens: String?
+    var exposure: String?
+    var bytes: Int64?
+    var loadWarning: String?
+
+    static func load(_ asset: PHAsset) async -> PhotoMetadata {
+        let resource = PHAssetResource.assetResources(for: asset).first { $0.type == .photo || $0.type == .video }
+        let format = resource.flatMap { UTType($0.uniformTypeIdentifier)?.preferredFilenameExtension }?.uppercased() ?? "Unknown"
+        let kind: String
+        if asset.mediaType == .video { kind = "Video" }
+        else if asset.mediaSubtypes.contains(.photoScreenshot) { kind = "Screenshot" }
+        else if asset.mediaSubtypes.contains(.photoLive) { kind = "Live Photo" }
+        else if asset.mediaSubtypes.contains(.photoPanorama) { kind = "Panorama" }
+        else { kind = "Photo" }
+        var info = PhotoMetadata(filename: resource?.originalFilename ?? "Unnamed item", format: format, kind: kind)
+        let options = PHContentEditingInputRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.canHandleAdjustmentData = { _ in false }
+        let input: PHContentEditingInput? = await withCheckedContinuation { continuation in
+            asset.requestContentEditingInput(with: options) { input, _ in continuation.resume(returning: input) }
+        }
+        guard !Task.isCancelled else { return info }
+        guard let input else {
+            info.loadWarning = "Some file details could not be loaded. iCloud media may need an Internet connection."
+            return info
+        }
+        if let url = input.fullSizeImageURL {
+            let detail = await Task.detached(priority: .userInitiated) { readImage(url) }.value
+            info.camera = detail.camera
+            info.lens = detail.lens
+            info.exposure = detail.exposure
+            info.bytes = detail.bytes
+        } else if let video = input.audiovisualAsset {
+            if let url = (video as? AVURLAsset)?.url {
+                info.bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+            }
+            let metadata = (try? await video.load(.metadata)) ?? []
+            var make: String?
+            var model: String?
+            for item in metadata {
+                let identifier = item.identifier?.rawValue ?? ""
+                if identifier == "mdta/com.apple.quicktime.make" { make = try? await item.load(.stringValue) }
+                if identifier == "mdta/com.apple.quicktime.model" { model = try? await item.load(.stringValue) }
+            }
+            let camera = [make, model].compactMap { $0 }.joined(separator: " ")
+            info.camera = camera.isEmpty ? nil : camera
+        }
+        return info
+    }
+
+    private static func readImage(_ url: URL) -> PhotoMetadata {
+        var detail = PhotoMetadata(filename: "", format: "", kind: "")
+        detail.bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else { return detail }
+        let tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any] ?? [:]
+        let exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
+        let camera = [tiff[kCGImagePropertyTIFFMake as String] as? String, tiff[kCGImagePropertyTIFFModel as String] as? String]
+            .compactMap { $0 }.joined(separator: " ")
+        detail.camera = camera.isEmpty ? nil : camera
+        detail.lens = exif[kCGImagePropertyExifLensModel as String] as? String
+        var settings: [String] = []
+        if let iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first { settings.append("ISO \(iso)") }
+        if let aperture = exif[kCGImagePropertyExifFNumber as String] as? NSNumber { settings.append(String(format: "ƒ/%.1f", aperture.doubleValue)) }
+        if let seconds = exif[kCGImagePropertyExifExposureTime as String] as? NSNumber, seconds.doubleValue > 0 {
+            settings.append(seconds.doubleValue < 1 ? String(format: "1/%.0f s", 1 / seconds.doubleValue) : String(format: "%.1f s", seconds.doubleValue))
+        }
+        if let focal = exif[kCGImagePropertyExifFocalLength as String] as? NSNumber { settings.append(String(format: "%.1f mm", focal.doubleValue)) }
+        detail.exposure = settings.isEmpty ? nil : settings.joined(separator: " · ")
+        return detail
+    }
+}
+
+private struct PhotoInformation: View {
+    @ObservedObject var library: PhotoLibrary
+    let asset: PHAsset
+    @Environment(\.dismiss) private var dismiss
+    @State private var metadata: PhotoMetadata?
+    @State private var showLocationEditor = false
+    @State private var place: String?
+    private var location: CLLocation? { library.location(for: asset) }
+    private var locationKey: String { location.map(PhotoPlaceNames.key) ?? "none" }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Date & File") {
+                    if let date = asset.creationDate {
+                        Text(date.formatted(date: .complete, time: .shortened)).font(.subheadline)
+                    } else { Text("Date unavailable").foregroundStyle(.secondary) }
+                    if let metadata {
+                        LabeledContent("Filename", value: metadata.filename)
+                        LabeledContent("Type", value: metadata.kind)
+                        LabeledContent("Format", value: metadata.format)
+                        if let bytes = metadata.bytes {
+                            LabeledContent("File size", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                        }
+                    } else { ProgressView("Reading file details…") }
+                    LabeledContent("Dimensions", value: "\(asset.pixelWidth) × \(asset.pixelHeight)")
+                    LabeledContent("Resolution", value: String(format: "%.1f MP", Double(asset.pixelWidth) * Double(asset.pixelHeight) / 1_000_000))
+                    if asset.mediaType == .video {
+                        LabeledContent("Duration", value: String(format: "%d:%02d", Int(asset.duration) / 60, Int(asset.duration) % 60))
+                    }
+                }
+                Section("Camera") {
+                    Text(metadata?.camera ?? "Camera information unavailable").font(.subheadline)
+                    Text(metadata?.lens ?? "No lens information").font(.subheadline).foregroundStyle(.secondary)
+                    if let exposure = metadata?.exposure { Text(exposure).font(.caption.monospacedDigit()) }
+                }
+                Section {
+                    if let location {
+                        if let place { Text(place).font(.subheadline.weight(.medium)) }
+                        PhotoLocationMap(location: location, title: place ?? "Photo location").frame(height: 180)
+                        Text(String(format: "%.5f, %.5f", location.coordinate.latitude, location.coordinate.longitude))
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    Button(location == nil ? "Add a Location" : "Change Location", systemImage: "mappin.and.ellipse") {
+                        showLocationEditor = true
+                    }
+                } header: { Text("Location") }
+                  footer: { Text("Saving changes the location of this item in Apple Photos, including its synced library. It does not use your current device location.") }
+                if let warning = metadata?.loadWarning {
+                    Section { Text(warning).font(.caption).foregroundStyle(.secondary) }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Information").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .preferredColorScheme(.dark)
+        .task(id: asset.localIdentifier) { metadata = await PhotoMetadata.load(asset) }
+        .task(id: locationKey) {
+            place = location.flatMap(PhotoPlaceNames.cached)
+            if let location {
+                let name = await PhotoPlaceNames.name(location)
+                if !Task.isCancelled { place = name }
+            }
+        }
+        .sheet(isPresented: $showLocationEditor) { PhotoLocationEditor(library: library, asset: asset) }
+    }
+}
+
+private struct PhotoLocationMap: View {
+    let location: CLLocation
+    let title: String
+    var body: some View {
+        Map(initialPosition: .region(MKCoordinateRegion(center: location.coordinate, span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)))) {
+            Marker(title, coordinate: location.coordinate)
+        }
+        .id(PhotoPlaceNames.key(location)).allowsHitTesting(false)
+    }
+}
+
+private struct PhotoLocationEditor: View {
+    @ObservedObject var library: PhotoLibrary
+    let asset: PHAsset
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var results: [MKMapItem] = []
+    @State private var selected: MKMapItem?
+    @State private var isSearching = false
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let selected {
+                    Section("Selected Place") {
+                        Text(selected.name ?? "Location").font(.headline)
+                        if let address = selected.placemark.title { Text(address).font(.caption).foregroundStyle(.secondary) }
+                        PhotoLocationMap(location: CLLocation(latitude: selected.placemark.coordinate.latitude, longitude: selected.placemark.coordinate.longitude), title: selected.name ?? "Location")
+                            .frame(height: 180)
+                        Button("Save Location to Photo") { save(selected) }.fontWeight(.semibold)
+                    }
+                }
+                if isSearching { ProgressView("Searching…") }
+                Section("Search Results") {
+                    ForEach(Array(results.enumerated()), id: \.offset) { entry in
+                        Button { selected = entry.element } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(entry.element.name ?? "Place").foregroundStyle(.primary)
+                                Text(entry.element.placemark.title ?? "").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    if results.isEmpty && !isSearching {
+                        Text(query.isEmpty ? "Search for a city, street, or place." : "No results yet. Try a different place name.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .searchable(text: $query, prompt: "Search for a place")
+            .navigationTitle("Photo Location").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(isSaving) } }
+            .disabled(isSaving)
+            .overlay { if isSaving { ProgressView("Saving location…").padding(20).background(.regularMaterial, in: Capsule()) } }
+        }
+        .interactiveDismissDisabled(isSaving)
+        .preferredColorScheme(.dark)
+        .task(id: query) {
+            let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard text.count >= 2 else { results = []; isSearching = false; return }
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            selected = nil
+            isSearching = true
+            let request = MKLocalSearch.Request()
+            request.naturalLanguageQuery = text
+            request.resultTypes = [.address, .pointOfInterest]
+            if let location = library.location(for: asset) {
+                request.region = MKCoordinateRegion(center: location.coordinate, span: MKCoordinateSpan(latitudeDelta: 0.5, longitudeDelta: 0.5))
+            }
+            do {
+                let response = try await MKLocalSearch(request: request).start()
+                if !Task.isCancelled { results = response.mapItems; isSearching = false }
+            } catch {
+                if !Task.isCancelled { results = []; isSearching = false; errorMessage = error.localizedDescription }
+            }
+        }
+        .alert("Couldn’t update location", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
+            Button("OK", role: .cancel) { errorMessage = nil }
+        } message: { Text(errorMessage ?? "Please try again.") }
+    }
+
+    private func save(_ item: MKMapItem) {
+        guard !isSaving else { return }
+        isSaving = true
+        Task { @MainActor in
+            do {
+                let coordinate = item.placemark.coordinate
+                try await library.setLocation(CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude), for: asset)
+                dismiss()
+            } catch { errorMessage = error.localizedDescription }
+            isSaving = false
         }
     }
 }

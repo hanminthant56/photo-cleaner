@@ -372,7 +372,7 @@ struct ContentView: View {
 
     var body: some View {
         GeometryReader { window in
-            mainContent
+            appTabs
                 .frame(width: window.size.width, height: window.size.height)
                 .accessibilityHidden(inspected != nil)
                 .overlay(alignment: .topLeading) {
@@ -398,6 +398,10 @@ struct ContentView: View {
                 }
         }
         .preferredColorScheme(.dark)
+        .task { library.refresh(synchronizeFavorites: true) }
+        .onChange(of: appTab) { _, tab in
+            if tab == .swipe { switchSection(.all) }
+        }
         .background(ShakeUndoReceiver(enabled: appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && playing == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
             undoPreviousAction()
         })
@@ -406,9 +410,7 @@ struct ContentView: View {
     private var mainContent: some View {
         VStack(spacing: 12) {
             header
-            if appTab == .settings {
-                settingsContent
-            } else if library.hasAccess {
+            if library.hasAccess {
                 if library.authorization == .limited { limitedAccessNotice }
                 if section == .all { swipeArea }
                 else { collection(for: section) }
@@ -420,7 +422,6 @@ struct ContentView: View {
         .padding(.top, 12)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .foregroundStyle(.white)
-        .safeAreaInset(edge: .bottom) { appTabBar.padding(.vertical, 8) }
         .preferredColorScheme(.dark)
         .overlay(alignment: .top) {
             if let albumNotice {
@@ -436,7 +437,6 @@ struct ContentView: View {
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
             albumNotice = nil
         }
-        .task { library.refresh(synchronizeFavorites: true) }
         .onChange(of: library.pending.first?.localIdentifier) { _, _ in cardZoom = PhotoZoom() }
         .onChange(of: cardPinching) { _, active in
             guard !active else { return }
@@ -471,9 +471,9 @@ struct ContentView: View {
 
     private var header: some View {
         HStack {
-            TabPageTitle(title: appTab.rawValue)
+            TabPageTitle(title: "Swipe")
             Spacer()
-            if appTab == .swipe { collectionMenu }
+            collectionMenu
         }
         .padding(.horizontal, 8)
     }
@@ -783,42 +783,39 @@ struct ContentView: View {
         .id(destination)
     }
 
-    private var appTabBar: some View {
-        HStack(spacing: 4) {
-            ForEach(AppTab.allCases, id: \.self) { tab in
-                Button {
-                    guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing else { return }
-                    var transaction = Transaction(animation: nil)
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        appTab = tab
-                        if tab == .swipe { section = .all; offset = .zero }
-                    }
-                } label: {
-                    Label(tab.rawValue, systemImage: tab.symbol)
-                        .font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 16).frame(height: 44)
-                        .background(appTab == tab ? Color.mint.opacity(0.12) : .clear, in: Capsule())
-                        .foregroundStyle(appTab == tab ? Color.mint : Color.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(appTab == tab ? .isSelected : [])
-            }
+    private var appTabs: some View {
+        // Let the OS own glass appearance, accessibility adaptation, and the
+        // animated selection indicator. Do not override UITabBarAppearance.
+        TabView(selection: $appTab) {
+            mainContent
+                .tabItem { Label("Swipe", systemImage: "hand.draw.fill") }
+                .tag(AppTab.swipe)
+            settingsPage
+                .tabItem { Label("Settings", systemImage: "gearshape") }
+                .tag(AppTab.settings)
         }
-        .padding(4)
-        .modifier(FloatingTabGlass())
+        .tint(.mint)
+    }
+
+    private var settingsPage: some View {
+        VStack(spacing: 12) {
+            TabPageTitle(title: "Settings")
+                .padding(.horizontal, 24).padding(.top, 12)
+            settingsContent
+        }
+        .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
+        .foregroundStyle(.white)
     }
 
     private var settingsContent: some View {
         Form {
             Section {
                 Toggle("Return to Swipe Queue", isOn: $askBeforeQueueReturn)
+                Toggle("Add to Album", isOn: $askBeforeAlbumAdd)
             } header: { Text("Confirmations") }
-              footer: { Text("Ask when using the Return icon on a photo or selection. Turn this on to restore prompts after choosing Don’t show next time. Return All always requires confirmation.") }
-            Section {
-                Toggle("Confirm Adding to Album", isOn: $askBeforeAlbumAdd)
-            } header: { Text("Albums") }
-              footer: { Text("Ask before adding items to an existing album from the album manager. Turn this on to restore prompts after choosing Don’t show next time. Items already in that album are always skipped.") }
+              footer: {
+                  Text("Choose when to ask before using a Return icon or adding to an existing album. Turn an option on to restore its prompt after choosing Don’t show next time. Return All always requires confirmation.")
+              }
         }
         .scrollContentBackground(.hidden)
         .tint(.mint)

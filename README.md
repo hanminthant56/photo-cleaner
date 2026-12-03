@@ -297,3 +297,11 @@ Tapping an existing album opens Add to Album confirmation by default. Confirming
 Album metadata for the manager loads off the main actor. Selection mode does not load individual membership details. Successful writes refresh the list and show a short notice; card-save flows still move the item to Kept and close as before.
 
 Device validation: save a single Kept photo to A and B; confirm both memberships in Photos; remove A with confirmation and verify B/original/Kept remain; cancel removal; re-add A. Test readonly albums, case-insensitive name rejection, default/opt-out/cancel/re-enable add prompts, and independence from Return All. Select one/many/all items from the grid: verify add-only UI, add a mixed-existing batch to A, repeat it, and verify no duplicates or unintended removals. Xcode compilation and real PhotoKit/modal timing require device testing.
+
+## Native Liquid Glass tabs and grouped confirmations
+
+Swipe and Settings now use the system TabView/UITabBar rather than a custom HStack with manually colored selection backgrounds. On iOS 26+ built with Xcode 26+, the OS supplies its native Liquid Glass tab appearance, selection movement, and supported tab-bar gestures. Older iOS versions use their native tab bar. No custom UITabBarAppearance, material tint, animation-disabled tab selection transaction, or glass-opacity slider overrides the system. iOS controls adaptation to its Liquid Glass and accessibility settings; exact interaction/appearance depends on OS version and user settings.
+
+The photo viewer remains above the entire TabView so tabs cannot leak through at rest. Native tab-bar safe areas position Swipe/Settings content; returning to Swipe still opens All Photos. Both saved confirmation preferences now appear in one Settings → Confirmations section: Return to Swipe Queue and Add to Album. Return All remains mandatory and independent of both toggles.
+
+On device with iOS 26+, test tapping and supported bar-selection gestures, changing Liquid Glass preferences and Reduce Transparency/Reduce Motion, tab content/safe areas, small-screen layout, full-window photo viewing and thumbnail return, and persistence of both confirmation toggles. Build and native interaction checks require Xcode/iPhone; Linux cannot validate UIKit glass rendering.

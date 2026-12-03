@@ -65,7 +65,9 @@ private actor PhotoLibraryPager {
 
     func reset(generation: UUID) {
         fetchLimit = 128
+        LaunchDiagnostics.mark("Initial Photos query started (worker)")
         result = fetchPrefix()
+        LaunchDiagnostics.mark("Initial Photos query returned")
         cursor = 0
         self.generation = generation
     }
@@ -208,12 +210,14 @@ private final class PhotoLibrary: ObservableObject {
         refreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             if !preferencesLoaded {
+                LaunchDiagnostics.mark("Review history load started (worker)")
                 let keys = (storageKey, datesKey)
                 let stored = await Task.detached(priority: .userInitiated) {
                     (UserDefaults.standard.dictionary(forKey: keys.0) as? [String: String] ?? [:],
                      UserDefaults.standard.dictionary(forKey: keys.1) as? [String: Double] ?? [:])
                 }.value
                 guard !Task.isCancelled, generation == refreshGeneration else { return }
+                LaunchDiagnostics.mark("Review history load returned")
                 decisions = stored.0; decisionDates = stored.1; preferencesLoaded = true
             }
             await worker.reset(generation: generation)
@@ -226,6 +230,7 @@ private final class PhotoLibrary: ObservableObject {
             hasMorePages = first.hasMore
             libraryHasMedia = !first.entries.isEmpty
             mergePage(first.entries, intoQueue: true)
+            LaunchDiagnostics.mark("First bounded Photos page published")
             hasLoadedSnapshot = true
             isLoading = pending.isEmpty && first.hasMore
             if synchronizeEdits && metadataAtStart == metadataRevision {
@@ -673,7 +678,10 @@ struct ContentView: View {
                 }
         }
         .preferredColorScheme(.dark)
-        .task { library.refresh(synchronizeEdits: true) }
+        .task {
+            LaunchDiagnostics.mark("Content task started")
+            library.refresh(synchronizeEdits: true)
+        }
         .onChange(of: appTab) { _, tab in
             if tab == .swipe { switchSection(.all) }
             else { library.prepareCollection(.all) }
@@ -1841,7 +1849,7 @@ private struct MediaCard: View {
 /// a larger request. Keys include modification time so edited images are refreshed.
 private final class PhotoPreviewCache {
     static let shared = PhotoPreviewCache()
-    let manager = PHCachingImageManager()
+    let manager: PHCachingImageManager
     private final class Preview {
         let image: UIImage
         let complete: Bool
@@ -1853,6 +1861,9 @@ private final class PhotoPreviewCache {
     private var warmKeys: Set<String> = []
 
     private init() {
+        LaunchDiagnostics.mark("Photo image manager initialization started")
+        manager = PHCachingImageManager()
+        LaunchDiagnostics.mark("Photo image manager initialization returned")
         images.totalCostLimit = 48 * 1024 * 1024
         images.countLimit = 80
         previews.totalCostLimit = 48 * 1024 * 1024

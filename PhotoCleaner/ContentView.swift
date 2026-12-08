@@ -6,6 +6,7 @@ import CoreLocation
 import MapKit
 import ImageIO
 import UniformTypeIdentifiers
+import CryptoKit
 
 private enum LibrarySection: String, CaseIterable, Hashable {
     case all = "All Photos"
@@ -35,6 +36,255 @@ private enum AppTab: String, CaseIterable, Hashable {
 private enum AppPreferences {
     static let confirmQueueReturn = "PhotoCleaner.confirmQueueReturn.v1"
     static let confirmAlbumAdd = "PhotoCleaner.confirmAlbumAdd.v1"
+}
+
+private struct DuplicatePhotoGroup: Identifiable {
+    let id: String
+    let assets: [PHAsset]
+}
+
+/// Streams one original resource through SHA-256 without retaining its bytes.
+/// PhotoKit callbacks and cancellation may arrive on different queues.
+private final class PhotoResourceDigest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var hasher = SHA256()
+    private var byteCount = 0
+    private var continuation: CheckedContinuation<String, Error>?
+    private var request: PHAssetResourceDataRequestID?
+    private var cancelled = false
+
+    func read(_ resource: PHAssetResource) async throws -> String {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+                lock.lock()
+                if cancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.continuation = continuation
+                lock.unlock()
+                let options = PHAssetResourceRequestOptions()
+                options.isNetworkAccessAllowed = false
+                let id = PHAssetResourceManager.default().requestData(for: resource, options: options, dataReceivedHandler: { [self] data in
+                    self.receive(data)
+                }, completionHandler: { [self] error in
+                    self.finish(error)
+                })
+                lock.lock()
+                request = id
+                let shouldCancel = cancelled
+                lock.unlock()
+                if shouldCancel { PHAssetResourceManager.default().cancelDataRequest(id) }
+            }
+        } onCancel: { [self] in self.cancel() }
+    }
+
+    private func receive(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard continuation != nil, !cancelled else { return }
+        hasher.update(data: data)
+        byteCount += data.count
+    }
+
+    private func finish(_ error: Error?) {
+        lock.lock()
+        guard let continuation else { lock.unlock(); return }
+        self.continuation = nil
+        let result: Result<String, Error>
+        if let error { result = .failure(error) }
+        else if byteCount == 0 {
+            result = .failure(NSError(domain: "PhotoCleaner", code: 30,
+                userInfo: [NSLocalizedDescriptionKey: "Original photo data is unavailable."]))
+        } else {
+            result = .success(hasher.finalize().map { String(format: "%02x", $0) }.joined())
+        }
+        lock.unlock()
+        continuation.resume(with: result)
+    }
+
+    private func cancel() {
+        lock.lock()
+        cancelled = true
+        let request = self.request
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        if let request { PHAssetResourceManager.default().cancelDataRequest(request) }
+        continuation?.resume(throwing: CancellationError())
+    }
+}
+
+private actor DuplicatePhotoScanner {
+    func scan(progress: @escaping @Sendable (Int, Int, Int) -> Void) async throws -> (groups: [DuplicatePhotoGroup], checked: Int, skipped: Int) {
+        try Task.checkCancellation()
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        options.wantsIncrementalChangeDetails = false
+        // Hidden assets are excluded by PhotoKit's default fetch options.
+        let result = PHAsset.fetchAssets(with: options)
+        let total = result.count
+        var skipped = 0
+        var matches: [String: [PHAsset]] = [:]
+        progress(0, total, 0)
+        for index in 0..<total {
+            try Task.checkCancellation()
+            let asset = result.object(at: index)
+            let resources = PHAssetResource.assetResources(for: asset)
+            // A matching still alone does not establish duplicate Live Photos;
+            // matching originals also do not establish identical visible edits.
+            let editedOrMultipleOriginals = resources.contains {
+                $0.type == .adjustmentData || $0.type == .adjustmentBasePhoto || $0.type == .alternatePhoto
+            }
+            if !asset.mediaSubtypes.contains(.photoLive), !editedOrMultipleOriginals,
+               let original = resources.first(where: { $0.type == .photo }) {
+                do {
+                    let digest = try await PhotoResourceDigest().read(original)
+                    try Task.checkCancellation()
+                    matches[digest, default: []].append(asset)
+                } catch {
+                    try Task.checkCancellation()
+                    skipped += 1
+                }
+            } else { skipped += 1 }
+            if (index + 1) % 16 == 0 || index + 1 == total { progress(index + 1, total, skipped) }
+            await Task.yield()
+        }
+        try Task.checkCancellation()
+        let groups: [DuplicatePhotoGroup] = matches.compactMap { digest, assets in
+            assets.count > 1 ? DuplicatePhotoGroup(id: digest, assets: assets) : nil
+        }.sorted {
+            ($0.assets.first?.creationDate ?? .distantPast) > ($1.assets.first?.creationDate ?? .distantPast)
+        }
+        return (groups, total, skipped)
+    }
+}
+
+@MainActor
+private final class DuplicateScanModel: ObservableObject {
+    @Published var groups: [DuplicatePhotoGroup] = []
+    @Published var running = false
+    @Published var checked = 0
+    @Published var total = 0
+    @Published var skipped = 0
+    @Published var status = ""
+    private var task: Task<Void, Never>?
+    private var scanID = UUID()
+
+    func start() {
+        guard !running else { return }
+        let id = UUID()
+        scanID = id
+        running = true
+        checked = 0; total = 0; skipped = 0; groups = []; status = ""
+        task = Task(priority: .utility) { [weak self] in
+            do {
+                let result = try await DuplicatePhotoScanner().scan { [weak self] checked, total, skipped in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.scanID == id, self.running else { return }
+                        self.checked = checked; self.total = total; self.skipped = skipped
+                    }
+                }
+                guard let self, self.scanID == id else { return }
+                self.groups = result.groups
+                self.checked = result.checked; self.total = result.checked; self.skipped = result.skipped
+                self.running = false
+                self.status = result.groups.isEmpty ? "No exact copies found among the photos checked." : "Scan complete. Nothing has been deleted."
+                self.task = nil
+            } catch {
+                guard let self, self.scanID == id else { return }
+                self.running = false
+                self.status = error is CancellationError ? "Scan stopped." : "The scan couldn’t finish. Try again."
+                self.task = nil
+            }
+        }
+    }
+
+    func cancel() {
+        guard running else { return }
+        scanID = UUID()
+        task?.cancel(); task = nil
+        running = false
+        status = "Scan stopped. Run it again to see complete results."
+    }
+}
+
+private struct DuplicatePhotosPage: View {
+    @ObservedObject var library: PhotoLibrary
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var scan = DuplicateScanModel()
+    @State private var selected: MediaSelection?
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 20) {
+                Text("Find exact copies of locally available photo files. This is separate from Apple Photos’ Duplicates collection.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                Text("Cloud-only, edited, Live Photos, and multi-format items are skipped. Similar-looking photos may not match. Nothing is deleted automatically.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if scan.running {
+                    ProgressView(value: Double(scan.checked), total: Double(max(scan.total, 1)))
+                    Text("Checked \(scan.checked) of \(scan.total) photos").font(.caption).monospacedDigit()
+                    Button("Stop Scan", role: .cancel) { scan.cancel() }
+                } else {
+                    Button(scan.status.isEmpty ? "Scan for Exact Copies" : "Scan Again") { scan.start() }
+                        .buttonStyle(.borderedProminent)
+                }
+                if !scan.status.isEmpty { Text(scan.status).font(.subheadline) }
+                if scan.skipped > 0 {
+                    Text("\(scan.skipped) items skipped (unavailable originals or unsupported photo types).")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(scan.groups) { group in
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("\(group.assets.count) exact copies").font(.headline)
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                            ForEach(group.assets, id: \.localIdentifier) { asset in
+                                Button { selected = MediaSelection(asset: asset) } label: {
+                                    DuplicatePhotoThumbnail(asset: asset, favorite: library.isFavorite(asset))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Duplicate photo")
+                                .accessibilityValue(library.isFavorite(asset) ? "Favorite" : "")
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(20)
+        }
+        .navigationTitle("Duplicate Photos").navigationBarTitleDisplayMode(.inline)
+        .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
+        .sheet(item: $selected) { AlbumPhotoPreview(library: library, asset: $0.asset) }
+        .onDisappear { scan.cancel() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { scan.cancel() }
+        }
+    }
+}
+
+private struct DuplicatePhotoThumbnail: View {
+    let asset: PHAsset
+    let favorite: Bool
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        GeometryReader { geometry in
+            AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale))
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .background(.white.opacity(0.05))
+                .overlay(alignment: .bottomLeading) {
+                    if favorite {
+                        Image(systemName: "heart.fill").foregroundStyle(.pink)
+                            .padding(8).background(.black.opacity(0.5), in: Circle()).padding(6)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
 }
 
 // Album browsing is independent of the cleaner's Kept/Removed decisions.
@@ -86,9 +336,10 @@ private actor AlbumContentsPager {
     }
 }
 
-private struct CollectionAlbumsPage: View {
+private struct CollectionAlbumsPage<ReviewContent: View>: View {
     @ObservedObject var library: PhotoLibrary
     let isActive: Bool
+    let reviewContent: (LibrarySection) -> ReviewContent
     @State private var groups = AlbumGroups()
     @State private var loading = false
     @State private var loaded = false
@@ -115,7 +366,8 @@ private struct CollectionAlbumsPage: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 28) {
                             AlbumCarouselSection(library: library, title: "Albums", albums: groups.user, coverRevision: coverRevision)
-                            AlbumCarouselSection(library: library, title: "From Photos", albums: groups.system, coverRevision: coverRevision)
+                            AlbumCarouselSection(library: library, title: "From Photos", albums: groups.system.filter { $0.collection.assetCollectionSubtype != .smartAlbumFavorites }, coverRevision: coverRevision)
+                            utilities
                             Label("Hidden and Recently Deleted are managed in Apple Photos.", systemImage: "lock")
                                 .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 24)
                             if library.authorization == .limited {
@@ -135,6 +387,47 @@ private struct CollectionAlbumsPage: View {
             guard isActive, library.hasAccess else { return }
             await reload()
         }
+    }
+
+    private var utilities: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Utilities").font(.title2.bold())
+            VStack(spacing: 0) {
+                if let favorites = groups.system.first(where: { $0.collection.assetCollectionSubtype == .smartAlbumFavorites }) {
+                    NavigationLink { AlbumContentsPage(library: library, album: favorites) } label: {
+                        utilityLabel("Favorites", symbol: "heart.fill", color: .pink)
+                    }
+                } else {
+                    utilityLabel("Favorites", symbol: "heart.fill", color: .secondary).opacity(0.5)
+                }
+                Divider().padding(.leading, 48)
+                NavigationLink { reviewContent(.kept) } label: {
+                    utilityLabel("Kept", symbol: "checkmark.circle", color: .mint)
+                }
+                Divider().padding(.leading, 48)
+                NavigationLink { reviewContent(.removed) } label: {
+                    utilityLabel("Recently Removed", symbol: "trash", color: .red)
+                }
+                Divider().padding(.leading, 48)
+                NavigationLink { DuplicatePhotosPage(library: library) } label: {
+                    utilityLabel("Duplicate Photos", symbol: "square.on.square", color: .orange)
+                }
+            }
+            .padding(.horizontal, 14)
+            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 20))
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 24)
+    }
+
+    private func utilityLabel(_ title: String, symbol: String, color: Color) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: symbol).foregroundStyle(color).frame(width: 24)
+            Text(title).foregroundStyle(.primary)
+            Spacer()
+            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 16).contentShape(Rectangle())
     }
 
     @MainActor private func reload() async {
@@ -1041,6 +1334,7 @@ struct ContentView: View {
     @State private var isDismissing = false
     @State private var playing: MediaSelection?
     @State private var inspected: MediaSelection?
+    @State private var inspectedSection: LibrarySection = .kept
     @State private var viewedID: String?
     @StateObject private var photoSlots = PhotoSlotFrames()
     @State private var albumTarget: MediaSelection?
@@ -1066,7 +1360,7 @@ struct ContentView: View {
                 .accessibilityHidden(inspected != nil)
                 .overlay(alignment: .topLeading) {
                     if let selection = inspected {
-                        CollectionDetail(library: library, section: section, initialID: selection.id,
+                        CollectionDetail(library: library, section: inspectedSection, initialID: selection.id,
                             slots: photoSlots, screenInsets: window.safeAreaInsets,
                             onPage: { viewedID = $0 }, onClose: {
                                 var transaction = Transaction()
@@ -1093,7 +1387,7 @@ struct ContentView: View {
         }
         .onChange(of: appTab) { _, tab in
             if tab == .swipe { switchSection(.all) }
-            else { library.prepareCollection(.all) }
+            else if tab == .settings { library.prepareCollection(.all) }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
@@ -1183,14 +1477,7 @@ struct ContentView: View {
 
     private var collectionMenu: some View {
         Menu {
-            ForEach(LibrarySection.allCases, id: \.self) { item in
-                Button {
-                    guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing else { return }
-                    switchSection(item)
-                } label: {
-                    Label(item.rawValue, systemImage: section == item ? "checkmark" : item.symbol)
-                }
-            }
+            Button("All Photos", systemImage: "photo.on.rectangle") { switchSection(.all) }
             Divider()
             Button("Undo Last Action", systemImage: "arrow.uturn.backward") { undoPreviousAction() }
                 .disabled(!library.canUndo || isUndoing || isDismissing || isUpdatingFavorite || isSavingAlbum)
@@ -1202,7 +1489,7 @@ struct ContentView: View {
                 .contentShape(Circle())
         }
         .disabled(isDismissing)
-        .accessibilityLabel("Photo collections")
+        .accessibilityLabel("Swipe options")
     }
 
     private var limitedAccessNotice: some View {
@@ -1261,7 +1548,7 @@ struct ContentView: View {
                 } else if library.isLoading {
                     ProgressView("Loading photos…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ContentUnavailableView(library.libraryHasMedia ? "All caught up" : "No photos yet", systemImage: "checkmark.circle", description: Text("Your kept and removed items are in the menu. New photos will appear here."))
+                    ContentUnavailableView(library.libraryHasMedia ? "All caught up" : "No photos yet", systemImage: "checkmark.circle", description: Text("Your kept and removed items are in Collection → Utilities. New photos will appear here."))
                 }
                 Spacer(minLength: 8)
             }
@@ -1487,12 +1774,28 @@ struct ContentView: View {
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) {
+                inspectedSection = destination
                 viewedID = asset.localIdentifier
                 inspected = MediaSelection(asset: asset)
             }
         }
         .id(destination)
         .onAppear { PhotoPreviewCache.shared.prewarm(Array(library.items(in: destination).prefix(8))) }
+    }
+
+    private func utilityCollection(for destination: LibrarySection) -> some View {
+        Group {
+            if library.collectionReady(destination) {
+                collection(for: destination)
+            } else {
+                ProgressView("Loading your collection…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .padding(.horizontal, 16)
+        .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { library.prepareCollection(destination) }
+        .onDisappear { library.prepareCollection(.all) }
     }
 
     private var appTabs: some View {
@@ -1502,7 +1805,9 @@ struct ContentView: View {
             mainContent
                 .tabItem { Label("Swipe", systemImage: "hand.draw.fill") }
                 .tag(AppTab.swipe)
-            CollectionAlbumsPage(library: library, isActive: appTab == .collection)
+            CollectionAlbumsPage(library: library, isActive: appTab == .collection) { destination in
+                utilityCollection(for: destination)
+            }
                 .tabItem { Label("Collection", systemImage: "rectangle.stack") }
                 .tag(AppTab.collection)
             settingsPage

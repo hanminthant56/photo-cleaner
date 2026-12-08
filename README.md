@@ -361,3 +361,11 @@ Opening an album shows a three-column photo/video grid, newest first, with favor
 A thumbnail opens a preview with a tappable place/date Info header, actual Photos favorite toggle (also double-tap), and video playback with Done. Confirmed favorite state updates the grid heart immediately. Existing cleaner sections retain their behavior.
 
 Source review checks cover tab registration, background-query boundaries, bounded page reads, pagination triggers, and favorite-state routes. Mac/iPhone validation is still required: build, cold launch without Collection work, navigate/return from albums, scroll beyond 64/128 items, empty/large albums, videos, favorite/unfavorite updates, pull refresh after changes in Photos, and denied/limited/full access. No iOS compilation or runtime performance measurement is available in Linux.
+
+## Horizontal Collection sections
+
+Collection now shows Albums and From Photos as separate horizontally scrolling rows of rounded photo-cover cards. Tapping either section title/chevron opens that group's complete vertical album list; both the cards and list rows open the existing paged album photo grid, including favorite badges. Covers use one asset query per visible album on an actor, a 128-entry metadata cache, and the existing cancellable thumbnail loader. Pull-to-refresh creates a new cover-cache revision so changed album covers update. Empty sections and albums have placeholders; long titles wrap to two lines.
+
+The protected Hidden album is excluded from this browser. This app does not implement unlocking Hidden or access to Apple Photos Recently Deleted; the Collection footer directs users to Apple Photos for those. The cleaner's Recently Removed section remains its own staged review history, not Apple's Recently Deleted album.
+
+Validation: reviewed navigation destinations, horizontal/vertical scroll configuration, bounded background cover queries, cache invalidation, cancellation, and retained favorite badges; `git diff --check` passes. Xcode build and device interaction remain unverified in Linux. On iPhone, test both horizontal rows, both title-to-list routes, back navigation, empty/long-named albums, cover refresh, limited Photos access, large album paging, and photo/video previews.

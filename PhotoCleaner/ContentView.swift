@@ -52,7 +52,11 @@ private struct AlbumGroups {
         func albums(_ type: PHAssetCollectionType) -> [BrowsableAlbum] {
             let result = PHAssetCollection.fetchAssetCollections(with: type, subtype: .any, options: nil)
             var albums: [BrowsableAlbum] = []
-            result.enumerateObjects { album, _, _ in albums.append(BrowsableAlbum(collection: album)) }
+            result.enumerateObjects { album, _, _ in
+                // Do not present a public browser route to the protected Hidden album.
+                guard album.assetCollectionSubtype != .smartAlbumAllHidden else { return }
+                albums.append(BrowsableAlbum(collection: album))
+            }
             return albums.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         }
         return AlbumGroups(user: albums(.album), system: albums(.smartAlbum))
@@ -88,6 +92,7 @@ private struct CollectionAlbumsPage: View {
     @State private var groups = AlbumGroups()
     @State private var loading = false
     @State private var loaded = false
+    @State private var coverRevision = UUID()
 
     var body: some View {
         NavigationStack {
@@ -107,20 +112,19 @@ private struct CollectionAlbumsPage: View {
                 } else if loading && !loaded {
                     ProgressView("Loading albums…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    List {
-                        Section("Albums") {
-                            if groups.user.isEmpty { Text("No created albums").foregroundStyle(.secondary) }
-                            ForEach(groups.user) { album in albumRow(album, symbol: "rectangle.stack") }
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 28) {
+                            AlbumCarouselSection(library: library, title: "Albums", albums: groups.user, coverRevision: coverRevision)
+                            AlbumCarouselSection(library: library, title: "From Photos", albums: groups.system, coverRevision: coverRevision)
+                            Label("Hidden and Recently Deleted are managed in Apple Photos.", systemImage: "lock")
+                                .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 24)
+                            if library.authorization == .limited {
+                                Text("Only photos and albums available through your current Photos permission are shown.")
+                                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 24)
+                            }
                         }
-                        Section("From Photos") {
-                            ForEach(groups.system) { album in albumRow(album, symbol: "photo.on.rectangle") }
-                        }
-                        if library.authorization == .limited {
-                            Text("Only photos and albums available through your current Photos permission are shown.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                        .padding(.vertical, 12)
                     }
-                    .scrollContentBackground(.hidden)
                     .refreshable { await reload() }
                 }
             }
@@ -133,14 +137,6 @@ private struct CollectionAlbumsPage: View {
         }
     }
 
-    private func albumRow(_ album: BrowsableAlbum, symbol: String) -> some View {
-        NavigationLink {
-            AlbumContentsPage(library: library, album: album)
-        } label: {
-            Label(album.title, systemImage: symbol).padding(.vertical, 6)
-        }
-    }
-
     @MainActor private func reload() async {
         guard !loading else { return }
         loading = true
@@ -148,7 +144,166 @@ private struct CollectionAlbumsPage: View {
         let fetched = await Task.detached(priority: .userInitiated) { AlbumGroups.fetch() }.value
         guard !Task.isCancelled else { return }
         groups = fetched
+        coverRevision = UUID()
         loaded = true
+    }
+}
+
+/// Covers are fetched only for rows/cards that appear, with one metadata record
+/// per album and a bounded cache. Never enumerates album contents for a cover.
+private actor AlbumCoverStore {
+    static let shared = AlbumCoverStore()
+    private struct Entry { let asset: PHAsset? }
+    private var entries: [String: Entry] = [:]
+
+    func cover(for album: PHAssetCollection, revision: UUID) -> PHAsset? {
+        let key = "\(album.localIdentifier)/\(revision)"
+        if let entry = entries[key] { return entry.asset }
+        let options = PHFetchOptions()
+        options.fetchLimit = 1
+        options.wantsIncrementalChangeDetails = false
+        options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        let asset = PHAsset.fetchAssets(in: album, options: options).firstObject
+        if entries.count >= 128, let first = entries.keys.first { entries.removeValue(forKey: first) }
+        entries[key] = Entry(asset: asset)
+        return asset
+    }
+}
+
+private struct AlbumCarouselSection: View {
+    @ObservedObject var library: PhotoLibrary
+    let title: String
+    let albums: [BrowsableAlbum]
+    let coverRevision: UUID
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            NavigationLink {
+                AlbumCategoryList(library: library, title: title, albums: albums, coverRevision: coverRevision)
+            } label: {
+                HStack(spacing: 8) {
+                    Text(title).font(.title2.bold())
+                    Image(systemName: "chevron.right").font(.headline).foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).padding(.horizontal, 24)
+            .accessibilityHint("Show all albums in a vertical list")
+            if albums.isEmpty {
+                Text("No albums available").font(.subheadline).foregroundStyle(.secondary).padding(.horizontal, 24)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 12) {
+                        ForEach(albums) { album in
+                            NavigationLink {
+                                AlbumContentsPage(library: library, album: album)
+                            } label: {
+                                AlbumCover(album: album, revision: coverRevision)
+                                    .frame(width: 156, height: 184)
+                                    .overlay(alignment: .bottom) {
+                                        LinearGradient(colors: [.clear, .black.opacity(0.85)], startPoint: .center, endPoint: .bottom)
+                                    }
+                                    .overlay(alignment: .bottomLeading) {
+                                        Text(album.title).font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.white).multilineTextAlignment(.leading)
+                                            .lineLimit(2).padding(14)
+                                    }
+                                    .clipShape(RoundedRectangle(cornerRadius: 22))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(album.title)
+                            .accessibilityHint("Open album photos and videos")
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .contentMargins(.horizontal, 24, for: .scrollContent)
+                .scrollTargetBehavior(.viewAligned)
+            }
+        }
+    }
+}
+
+private struct AlbumCategoryList: View {
+    @ObservedObject var library: PhotoLibrary
+    let title: String
+    let albums: [BrowsableAlbum]
+    let coverRevision: UUID
+
+    var body: some View {
+        List {
+            ForEach(albums) { album in
+                NavigationLink {
+                    AlbumContentsPage(library: library, album: album)
+                } label: {
+                    HStack(spacing: 14) {
+                        AlbumCover(album: album, revision: coverRevision)
+                            .frame(width: 64, height: 64)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        Text(album.title).font(.body).padding(.vertical, 8)
+                    }
+                }
+            }
+        }
+        .overlay {
+            if albums.isEmpty {
+                ContentUnavailableView("No Albums", systemImage: "rectangle.stack")
+            }
+        }
+        .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+        .scrollContentBackground(.hidden)
+        .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
+    }
+}
+
+private struct AlbumCover: View {
+    let album: BrowsableAlbum
+    let revision: UUID
+    @State private var asset: PHAsset?
+
+    var body: some View {
+        ZStack {
+            Color.white.opacity(0.07)
+            if let asset { AlbumCoverImage(asset: asset).id(asset.localIdentifier) }
+            else {
+                Image(systemName: "rectangle.stack").font(.title).foregroundStyle(.secondary)
+            }
+        }
+        .task(id: "\(album.id)/\(revision)") {
+            let cover = await AlbumCoverStore.shared.cover(for: album.collection, revision: revision)
+            guard !Task.isCancelled else { return }
+            asset = cover
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct AlbumCoverImage: View {
+    let asset: PHAsset
+    @Environment(\.displayScale) private var displayScale
+    @StateObject private var loader: ThumbnailLoader
+
+    init(asset: PHAsset) {
+        self.asset = asset
+        _loader = StateObject(wrappedValue: ThumbnailLoader(asset: asset))
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let target = CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale)
+            ZStack {
+                if let image = loader.image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                } else { Image(systemName: "rectangle.stack").foregroundStyle(.secondary) }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .clipped()
+            .onAppear { loader.load(asset: asset, target: target) }
+            .onChange(of: target) { _, size in loader.load(asset: asset, target: size) }
+            .onDisappear { loader.cancel() }
+        }
     }
 }
 

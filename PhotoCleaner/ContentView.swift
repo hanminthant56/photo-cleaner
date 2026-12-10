@@ -1476,13 +1476,7 @@ private struct AlbumPhotoPreview: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() }.disabled(busy || updating) } }
         }
         .sheet(isPresented: $info) { PhotoInformation(library: library, asset: asset) }
-        .fullScreenCover(isPresented: $playing) {
-            VideoPlayback(asset: asset)
-                .overlay(alignment: .topTrailing) {
-                    Button(L10n.text("Done")) { playing = false }
-                        .padding(12).background(.regularMaterial, in: Capsule()).padding()
-                }
-        }
+        .fullScreenCover(isPresented: $playing) { VideoPlayback(asset: asset) }
         .presentationDetents([.large])
         .interactiveDismissDisabled(busy || updating)
         .alert(L10n.text("Couldn’t Update Favorite"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
@@ -2394,6 +2388,7 @@ private struct SwipeModesSheet: View {
 
 struct ContentView: View {
     @Environment(\.locale) private var appLanguageLocale
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @AppStorage(AppLanguage.preferenceKey) private var appLanguage = AppLanguage.system.rawValue
     @StateObject private var library = PhotoLibrary()
     @Environment(\.scenePhase) private var scenePhase
@@ -2514,7 +2509,7 @@ struct ContentView: View {
     }
 
     private var mainContent: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: verticalSizeClass == .compact ? 6 : 12) {
             header
             if library.hasAccess {
                 if library.authorization == .limited { limitedAccessNotice }
@@ -2527,7 +2522,7 @@ struct ContentView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 12)
+        .padding(.top, verticalSizeClass == .compact ? 4 : 12)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
@@ -2570,7 +2565,7 @@ struct ContentView: View {
                 library.chooseSwipeMode(mode)
             }
         }
-        .sheet(item: $playing) { selection in VideoPlayback(asset: selection.asset) }
+        .fullScreenCover(item: $playing) { selection in VideoPlayback(asset: selection.asset) }
         .sheet(item: $mainInfoTarget) { PhotoInformation(library: library, asset: $0.asset) }
         .sheet(item: $albumTarget) { selection in
             AlbumPicker(library: library, asset: selection.asset)
@@ -2642,49 +2637,67 @@ struct ContentView: View {
     }
 
     private var permissionView: some View {
-        VStack(spacing: 20) {
-            Spacer()
-            Image(systemName: "photo.stack").font(.system(size: 54, weight: .light)).foregroundStyle(.mint)
-            Text(L10n.text("A little space for your memories.")).font(.title2.weight(.semibold)).multilineTextAlignment(.center)
-            Text(L10n.text("Allow access to your photos and videos to start sorting. Choose All Photos for your whole library. Swiping never deletes an original from your iPhone."))
-                .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            if library.authorization == .notDetermined {
-                Button(L10n.text("Choose Photo Access")) { Task { await library.requestAccess() } }
-                    .buttonStyle(.borderedProminent).tint(.mint).foregroundStyle(.black)
-            } else {
-                Button(L10n.text("Open Settings")) { openSettings() }.buttonStyle(.bordered)
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(spacing: 20) {
+                    Spacer()
+                    Image(systemName: "photo.stack").font(.system(size: 54, weight: .light)).foregroundStyle(.mint)
+                    Text(L10n.text("A little space for your memories.")).font(.title2.weight(.semibold)).multilineTextAlignment(.center)
+                    Text(L10n.text("Allow access to your photos and videos to start sorting. Choose All Photos for your whole library. Swiping never deletes an original from your iPhone."))
+                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    if library.authorization == .notDetermined {
+                        Button(L10n.text("Choose Photo Access")) { Task { await library.requestAccess() } }
+                            .buttonStyle(.borderedProminent).tint(.mint).foregroundStyle(.black)
+                    } else {
+                        Button(L10n.text("Open Settings")) { openSettings() }.buttonStyle(.bordered)
+                    }
+                    Spacer()
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
-            Spacer()
         }
-        .padding(24)
+    }
+
+    private var swipeHints: some View {
+        VStack(spacing: 5) {
+            Text(L10n.text("← remove · keep → · ↓ albums · ↑ repeat"))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    Label(L10n.text("double-tap to favorite"), systemImage: "heart")
+                    Text(L10n.text("· shake to undo"))
+                }
+                VStack(spacing: 4) {
+                    Label(L10n.text("double-tap to favorite"), systemImage: "heart")
+                    Text(L10n.text("shake to undo"))
+                }
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
     }
 
     private var swipeArea: some View {
         GeometryReader { geometry in
-            let width = min(geometry.size.width, 520)
-            let height = min(width * 1.4, max(180, geometry.size.height - 72))
-            VStack(spacing: 14) {
-                Spacer(minLength: 8)
+            let compact = verticalSizeClass == .compact
+            let width = compact ? min(geometry.size.width * 0.62, 520) : min(geometry.size.width, 520)
+            let height = compact ? max(1, geometry.size.height - 16) : min(width * 1.4, max(1, geometry.size.height - 88))
+            VStack(spacing: compact ? 8 : 14) {
+                if !compact { Spacer(minLength: 8) }
                 if !library.pending.isEmpty {
-                    deck(size: CGSize(width: width, height: height))
-                    VStack(spacing: 5) {
-                        Text(L10n.text("← remove · keep → · ↓ albums · ↑ repeat"))
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 6) {
-                                Label(L10n.text("double-tap to favorite"), systemImage: "heart")
-                                Text(L10n.text("· shake to undo"))
-                            }
-                            VStack(spacing: 4) {
-                                Label(L10n.text("double-tap to favorite"), systemImage: "heart")
-                                Text(L10n.text("shake to undo"))
-                            }
+                    if compact {
+                        HStack(spacing: 24) {
+                            deck(size: CGSize(width: width, height: height))
+                            swipeHints.frame(maxWidth: .infinity)
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        deck(size: CGSize(width: width, height: height))
+                        swipeHints
                     }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityElement(children: .combine)
                 } else if library.isLoading {
                     ProgressView(L10n.text("Loading photos…")).frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if library.swipeMode == .weekAgo {
@@ -4094,8 +4107,11 @@ private struct AssetThumbnail: View {
     }
 }
 
+/// All video entry points share a full-window AVKit player. Keeping the
+/// controller and AVPlayer stable across size changes preserves the playhead.
 private struct VideoPlayback: View {
     @Environment(\.locale) private var appLanguageLocale
+    @Environment(\.dismiss) private var dismiss
     let asset: PHAsset
     @State private var player: AVPlayer?
     @State private var failed = false
@@ -4104,12 +4120,31 @@ private struct VideoPlayback: View {
         let _ = appLanguageLocale
         ZStack {
             Color.black.ignoresSafeArea()
-            if let player { VideoPlayer(player: player) }
-            else if failed { Text(L10n.text("This video could not be loaded. Check your iCloud connection.")).padding() }
-            else { ProgressView(L10n.text("Loading video…")) }
+            if let player {
+                FullScreenVideoSurface(player: player).ignoresSafeArea()
+            } else if failed {
+                Text(L10n.text("This video could not be loaded. Check your iCloud connection."))
+                    .multilineTextAlignment(.center).padding(32)
+            } else {
+                ProgressView(L10n.text("Loading video…"))
+            }
         }
+        .overlay(alignment: .topLeading) {
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 44, height: 44)
+                    .background(.regularMaterial, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain).foregroundStyle(.white)
+            .accessibilityLabel(L10n.text("Done"))
+            .padding(12)
+        }
+        .statusBarHidden()
+        .persistentSystemOverlays(.hidden)
         .preferredColorScheme(.dark)
-        .task {
+        .task(id: asset.localIdentifier) {
             let options = PHVideoRequestOptions()
             options.isNetworkAccessAllowed = true
             let item: AVPlayerItem? = await withCheckedContinuation { continuation in
@@ -4125,6 +4160,29 @@ private struct VideoPlayback: View {
             } else { failed = true }
         }
         .onDisappear { player?.pause(); player = nil }
+    }
+}
+
+private struct FullScreenVideoSurface: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.view.backgroundColor = .black
+        controller.showsPlaybackControls = true
+        // Fill the window while preserving the video's aspect ratio.
+        controller.videoGravity = .resizeAspect
+        controller.player = player
+        return controller
+    }
+
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        if controller.player !== player { controller.player = player }
+    }
+
+    static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: ()) {
+        controller.player?.pause()
+        controller.player = nil
     }
 }
 
@@ -4328,7 +4386,7 @@ private struct CollectionDetail: View {
             Button(L10n.text("OK"), role: .cancel) { sharing.error = nil }
         } message: { Text(sharing.error ?? L10n.text("Please try again.")) }
         .overlay { if sharing.isPreparing { ProgressView(L10n.text("Preparing to share…")).padding(20).background(.regularMaterial, in: Capsule()) } }
-        .sheet(item: $playing) { VideoPlayback(asset: $0.asset) }
+        .fullScreenCover(item: $playing) { VideoPlayback(asset: $0.asset) }
         .confirmationDialog(L10n.text("Delete from Apple Photos?"), isPresented: Binding(
             get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
         ), titleVisibility: .visible, presenting: confirmation) { selection in
@@ -5446,11 +5504,12 @@ private struct HeartCelebration: View {
 
 struct TabPageTitle: View {
     @Environment(\.locale) private var appLanguageLocale
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     let title: String
     var body: some View {
         let _ = appLanguageLocale
         Text(title)
-            .font(.system(.largeTitle, design: .rounded, weight: .semibold))
+            .font(.system(verticalSizeClass == .compact ? .title2 : .largeTitle, design: .rounded, weight: .semibold))
             .tracking(-0.8)
             .foregroundStyle(.primary)
             .accessibilityAddTraits(.isHeader)

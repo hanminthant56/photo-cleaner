@@ -31,12 +31,12 @@ enum SwipeReviewMode: String, CaseIterable, Identifiable {
     }
     var detail: String {
         switch self {
-        case .all: return "Everything waiting to be reviewed."
-        case .photos: return "Photos, including Live Photos."
-        case .videos: return "Videos, including screen recordings."
-        case .screenCaptures: return "Screenshots and screen recordings."
-        case .onThisDay: return "Revisit this date across the years, with a fresh review each year."
-        case .weekAgo: return "Review the previous seven days, excluding today."
+        case .all: return L10n.text("Everything waiting to be reviewed.")
+        case .photos: return L10n.text("Photos, including Live Photos.")
+        case .videos: return L10n.text("Videos, including screen recordings.")
+        case .screenCaptures: return L10n.text("Screenshots and screen recordings.")
+        case .onThisDay: return L10n.text("Revisit this date across the years, with a fresh review each year.")
+        case .weekAgo: return L10n.text("Review the previous seven days, excluding today.")
         }
     }
 
@@ -101,6 +101,7 @@ struct OnThisDayScope: Equatable {
     }
     var previousWeekLabel: String {
         let formatter = DateIntervalFormatter()
+        formatter.locale = L10n.locale
         formatter.calendar = calendar; formatter.timeZone = timeZone
         formatter.dateStyle = .medium; formatter.timeStyle = .none
         let yesterday = calendar.date(byAdding: .day, value: -1, to: startOfDay)!
@@ -123,6 +124,7 @@ struct OnThisDayScope: Equatable {
     var yearPrefix: String { String(format: "%04d-", year) }
     var displayDate: String {
         let formatter = DateFormatter()
+        formatter.locale = L10n.locale
         formatter.calendar = calendar; formatter.timeZone = timeZone
         formatter.setLocalizedDateFormatFromTemplate("MMMMd")
         return formatter.string(from: startOfDay)

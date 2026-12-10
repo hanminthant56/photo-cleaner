@@ -1,0 +1,35 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "NSPhotoLibraryUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photo Cleaner needs access to your photos and videos so you can sort them into Kept and Recently Removed. Swiping sorts items, double-tapping updates Favorites, swiping down adds to albums, and Info lets you update photo locations. Deleting originals requires your confirmation."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "သင့်ပုံနှင့်ဗီဒီယိုများကို သိမ်းထားသည်နှင့် ဖယ်ထားသည်သို့ စီစဉ်ရန် Photo Cleaner မှ ဝင်ကြည့်ခွင့် လိုအပ်သည်။ ပွတ်ဆွဲ၍ စီစဉ်နိုင်ပြီး နှစ်ချက်နှိပ်၍ အကြိုက်ဆုံး ပြောင်းနိုင်သည်။ အောက်သို့ပွတ်၍ အယ်လ်ဘမ်သို့ ထည့်နိုင်ပြီး အချက်အလက်မှ တည်နေရာ ပြောင်းနိုင်သည်။ မူရင်းများ ဖျက်ရန် သင့်အတည်ပြုချက် လိုသည်။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photo Cleanerは、写真やビデオを「保管済み」と「削除待ち」に整理するためにアクセスが必要です。スワイプで整理、ダブルタップでお気に入りを変更、下スワイプでアルバムに追加でき、情報画面で位置情報を変更できます。元の項目の削除には確認が必要です。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photo Cleaner 需要访问您的照片和视频，以将其整理为“已保留”和“待删除”。滑动可整理项目，轻点两下可更新收藏，向下滑动可添加到相簿，信息页面可更新照片位置。删除原件需要您确认。"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

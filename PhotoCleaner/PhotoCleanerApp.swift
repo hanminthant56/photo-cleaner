@@ -65,12 +65,16 @@ private final class MainThreadProbe: @unchecked Sendable {
 
 @main
 struct PhotoCleanerApp: App {
+    @AppStorage(AppLanguage.preferenceKey) private var appLanguage = AppLanguage.system.rawValue
     @Environment(\.scenePhase) private var scenePhase
 
     init() { LaunchDiagnostics.mark("App initialized") }
 
     var body: some Scene {
-        WindowGroup { ContentView() }
+        WindowGroup {
+            ContentView()
+                .environment(\.locale, AppLanguage.resolve(appLanguage).locale)
+        }
             .onChange(of: scenePhase, initial: true) { _, phase in
 #if DEBUG
                 MainThreadProbe.shared.setActive(phase == .active)

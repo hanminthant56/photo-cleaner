@@ -96,7 +96,7 @@ private final class PhotoResourceDigest: @unchecked Sendable {
         if let error { result = .failure(error) }
         else if byteCount == 0 {
             result = .failure(NSError(domain: "PhotoCleaner", code: 30,
-                userInfo: [NSLocalizedDescriptionKey: "Original photo data is unavailable."]))
+                userInfo: [NSLocalizedDescriptionKey: L10n.text("Original photo data is unavailable.")]))
         } else {
             result = .success(hasher.finalize().map { String(format: "%02x", $0) }.joined())
         }
@@ -191,12 +191,12 @@ private final class DuplicateScanModel: ObservableObject {
                 self.groups = result.groups
                 self.checked = result.checked; self.total = result.checked; self.skipped = result.skipped
                 self.running = false
-                self.status = result.groups.isEmpty ? "No exact copies found among the photos checked." : "Scan complete."
+                self.status = result.groups.isEmpty ? L10n.text("No exact copies found among the photos checked.") : L10n.text("Scan complete.")
                 self.task = nil
             } catch {
                 guard let self, self.scanID == id else { return }
                 self.running = false
-                self.status = error is CancellationError ? "Scan stopped." : "The scan couldn’t finish. Try again."
+                self.status = error is CancellationError ? L10n.text("Scan stopped.") : L10n.text("The scan couldn’t finish. Try again.")
                 self.task = nil
             }
         }
@@ -207,13 +207,14 @@ private final class DuplicateScanModel: ObservableObject {
         scanID = UUID()
         task?.cancel(); task = nil
         running = false
-        status = "Scan stopped. Run it again to see complete results."
+        status = L10n.text("Scan stopped. Run it again to see complete results.")
     }
 }
 
 /// Shared gallery actions. Selection routes always add only; a single-photo
 /// route may also manage existing album memberships through the same picker.
 private struct LibraryMediaActionBar: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let assets: [PHAsset]
     var manageMemberships = false
@@ -233,16 +234,17 @@ private struct LibraryMediaActionBar: View {
     }
     private var busy: Bool { deleting || sharing.isPreparing || album != nil || deletion != nil || sharing.payload != nil }
     var body: some View {
+        let _ = appLanguageLocale
         HStack(spacing: 14) {
             Button { sharing.prepare(assets) } label: {
                 Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
-            }.accessibilityLabel("Share").disabled(assets.isEmpty || busy)
+            }.accessibilityLabel(L10n.text("Share")).disabled(assets.isEmpty || busy)
             Button { album = AlbumSelection(assets: assets) } label: {
                 Image(systemName: "rectangle.stack").frame(width: 44, height: 44)
-            }.accessibilityLabel("Albums").disabled(assets.isEmpty || busy)
+            }.accessibilityLabel(L10n.text("Albums")).disabled(assets.isEmpty || busy)
             Button(role: .destructive) { deletion = DeletionRequest(assets: assets) } label: {
                 Image(systemName: "trash").foregroundStyle(.red).frame(width: 44, height: 44)
-            }.accessibilityLabel(canRemoveFromAlbum ? "Remove from album or delete from Apple Photos" : "Delete from Apple Photos").disabled(assets.isEmpty || busy)
+            }.accessibilityLabel(canRemoveFromAlbum ? L10n.text("Remove from album or delete from Apple Photos") : L10n.text("Delete from Apple Photos")).disabled(assets.isEmpty || busy)
         }
         .font(.title3).buttonStyle(.plain).padding(6).modifier(FloatingTabGlass())
         .overlay {
@@ -252,23 +254,23 @@ private struct LibraryMediaActionBar: View {
         .sheet(item: $sharing.payload, onDismiss: { sharing.cleanUp() }) { payload in
             SystemMediaShare(urls: payload.urls) { sharing.payload = nil }
         }
-        .confirmationDialog(canRemoveFromAlbum ? "Remove or Delete?" : "Delete from Apple Photos?", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), titleVisibility: .visible) {
+        .confirmationDialog(canRemoveFromAlbum ? L10n.text("Remove or Delete?") : L10n.text("Delete from Apple Photos?"), isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), titleVisibility: .visible) {
             if let request = deletion {
                 if canRemoveFromAlbum, let sourceAlbum {
-                    Button("Remove from Album") { removeFromSource(request.assets, album: sourceAlbum) }
+                    Button(L10n.text("Remove from Album")) { removeFromSource(request.assets, album: sourceAlbum) }
                 }
-                Button("Delete from Apple Photos", role: .destructive) { remove(request.assets) }
+                Button(L10n.text("Delete from Apple Photos"), role: .destructive) { remove(request.assets) }
             }
-            Button("Cancel", role: .cancel) { deletion = nil }
+            Button(L10n.text("Cancel"), role: .cancel) { deletion = nil }
         } message: {
             if canRemoveFromAlbum {
-                Text("Remove keeps these items in your photo library and other albums. Delete moves them to Recently Deleted in Apple Photos. Favorites must be unfavorited before deleting.")
+                Text(L10n.text("Remove keeps these items in your photo library and other albums. Delete moves them to Recently Deleted in Apple Photos. Favorites must be unfavorited before deleting."))
             } else {
-                Text("These items will move to Recently Deleted in Apple Photos and be removed from their albums. Favorites must be unfavorited first.")
+                Text(L10n.text("These items will move to Recently Deleted in Apple Photos and be removed from their albums. Favorites must be unfavorited first."))
             }
         }
-        .alert("Couldn’t Complete Action", isPresented: Binding(get: { error != nil || sharing.error != nil }, set: { if !$0 { error = nil; sharing.error = nil } })) {
-            Button("OK", role: .cancel) { error = nil; sharing.error = nil }
+        .alert(L10n.text("Couldn’t Complete Action"), isPresented: Binding(get: { error != nil || sharing.error != nil }, set: { if !$0 { error = nil; sharing.error = nil } })) {
+            Button(L10n.text("OK"), role: .cancel) { error = nil; sharing.error = nil }
         } message: { Text(error ?? sharing.error ?? "") }
         .onChange(of: busy) { _, value in busyChanged(value) }
     }
@@ -311,9 +313,12 @@ private struct LibraryMediaActionBar: View {
 }
 
 private struct MediaSelectionBadge: ViewModifier {
+    @Environment(\.locale) private var appLanguageLocale
     let selecting: Bool
     let checked: Bool
+    @ViewBuilder
     func body(content: Content) -> some View {
+        let _ = appLanguageLocale
         content
             .overlay { if checked { RoundedRectangle(cornerRadius: 10).strokeBorder(.mint, lineWidth: 3) } }
             .overlay(alignment: .bottomTrailing) {
@@ -324,13 +329,14 @@ private struct MediaSelectionBadge: ViewModifier {
                         .allowsHitTesting(false)
                 }
             }
-            .accessibilityValue(selecting ? (checked ? "Selected" : "Not selected") : "")
+            .accessibilityValue(selecting ? (checked ? L10n.text("Selected") : L10n.text("Not selected")) : "")
     }
 }
 
 /// One range-paint gesture for all gallery grids. A sideways start selects;
 /// ordinary vertical movement continues scrolling until a range is anchored.
 private struct GridDragSelection: ViewModifier {
+    @Environment(\.locale) private var appLanguageLocale
     let ids: [String]
     let enabled: Bool
     @Binding var checked: Set<String>
@@ -343,7 +349,9 @@ private struct GridDragSelection: ViewModifier {
     @State private var location: CGPoint?
     @GestureState private var touching = false
 
+    @ViewBuilder
     func body(content: Content) -> some View {
+        let _ = appLanguageLocale
         content
             .background(SelectionAutoScroller(location: location, active: anchor != nil && touching))
             .onPreferenceChange(CollectionFrames.self) { values in
@@ -397,8 +405,11 @@ private struct GridDragSelection: ViewModifier {
 }
 
 private struct GridCellFrame: ViewModifier {
+    @Environment(\.locale) private var appLanguageLocale
     let id: String
+    @ViewBuilder
     func body(content: Content) -> some View {
+        let _ = appLanguageLocale
         content.background(GeometryReader { geometry in
             Color.clear.preference(key: CollectionFrames.self, value: [id: geometry.frame(in: .global)])
         })
@@ -406,6 +417,7 @@ private struct GridCellFrame: ViewModifier {
 }
 
 private struct DuplicatePhotosPage: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var scan = DuplicateScanModel()
@@ -416,28 +428,29 @@ private struct DuplicatePhotosPage: View {
     private var chosen: [PHAsset] { scan.groups.flatMap(\.assets).filter { checked.contains($0.localIdentifier) } }
 
     var body: some View {
+        let _ = appLanguageLocale
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
-                Text("Find exact copies of locally available photo files. This is separate from Apple Photos’ Duplicates collection.")
+                Text(L10n.text("Find exact copies of locally available photo files. This is separate from Apple Photos’ Duplicates collection."))
                     .font(.subheadline).foregroundStyle(.secondary)
-                Text("Cloud-only, edited, Live Photos, and multi-format items are skipped. Similar-looking photos may not match. Nothing is deleted automatically.")
+                Text(L10n.text("Cloud-only, edited, Live Photos, and multi-format items are skipped. Similar-looking photos may not match. Nothing is deleted automatically."))
                     .font(.caption).foregroundStyle(.secondary)
                 if scan.running {
                     ProgressView(value: Double(scan.checked), total: Double(max(scan.total, 1)))
-                    Text("Checked \(scan.checked) of \(scan.total) photos").font(.caption).monospacedDigit()
-                    Button("Stop Scan", role: .cancel) { scan.cancel() }
+                    Text(L10n.text("Checked \(scan.checked) of \(scan.total) photos")).font(.caption).monospacedDigit()
+                    Button(L10n.text("Stop Scan"), role: .cancel) { scan.cancel() }
                 } else {
-                    Button(scan.status.isEmpty ? "Scan for Exact Copies" : "Scan Again") { scan.start() }
+                    Button(scan.status.isEmpty ? L10n.text("Scan for Exact Copies") : L10n.text("Scan Again")) { scan.start() }
                         .buttonStyle(.borderedProminent).disabled(selecting || busy)
                 }
                 if !scan.status.isEmpty { Text(scan.status).font(.subheadline) }
                 if scan.skipped > 0 {
-                    Text("\(scan.skipped) items skipped (unavailable originals or unsupported photo types).")
+                    Text(L10n.text("\(scan.skipped) items skipped (unavailable originals or unsupported photo types)."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 ForEach(scan.groups) { group in
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("\(group.assets.count) exact copies").font(.headline)
+                        Text(L10n.text("\(group.assets.count) exact copies")).font(.headline)
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                             ForEach(group.assets, id: \.localIdentifier) { asset in
                                 Button {
@@ -450,8 +463,8 @@ private struct DuplicatePhotosPage: View {
                                 }
                                 .modifier(GridCellFrame(id: asset.localIdentifier))
                                 .buttonStyle(.plain).disabled(busy)
-                                .accessibilityLabel("Duplicate photo")
-                                .accessibilityValue((selecting ? (checked.contains(asset.localIdentifier) ? "Selected" : "Not selected") : "") + (library.isFavorite(asset) ? ", Favorite" : ""))
+                                .accessibilityLabel(L10n.text("Duplicate photo"))
+                                .accessibilityValue((selecting ? (checked.contains(asset.localIdentifier) ? L10n.text("Selected") : L10n.text("Not selected")) : "") + (library.isFavorite(asset) ? L10n.text(", Favorite") : ""))
                             }
                         }
                     }
@@ -463,7 +476,7 @@ private struct DuplicatePhotosPage: View {
         .safeAreaInset(edge: .bottom) {
             if selecting && !chosen.isEmpty {
                 VStack(spacing: 6) {
-                    Text("\(chosen.count) selected").font(.caption).foregroundStyle(.secondary)
+                    Text(L10n.text("\(chosen.count) selected")).font(.caption).foregroundStyle(.secondary)
                     LibraryMediaActionBar(library: library, assets: chosen, busyChanged: { busy = $0 }, deleted: removeDeleted)
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, 10)
@@ -472,13 +485,13 @@ private struct DuplicatePhotosPage: View {
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button(selecting ? "Cancel" : "Select") { selecting.toggle(); checked.removeAll() }
+                Button(selecting ? L10n.text("Cancel") : L10n.text("Select")) { selecting.toggle(); checked.removeAll() }
                     .disabled(busy || scan.running || (!selecting && scan.groups.isEmpty))
             }
         }
         .navigationBarBackButtonHidden(busy)
         .onChange(of: library.deletionRevision) { old, _ in removeDeleted(library.deletedIDs(since: old)) }
-        .navigationTitle("Duplicate Photos").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(L10n.text("Duplicate Photos")).navigationBarTitleDisplayMode(.inline)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .sheet(item: $selected) { AlbumPhotoPreview(library: library, asset: $0.asset) }
         .onDisappear { scan.cancel() }
@@ -493,18 +506,20 @@ private struct DuplicatePhotosPage: View {
         }
         checked.formIntersection(Set(scan.groups.flatMap(\.assets).map(\.localIdentifier)))
         if !scan.running && !scan.status.isEmpty {
-            scan.status = scan.groups.isEmpty ? "No duplicate groups remain in these results." : "Scan complete."
+            scan.status = scan.groups.isEmpty ? L10n.text("No duplicate groups remain in these results.") : L10n.text("Scan complete.")
         }
     }
 }
 
 private struct DuplicatePhotoThumbnail: View {
+    @Environment(\.locale) private var appLanguageLocale
     let asset: PHAsset
     let favorite: Bool
     var livePlaybackEnabled = true
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
+        let _ = appLanguageLocale
         GeometryReader { geometry in
             AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale), livePlaybackEnabled: livePlaybackEnabled)
                 .frame(width: geometry.size.width, height: geometry.size.height)
@@ -525,7 +540,7 @@ private struct DuplicatePhotoThumbnail: View {
 private struct BrowsableAlbum: Identifiable {
     let collection: PHAssetCollection
     var id: String { collection.localIdentifier }
-    var title: String { collection.localizedTitle ?? "Untitled Album" }
+    var title: String { collection.localizedTitle ?? L10n.text("Untitled Album") }
 }
 
 @MainActor
@@ -568,36 +583,40 @@ private final class AlbumManagementController: ObservableObject {
 }
 
 private struct AlbumContextActions: View {
+    @Environment(\.locale) private var appLanguageLocale
     let album: BrowsableAlbum
     @ObservedObject var manager: AlbumManagementController
     private var editable: Bool { album.collection.assetCollectionType == .album }
     var body: some View {
-        Button("Add Photos", systemImage: "photo.badge.plus") { manager.choose(.add(album)) }
+        let _ = appLanguageLocale
+        Button(L10n.text("Add Photos"), systemImage: "photo.badge.plus") { manager.choose(.add(album)) }
             .disabled(!editable || !album.collection.canPerform(.addContent))
-        Button("Rename Album", systemImage: "pencil") { manager.choose(.rename(album)) }
+        Button(L10n.text("Rename Album"), systemImage: "pencil") { manager.choose(.rename(album)) }
             .disabled(!editable || !album.collection.canPerform(.rename))
-        Button("Delete Album", systemImage: "trash", role: .destructive) { manager.choose(.delete(album)) }
+        Button(L10n.text("Delete Album"), systemImage: "trash", role: .destructive) { manager.choose(.delete(album)) }
             .disabled(!editable || !album.collection.canPerform(.delete))
     }
 }
 
 private struct AlbumOptionsSheet: View {
+    @Environment(\.locale) private var appLanguageLocale
     let album: BrowsableAlbum
     @ObservedObject var manager: AlbumManagementController
     var body: some View {
+        let _ = appLanguageLocale
         NavigationStack {
             List {
                 Section {
                     AlbumContextActions(album: album, manager: manager)
                 } footer: {
                     if album.collection.assetCollectionType != .album {
-                        Text("This collection is managed by Apple Photos.")
+                        Text(L10n.text("This collection is managed by Apple Photos."))
                     }
                 }
             }
             .navigationTitle(album.title).navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { manager.optionsTarget = nil } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button(L10n.text("Cancel")) { manager.optionsTarget = nil } } }
         }
         .presentationDetents([.height(300), .medium])
         .presentationDragIndicator(.visible)
@@ -605,20 +624,23 @@ private struct AlbumOptionsSheet: View {
 }
 
 private struct AlbumManagementDialogs: ViewModifier {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     @ObservedObject var manager: AlbumManagementController
+    @ViewBuilder
     func body(content: Content) -> some View {
+        let _ = appLanguageLocale
         content
             .allowsHitTesting(!manager.deleting)
             .overlay {
-                if manager.deleting { ProgressView("Deleting album…").padding().background(.regularMaterial, in: Capsule()) }
+                if manager.deleting { ProgressView(L10n.text("Deleting album…")).padding().background(.regularMaterial, in: Capsule()) }
             }
             .sheet(item: $manager.optionsTarget, onDismiss: { manager.presentQueuedOption() }) {
                 AlbumOptionsSheet(album: $0, manager: manager)
             }
             .sheet(item: $manager.addTarget) { target in
                 AlbumAddPhotosSheet(library: library, album: target) { added, skipped in
-                    manager.notice = added == 0 ? "Already in this album" : "\(added) added" + (skipped > 0 ? " · \(skipped) already there" : "")
+                    manager.notice = added == 0 ? L10n.text("Already in this album") : L10n.text("\(added) added") + (skipped > 0 ? L10n.text(" · \(skipped) already there") : "")
                 }
             }
             .overlay(alignment: .bottom) {
@@ -635,17 +657,17 @@ private struct AlbumManagementDialogs: ViewModifier {
                 manager.notice = nil
             }
             .sheet(item: $manager.renameTarget) { AlbumRenameSheet(library: library, album: $0) }
-            .confirmationDialog("Delete Album?", isPresented: Binding(get: { manager.deleteTarget != nil }, set: { if !$0 { manager.deleteTarget = nil } }), titleVisibility: .visible) {
+            .confirmationDialog(L10n.text("Delete Album?"), isPresented: Binding(get: { manager.deleteTarget != nil }, set: { if !$0 { manager.deleteTarget = nil } }), titleVisibility: .visible) {
                 if let album = manager.deleteTarget {
-                    Button("Delete Album Only", role: .destructive) { manager.delete(album, includingPhotos: false, library: library) }
-                    Button("Delete Album & Photos", role: .destructive) { manager.delete(album, includingPhotos: true, library: library) }
+                    Button(L10n.text("Delete Album Only"), role: .destructive) { manager.delete(album, includingPhotos: false, library: library) }
+                    Button(L10n.text("Delete Album & Photos"), role: .destructive) { manager.delete(album, includingPhotos: true, library: library) }
                 }
-                Button("Cancel", role: .cancel) { manager.deleteTarget = nil }
+                Button(L10n.text("Cancel"), role: .cancel) { manager.deleteTarget = nil }
             } message: {
-                Text("Delete only “\(manager.deleteTarget?.title ?? "Album")” to keep its photos and videos. Delete Album & Photos also deletes its items from Apple Photos and every other album. Favorites are protected.")
+                Text(L10n.text("Delete only “\(manager.deleteTarget?.title ?? L10n.text("Album"))” to keep its photos and videos. Delete Album & Photos also deletes its items from Apple Photos and every other album. Favorites are protected."))
             }
-            .alert("Couldn’t Delete Album", isPresented: Binding(get: { manager.error != nil }, set: { if !$0 { manager.error = nil } })) {
-                Button("OK", role: .cancel) { manager.error = nil }
+            .alert(L10n.text("Couldn’t Delete Album"), isPresented: Binding(get: { manager.error != nil }, set: { if !$0 { manager.error = nil } })) {
+                Button(L10n.text("OK"), role: .cancel) { manager.error = nil }
             } message: { Text(manager.error ?? "") }
     }
 }
@@ -653,6 +675,7 @@ private struct AlbumManagementDialogs: ViewModifier {
 /// A Photos-backed picker can enforce the cleaner's staged-removal exclusion;
 /// PHPicker cannot filter out an arbitrary set of the app's local asset IDs.
 private struct AlbumAddPhotosSheet: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let album: BrowsableAlbum
     let saved: (Int, Int) -> Void
@@ -671,44 +694,45 @@ private struct AlbumAddPhotosSheet: View {
     private var chosen: [PHAsset] { assets.filter { checked.contains($0.localIdentifier) } }
 
     var body: some View {
+        let _ = appLanguageLocale
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Select photos and videos for “\(album.title)”.")
+                    Text(L10n.text("Select photos and videos for “\(album.title)”."))
                         .font(.subheadline).foregroundStyle(.secondary).padding(.horizontal, 16)
-                    Text("Items in Recently Removed are hidden.")
+                    Text(L10n.text("Items in Recently Removed are hidden."))
                         .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
                     if library.authorization == .limited {
-                        Text("Limited Photos access: only the items you allow are shown.")
+                        Text(L10n.text("Limited Photos access: only the items you allow are shown."))
                             .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
                     }
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
                         ForEach(assets, id: \.localIdentifier) { asset in cell(asset) }
                     }
                     if !ready || hasMore {
-                        ProgressView("Loading photos…").frame(maxWidth: .infinity).padding()
+                        ProgressView(L10n.text("Loading photos…")).frame(maxWidth: .infinity).padding()
                             .task { if ready { await loadMore() } }
                     } else if assets.isEmpty {
-                        ContentUnavailableView("No Photos Available", systemImage: "photo.on.rectangle",
-                            description: Text("No accessible photos or videos are available outside Recently Removed."))
+                        ContentUnavailableView(L10n.text("No Photos Available"), systemImage: "photo.on.rectangle",
+                            description: Text(L10n.text("No accessible photos or videos are available outside Recently Removed.")))
                     }
                 }
                 .padding(.vertical, 12)
             }
             .modifier(GridDragSelection(ids: assets.map(\.localIdentifier), enabled: ready && !saving, checked: $checked))
-            .navigationTitle("Add Photos").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(L10n.text("Add Photos")).navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .cancellationAction) { Button(L10n.text("Cancel")) { dismiss() }.disabled(saving) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") { add() }.disabled(checked.isEmpty || saving || !ready)
+                    Button(L10n.text("Add")) { add() }.disabled(checked.isEmpty || saving || !ready)
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                Text("\(checked.count) selected").font(.subheadline).monospacedDigit()
+                Text(L10n.text("\(checked.count) selected")).font(.subheadline).monospacedDigit()
                     .frame(maxWidth: .infinity).padding(14).background(.regularMaterial)
             }
-            .overlay { if saving { ProgressView("Adding to album…").padding().background(.regularMaterial, in: Capsule()) } }
+            .overlay { if saving { ProgressView(L10n.text("Adding to album…")).padding().background(.regularMaterial, in: Capsule()) } }
         }
         .presentationDetents([.large])
         .interactiveDismissDisabled(saving)
@@ -716,7 +740,7 @@ private struct AlbumAddPhotosSheet: View {
             while !library.hasLoadedSnapshot {
                 guard library.hasAccess else {
                     ready = true; hasMore = false
-                    error = "Allow Photos access before adding items to an album."
+                    error = L10n.text("Allow Photos access before adding items to an album.")
                     return
                 }
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
@@ -736,8 +760,8 @@ private struct AlbumAddPhotosSheet: View {
         }
         .onChange(of: library.deletionRevision) { old, _ in hide(library.deletedIDs(since: old)) }
         .onDisappear { closed = true }
-        .alert("Couldn’t Add Photos", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("OK", role: .cancel) { error = nil }
+        .alert(L10n.text("Couldn’t Add Photos"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button(L10n.text("OK"), role: .cancel) { error = nil }
         } message: { Text(error ?? "") }
     }
 
@@ -760,8 +784,8 @@ private struct AlbumAddPhotosSheet: View {
         }
         .modifier(GridCellFrame(id: asset.localIdentifier))
         .buttonStyle(.plain).disabled(saving)
-        .accessibilityLabel(asset.mediaType == .video ? "Video" : "Photo")
-        .accessibilityValue(checked.contains(asset.localIdentifier) ? "Selected" : "Not selected")
+        .accessibilityLabel(asset.mediaType == .video ? L10n.text("Video") : L10n.text("Photo"))
+        .accessibilityValue(checked.contains(asset.localIdentifier) ? L10n.text("Selected") : L10n.text("Not selected"))
         .onAppear { if asset.localIdentifier == assets.last?.localIdentifier { Task { await loadMore() } } }
     }
 
@@ -796,7 +820,7 @@ private struct AlbumAddPhotosSheet: View {
         guard !saving, !chosen.isEmpty else { return }
         let items = chosen
         guard items.allSatisfy({ library.decisions[$0.localIdentifier] != LibrarySection.removed.rawValue }) else {
-            error = "Items in Recently Removed can’t be added here. Update your selection and try again."
+            error = L10n.text("Items in Recently Removed can’t be added here. Update your selection and try again.")
             return
         }
         saving = true
@@ -812,6 +836,7 @@ private struct AlbumAddPhotosSheet: View {
 }
 
 private struct AlbumRenameSheet: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let album: BrowsableAlbum
     @Environment(\.dismiss) private var dismiss
@@ -824,19 +849,20 @@ private struct AlbumRenameSheet: View {
         _name = State(initialValue: album.title)
     }
     var body: some View {
+        let _ = appLanguageLocale
         NavigationStack {
             Form {
-                Section("Album Name") {
-                    TextField("Name", text: $name).textInputAutocapitalization(.words).autocorrectionDisabled()
+                Section(L10n.text("Album Name")) {
+                    TextField(L10n.text("Name"), text: $name).textInputAutocapitalization(.words).autocorrectionDisabled()
                         .focused($nameFocused).disabled(saving)
                 }
             }
-            .navigationTitle("Rename Album").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(L10n.text("Rename Album")).navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .cancellationAction) { Button(L10n.text("Cancel")) { dismiss() }.disabled(saving) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save() }.disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(L10n.text("Save")) { save() }.disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .overlay { if saving { ProgressView() } }
@@ -844,8 +870,8 @@ private struct AlbumRenameSheet: View {
         .task { nameFocused = true }
         .interactiveDismissDisabled(saving)
         .presentationDetents([.medium, .large])
-        .alert("Couldn’t Rename Album", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("OK", role: .cancel) { error = nil }
+        .alert(L10n.text("Couldn’t Rename Album"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button(L10n.text("OK"), role: .cancel) { error = nil }
         } message: { Text(error ?? "") }
     }
     private func save() {
@@ -911,15 +937,17 @@ private actor AlbumContentsPager {
 
 /// Matching native glass menus on the two main page headers.
 private struct AppOptionsMenu: View {
+    @Environment(\.locale) private var appLanguageLocale
     let openSettings: () -> Void
     var undo: (() -> Void)?
     var canUndo = false
     var body: some View {
+        let _ = appLanguageLocale
         Menu {
-            Button("Settings", systemImage: "gearshape") { openSettings() }
+            Button(L10n.text("Settings"), systemImage: "gearshape") { openSettings() }
             if let undo {
                 Divider()
-                Button("Undo Last Action", systemImage: "arrow.uturn.backward", action: undo).disabled(!canUndo)
+                Button(L10n.text("Undo Last Action"), systemImage: "arrow.uturn.backward", action: undo).disabled(!canUndo)
             }
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 20, weight: .semibold))
@@ -928,11 +956,12 @@ private struct AppOptionsMenu: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("More options")
+        .accessibilityLabel(L10n.text("More options"))
     }
 }
 
 private struct CollectionAlbumsPage<ReviewContent: View>: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let isActive: Bool
     let openSettings: () -> Void
@@ -944,37 +973,38 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
     @State private var loadGeneration = UUID()
 
     var body: some View {
+        let _ = appLanguageLocale
         NavigationStack {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    TabPageTitle(title: "Collection")
+                    TabPageTitle(title: L10n.text("Collection"))
                     Spacer()
                     AppOptionsMenu(openSettings: openSettings)
                 }
                 .padding(.horizontal, 24).padding(.top, 12)
                 if !library.hasAccess {
                     ContentUnavailableView {
-                        Label("Photo Access", systemImage: "photo.badge.exclamationmark")
+                        Label(L10n.text("Photo Access"), systemImage: "photo.badge.exclamationmark")
                     } description: {
-                        Text("Allow access to see your albums. Limited access shows only the items you allow.")
+                        Text(L10n.text("Allow access to see your albums. Limited access shows only the items you allow."))
                     } actions: {
-                        Button("Allow Photo Access") { Task { await library.requestAccess() } }
-                        Button("Open Settings") {
+                        Button(L10n.text("Allow Photo Access")) { Task { await library.requestAccess() } }
+                        Button(L10n.text("Open Settings")) {
                             if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                         }
                     }
                 } else if loading && !loaded {
-                    ProgressView("Loading albums…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ProgressView(L10n.text("Loading albums…")).frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 28) {
-                            AlbumCarouselSection(library: library, title: "Albums", albums: groups.user, coverRevision: coverRevision)
-                            AlbumCarouselSection(library: library, title: "From Photos", albums: groups.system.filter { $0.collection.assetCollectionSubtype != .smartAlbumFavorites }, coverRevision: coverRevision, sourceType: .smartAlbum)
+                            AlbumCarouselSection(library: library, title: L10n.text("Albums"), albums: groups.user, coverRevision: coverRevision)
+                            AlbumCarouselSection(library: library, title: L10n.text("From Photos"), albums: groups.system.filter { $0.collection.assetCollectionSubtype != .smartAlbumFavorites }, coverRevision: coverRevision, sourceType: .smartAlbum)
                             utilities
-                            Label("Hidden and Recently Deleted are managed in Apple Photos.", systemImage: "lock")
+                            Label(L10n.text("Hidden and Recently Deleted are managed in Apple Photos."), systemImage: "lock")
                                 .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 24)
                             if library.authorization == .limited {
-                                Text("Only photos and albums available through your current Photos permission are shown.")
+                                Text(L10n.text("Only photos and albums available through your current Photos permission are shown."))
                                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 24)
                             }
                         }
@@ -995,30 +1025,30 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
 
     private var utilities: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Utilities").font(.title2.bold())
+            Text(L10n.text("Utilities")).font(.title2.bold())
             VStack(spacing: 0) {
                 NavigationLink { AlbumContentsPage(library: library, album: nil) } label: {
-                    utilityLabel("All Photos", symbol: "photo.on.rectangle", color: .mint)
+                    utilityLabel(L10n.text("All Photos"), symbol: "photo.on.rectangle", color: .mint)
                 }
                 Divider().padding(.leading, 48)
                 if let favorites = groups.system.first(where: { $0.collection.assetCollectionSubtype == .smartAlbumFavorites }) {
                     NavigationLink { AlbumContentsPage(library: library, album: favorites) } label: {
-                        utilityLabel("Favorites", symbol: "heart.fill", color: .pink)
+                        utilityLabel(L10n.text("Favorites"), symbol: "heart.fill", color: .pink)
                     }
                 } else {
-                    utilityLabel("Favorites", symbol: "heart.fill", color: .secondary).opacity(0.5)
+                    utilityLabel(L10n.text("Favorites"), symbol: "heart.fill", color: .secondary).opacity(0.5)
                 }
                 Divider().padding(.leading, 48)
                 NavigationLink { reviewContent(.kept) } label: {
-                    utilityLabel("Kept", symbol: "checkmark.circle", color: .mint)
+                    utilityLabel(L10n.text("Kept"), symbol: "checkmark.circle", color: .mint)
                 }
                 Divider().padding(.leading, 48)
                 NavigationLink { reviewContent(.removed) } label: {
-                    utilityLabel("Recently Removed", symbol: "trash", color: .red)
+                    utilityLabel(L10n.text("Recently Removed"), symbol: "trash", color: .red)
                 }
                 Divider().padding(.leading, 48)
                 NavigationLink { DuplicatePhotosPage(library: library) } label: {
-                    utilityLabel("Duplicate Photos", symbol: "square.on.square", color: .orange)
+                    utilityLabel(L10n.text("Duplicate Photos"), symbol: "square.on.square", color: .orange)
                 }
             }
             .padding(.horizontal, 14)
@@ -1074,6 +1104,7 @@ private actor AlbumCoverStore {
 }
 
 private struct AlbumCarouselSection: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let title: String
     let albums: [BrowsableAlbum]
@@ -1083,6 +1114,7 @@ private struct AlbumCarouselSection: View {
     @State private var openedAlbum: BrowsableAlbum?
 
     var body: some View {
+        let _ = appLanguageLocale
         VStack(alignment: .leading, spacing: 14) {
             NavigationLink {
                 AlbumCategoryList(library: library, title: title, albums: albums, coverRevision: coverRevision, sourceType: sourceType)
@@ -1095,9 +1127,9 @@ private struct AlbumCarouselSection: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).padding(.horizontal, 24)
-            .accessibilityHint("Show all albums in a vertical list")
+            .accessibilityHint(L10n.text("Show all albums in a vertical list"))
             if albums.isEmpty {
-                Text("No albums available").font(.subheadline).foregroundStyle(.secondary).padding(.horizontal, 24)
+                Text(L10n.text("No albums available")).font(.subheadline).foregroundStyle(.secondary).padding(.horizontal, 24)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 12) {
@@ -1117,9 +1149,9 @@ private struct AlbumCarouselSection: View {
                             }
                             .buttonStyle(.plain)
                             .highPriorityGesture(LongPressGesture(minimumDuration: 0.45, maximumDistance: 12).onEnded { _ in manager.showOptions(album) })
-                            .accessibilityAction(named: Text("Album options")) { manager.showOptions(album) }
+                            .accessibilityAction(named: Text(L10n.text("Album options"))) { manager.showOptions(album) }
                             .accessibilityLabel(album.title)
-                            .accessibilityHint("Open album photos and videos")
+                            .accessibilityHint(L10n.text("Open album photos and videos"))
                         }
                     }
                     .scrollTargetLayout()
@@ -1136,6 +1168,7 @@ private struct AlbumCarouselSection: View {
 }
 
 private struct AlbumCategoryList: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let title: String
     let albums: [BrowsableAlbum]
@@ -1147,6 +1180,7 @@ private struct AlbumCategoryList: View {
     private var displayedAlbums: [BrowsableAlbum] { refreshedAlbums ?? albums }
 
     var body: some View {
+        let _ = appLanguageLocale
         List {
             ForEach(displayedAlbums) { album in
                 Button { openedAlbum = album } label: {
@@ -1162,12 +1196,12 @@ private struct AlbumCategoryList: View {
                 }
                 .buttonStyle(.plain)
                 .highPriorityGesture(LongPressGesture(minimumDuration: 0.45, maximumDistance: 12).onEnded { _ in manager.showOptions(album) })
-                .accessibilityAction(named: Text("Album options")) { manager.showOptions(album) }
+                .accessibilityAction(named: Text(L10n.text("Album options"))) { manager.showOptions(album) }
             }
         }
         .overlay {
             if displayedAlbums.isEmpty {
-                ContentUnavailableView("No Albums", systemImage: "rectangle.stack")
+                ContentUnavailableView(L10n.text("No Albums"), systemImage: "rectangle.stack")
             }
         }
         .modifier(AlbumManagementDialogs(library: library, manager: manager))
@@ -1187,11 +1221,13 @@ private struct AlbumCategoryList: View {
 }
 
 private struct AlbumCover: View {
+    @Environment(\.locale) private var appLanguageLocale
     let album: BrowsableAlbum
     let revision: UUID
     @State private var asset: PHAsset?
 
     var body: some View {
+        let _ = appLanguageLocale
         ZStack {
             Color.white.opacity(0.07)
             if let asset { AlbumCoverImage(asset: asset).id(asset.localIdentifier) }
@@ -1209,6 +1245,7 @@ private struct AlbumCover: View {
 }
 
 private struct AlbumCoverImage: View {
+    @Environment(\.locale) private var appLanguageLocale
     let asset: PHAsset
     @Environment(\.displayScale) private var displayScale
     @StateObject private var loader: ThumbnailLoader
@@ -1219,6 +1256,7 @@ private struct AlbumCoverImage: View {
     }
 
     var body: some View {
+        let _ = appLanguageLocale
         GeometryReader { geometry in
             let target = CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale)
             ZStack {
@@ -1236,6 +1274,7 @@ private struct AlbumCoverImage: View {
 }
 
 private struct AlbumContentsPage: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let album: BrowsableAlbum?
     @Environment(\.displayScale) private var displayScale
@@ -1249,10 +1288,11 @@ private struct AlbumContentsPage: View {
     @State private var busy = false
     @State private var visible = true
     @State private var excludedFromPager: Set<String> = []
-    private var title: String { album?.title ?? "All Photos" }
+    private var title: String { album?.title ?? L10n.text("All Photos") }
     private var chosen: [PHAsset] { assets.filter { checked.contains($0.localIdentifier) } }
 
     var body: some View {
+        let _ = appLanguageLocale
         ScrollView {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
                 ForEach(assets, id: \.localIdentifier) { asset in
@@ -1261,11 +1301,11 @@ private struct AlbumContentsPage: View {
             }
             .padding(.horizontal, 4)
             if hasMore {
-                ProgressView("Loading photos…").padding()
+                ProgressView(L10n.text("Loading photos…")).padding()
                     .onAppear { Task { await loadMore() } }
             } else if assets.isEmpty {
-                ContentUnavailableView("No Photos or Videos", systemImage: "photo.on.rectangle",
-                    description: Text(album == nil ? "No accessible items are available outside Recently Removed." : "This album is empty or its items aren’t included in your Photos access."))
+                ContentUnavailableView(L10n.text("No Photos or Videos"), systemImage: "photo.on.rectangle",
+                    description: Text(album == nil ? L10n.text("No accessible items are available outside Recently Removed.") : L10n.text("This album is empty or its items aren’t included in your Photos access.")))
                     .padding(.top, 48)
             }
         }
@@ -1274,7 +1314,7 @@ private struct AlbumContentsPage: View {
             if selecting {
                 if !chosen.isEmpty {
                     VStack(spacing: 6) {
-                        Text("\(chosen.count) selected").font(.caption).foregroundStyle(.secondary)
+                        Text(L10n.text("\(chosen.count) selected")).font(.caption).foregroundStyle(.secondary)
                         LibraryMediaActionBar(library: library, assets: chosen, sourceAlbum: album?.collection, busyChanged: { busy = $0 }, deleted: removeItemsFromGrid,
                             albumsChanged: { Task { await reconcileMembership() } }, removedFromAlbum: removeItemsFromGrid)
                     }
@@ -1285,7 +1325,7 @@ private struct AlbumContentsPage: View {
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button(selecting ? "Cancel" : "Select") { selecting.toggle(); checked.removeAll() }
+                Button(selecting ? L10n.text("Cancel") : L10n.text("Select")) { selecting.toggle(); checked.removeAll() }
                     .disabled(busy || (!selecting && assets.isEmpty))
             }
         }
@@ -1345,8 +1385,8 @@ private struct AlbumContentsPage: View {
         }
         .modifier(GridCellFrame(id: asset.localIdentifier))
         .buttonStyle(.plain).disabled(busy)
-        .accessibilityLabel(asset.mediaType == .video ? "Video" : "Photo")
-        .accessibilityValue((selecting ? (checked.contains(asset.localIdentifier) ? "Selected" : "Not selected") : "") + (library.isFavorite(asset) ? ", Favorite" : ""))
+        .accessibilityLabel(asset.mediaType == .video ? L10n.text("Video") : L10n.text("Photo"))
+        .accessibilityValue((selecting ? (checked.contains(asset.localIdentifier) ? L10n.text("Selected") : L10n.text("Not selected")) : "") + (library.isFavorite(asset) ? L10n.text(", Favorite") : ""))
         .onAppear {
             if asset.localIdentifier == assets.last?.localIdentifier {
                 Task { await loadMore() }
@@ -1395,6 +1435,7 @@ private struct AlbumContentsPage: View {
 }
 
 private struct AlbumPhotoPreview: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let asset: PHAsset
     var sourceAlbum: PHAssetCollection?
@@ -1407,6 +1448,7 @@ private struct AlbumPhotoPreview: View {
     @State private var error: String?
 
     var body: some View {
+        let _ = appLanguageLocale
         NavigationStack {
             VStack(spacing: 12) {
                 PhotoDateHeader(library: library, asset: asset) { info = true }.disabled(busy)
@@ -1422,7 +1464,7 @@ private struct AlbumPhotoPreview: View {
                             .frame(width: 48, height: 48).modifier(FloatingTabGlass())
                     }
                     .disabled(updating || busy)
-                    .accessibilityLabel(library.isFavorite(asset) ? "Remove from Favorites" : "Add to Favorites")
+                    .accessibilityLabel(library.isFavorite(asset) ? L10n.text("Remove from Favorites") : L10n.text("Add to Favorites"))
                     LibraryMediaActionBar(library: library, assets: [asset], manageMemberships: true, sourceAlbum: sourceAlbum,
                         busyChanged: { busy = $0 }, deleted: { _ in dismiss() },
                         removedFromAlbum: { ids in sourceRemoved(ids); dismiss() })
@@ -1431,20 +1473,20 @@ private struct AlbumPhotoPreview: View {
             }
             .padding()
             .background(Color.black.ignoresSafeArea())
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(busy || updating) } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() }.disabled(busy || updating) } }
         }
         .sheet(isPresented: $info) { PhotoInformation(library: library, asset: asset) }
         .fullScreenCover(isPresented: $playing) {
             VideoPlayback(asset: asset)
                 .overlay(alignment: .topTrailing) {
-                    Button("Done") { playing = false }
+                    Button(L10n.text("Done")) { playing = false }
                         .padding(12).background(.regularMaterial, in: Capsule()).padding()
                 }
         }
         .presentationDetents([.large])
         .interactiveDismissDisabled(busy || updating)
-        .alert("Couldn’t Update Favorite", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("OK", role: .cancel) { error = nil }
+        .alert(L10n.text("Couldn’t Update Favorite"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button(L10n.text("OK"), role: .cancel) { error = nil }
         } message: { Text(error ?? "") }
     }
 
@@ -1886,7 +1928,7 @@ private final class PhotoLibrary: ObservableObject {
     func deleteReviewed(_ items: [PHAsset], from section: LibrarySection) async throws {
         // Deletion is limited to the explicitly opened review collection.
         guard section == .kept || section == .removed else {
-            throw NSError(domain: "PhotoCleaner", code: 4, userInfo: [NSLocalizedDescriptionKey: "Choose items from Kept or Recently Removed before deleting."])
+            throw NSError(domain: "PhotoCleaner", code: 4, userInfo: [NSLocalizedDescriptionKey: L10n.text("Choose items from Kept or Recently Removed before deleting.")])
         }
         let staged = items.filter { decisions[$0.localIdentifier] == section.rawValue }
         _ = try await deleteFromLibrary(staged)
@@ -1921,10 +1963,10 @@ private final class PhotoLibrary: ObservableObject {
 
     private func validatePhotoDeletion(_ candidates: [PHAsset]) throws {
         guard !candidates.contains(where: { $0.isFavorite || isFavorite($0) }) else {
-            throw NSError(domain: "PhotoCleaner", code: 2, userInfo: [NSLocalizedDescriptionKey: "Favorites are protected. Remove the favorite heart before deleting these items. Nothing in this selection was deleted."])
+            throw NSError(domain: "PhotoCleaner", code: 2, userInfo: [NSLocalizedDescriptionKey: L10n.text("Favorites are protected. Remove the favorite heart before deleting these items. Nothing in this selection was deleted.")])
         }
         guard candidates.allSatisfy({ $0.canPerform(.delete) }) else {
-            throw NSError(domain: "PhotoCleaner", code: 31, userInfo: [NSLocalizedDescriptionKey: "Some items can’t be deleted from this library. Nothing was deleted."])
+            throw NSError(domain: "PhotoCleaner", code: 31, userInfo: [NSLocalizedDescriptionKey: L10n.text("Some items can’t be deleted from this library. Nothing was deleted.")])
         }
     }
 
@@ -1948,7 +1990,7 @@ private final class PhotoLibrary: ObservableObject {
     func toggleFavorite(_ asset: PHAsset) async throws -> Bool {
         let current = PHAsset.fetchAssets(withLocalIdentifiers: [asset.localIdentifier], options: nil).firstObject
         guard let current, current.canPerform(.properties) else {
-            throw NSError(domain: "PhotoCleaner", code: 1, userInfo: [NSLocalizedDescriptionKey: "This item’s favorite status can’t be changed. Check Photos access in Settings."])
+            throw NSError(domain: "PhotoCleaner", code: 1, userInfo: [NSLocalizedDescriptionKey: L10n.text("This item’s favorite status can’t be changed. Check Photos access in Settings.")])
         }
         let wasFavorite = isFavorite(current)
         let favorite = !wasFavorite
@@ -1970,7 +2012,7 @@ private final class PhotoLibrary: ObservableObject {
 
     func setLocation(_ location: CLLocation, for asset: PHAsset) async throws {
         guard CLLocationCoordinate2DIsValid(location.coordinate), asset.canPerform(.properties) else {
-            throw NSError(domain: "PhotoCleaner", code: 11, userInfo: [NSLocalizedDescriptionKey: "This item’s location can’t be changed. Check Photos access in Settings."])
+            throw NSError(domain: "PhotoCleaner", code: 11, userInfo: [NSLocalizedDescriptionKey: L10n.text("This item’s location can’t be changed. Check Photos access in Settings.")])
         }
         try await PHPhotoLibrary.shared().performChanges {
             PHAssetChangeRequest(for: asset).location = location
@@ -2014,7 +2056,7 @@ private final class PhotoLibrary: ObservableObject {
         let resolved = try await Task.detached(priority: .userInitiated) { () throws -> (PHAssetCollection, [PHAsset]) in
             guard let current = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject,
                   current.assetCollectionType == .album, current.canPerform(.addContent) else {
-                throw NSError(domain: "PhotoCleaner", code: 3, userInfo: [NSLocalizedDescriptionKey: "This album can’t be edited. Choose another album."])
+                throw NSError(domain: "PhotoCleaner", code: 3, userInfo: [NSLocalizedDescriptionKey: L10n.text("This album can’t be edited. Choose another album.")])
             }
             let existing = PHAsset.fetchAssets(in: current, options: nil)
             var seen: Set<String> = []
@@ -2043,7 +2085,7 @@ private final class PhotoLibrary: ObservableObject {
     func createAlbum(named name: String, adding assets: [PHAsset], recordReviewUndo: Bool = false) async throws {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else {
-            throw NSError(domain: "PhotoCleaner", code: 7, userInfo: [NSLocalizedDescriptionKey: "Enter an album name."])
+            throw NSError(domain: "PhotoCleaner", code: 7, userInfo: [NSLocalizedDescriptionKey: L10n.text("Enter an album name.")])
         }
         // Check all visible user albums, including read-only ones, immediately before creation.
         let existing = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
@@ -2052,7 +2094,7 @@ private final class PhotoLibrary: ObservableObject {
             if self.normalizedAlbumName(album.localizedTitle ?? "") == self.normalizedAlbumName(title) { duplicate = true }
         }
         guard !duplicate else {
-            throw NSError(domain: "PhotoCleaner", code: 8, userInfo: [NSLocalizedDescriptionKey: "An album named “\(title)” already exists. Choose that album or use a different name."])
+            throw NSError(domain: "PhotoCleaner", code: 8, userInfo: [NSLocalizedDescriptionKey: L10n.text("An album named “\(title)” already exists. Choose that album or use a different name.")])
         }
         var ids: Set<String> = []
         let unique = assets.filter { ids.insert($0.localIdentifier).inserted }
@@ -2075,14 +2117,14 @@ private final class PhotoLibrary: ObservableObject {
     func renameAlbum(_ album: PHAssetCollection, to name: String) async throws {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else {
-            throw NSError(domain: "PhotoCleaner", code: 7, userInfo: [NSLocalizedDescriptionKey: "Enter an album name."])
+            throw NSError(domain: "PhotoCleaner", code: 7, userInfo: [NSLocalizedDescriptionKey: L10n.text("Enter an album name.")])
         }
         let id = album.localIdentifier
         let normalized = normalizedAlbumName(title)
         let current = try await Task.detached(priority: .userInitiated) { [self] () throws -> PHAssetCollection in
             guard let current = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject,
                   current.assetCollectionType == .album, current.canPerform(.rename) else {
-                throw NSError(domain: "PhotoCleaner", code: 32, userInfo: [NSLocalizedDescriptionKey: "This album is unavailable or can’t be renamed."])
+                throw NSError(domain: "PhotoCleaner", code: 32, userInfo: [NSLocalizedDescriptionKey: L10n.text("This album is unavailable or can’t be renamed.")])
             }
             let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
             var duplicate = false
@@ -2092,7 +2134,7 @@ private final class PhotoLibrary: ObservableObject {
                 }
             }
             guard !duplicate else {
-                throw NSError(domain: "PhotoCleaner", code: 8, userInfo: [NSLocalizedDescriptionKey: "An album named “\(title)” already exists. Choose a different name."])
+                throw NSError(domain: "PhotoCleaner", code: 8, userInfo: [NSLocalizedDescriptionKey: L10n.text("An album named “\(title)” already exists. Choose a different name.")])
             }
             return current
         }.value
@@ -2109,7 +2151,7 @@ private final class PhotoLibrary: ObservableObject {
         let resolved = try await Task.detached(priority: .userInitiated) { () throws -> (PHAssetCollection, [PHAsset]) in
             guard let current = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject,
                   current.assetCollectionType == .album, current.canPerform(.delete) else {
-                throw NSError(domain: "PhotoCleaner", code: 33, userInfo: [NSLocalizedDescriptionKey: "This album is unavailable or can’t be deleted."])
+                throw NSError(domain: "PhotoCleaner", code: 33, userInfo: [NSLocalizedDescriptionKey: L10n.text("This album is unavailable or can’t be deleted.")])
             }
             var members: [PHAsset] = []
             if includingPhotos {
@@ -2147,7 +2189,7 @@ private final class PhotoLibrary: ObservableObject {
         let resolved = try await Task.detached(priority: .userInitiated) { () throws -> (PHAssetCollection, [PHAsset]) in
             guard let current = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject,
                   current.assetCollectionType == .album, current.canPerform(.removeContent) else {
-                throw NSError(domain: "PhotoCleaner", code: 9, userInfo: [NSLocalizedDescriptionKey: "This album is unavailable or read-only. Its items were not changed."])
+                throw NSError(domain: "PhotoCleaner", code: 9, userInfo: [NSLocalizedDescriptionKey: L10n.text("This album is unavailable or read-only. Its items were not changed.")])
             }
             let members = PHAsset.fetchAssets(in: current, options: nil)
             var present: [PHAsset] = []
@@ -2175,11 +2217,11 @@ private final class PhotoLibrary: ObservableObject {
         switch action {
         case let .review(id, decision, date, albumID, day):
             guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
-                throw NSError(domain: "PhotoCleaner", code: 5, userInfo: [NSLocalizedDescriptionKey: "This item is no longer available in your photo library."])
+                throw NSError(domain: "PhotoCleaner", code: 5, userInfo: [NSLocalizedDescriptionKey: L10n.text("This item is no longer available in your photo library.")])
             }
             if let albumID, let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [albumID], options: nil).firstObject {
                 guard album.canPerform(.removeContent) else {
-                    throw NSError(domain: "PhotoCleaner", code: 6, userInfo: [NSLocalizedDescriptionKey: "This album can no longer be edited. The previous action was kept."])
+                    throw NSError(domain: "PhotoCleaner", code: 6, userInfo: [NSLocalizedDescriptionKey: L10n.text("This album can no longer be edited. The previous action was kept.")])
                 }
                 try await PHPhotoLibrary.shared().performChanges {
                     PHAssetCollectionChangeRequest(for: album)?.removeAssets([asset] as NSArray)
@@ -2195,7 +2237,7 @@ private final class PhotoLibrary: ObservableObject {
             save(changed: [asset])
         case let .favorite(id, wasFavorite):
             guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
-                throw NSError(domain: "PhotoCleaner", code: 5, userInfo: [NSLocalizedDescriptionKey: "This item is no longer available in your photo library."])
+                throw NSError(domain: "PhotoCleaner", code: 5, userInfo: [NSLocalizedDescriptionKey: L10n.text("This item is no longer available in your photo library.")])
             }
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest(for: asset).isFavorite = wasFavorite
@@ -2287,6 +2329,7 @@ private final class PhotoLibrary: ObservableObject {
 }
 
 private struct SwipeModesSheet: View {
+    @Environment(\.locale) private var appLanguageLocale
     let selected: SwipeReviewMode
     let choose: (SwipeReviewMode) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -2297,14 +2340,15 @@ private struct SwipeModesSheet: View {
     }
 
     var body: some View {
+        let _ = appLanguageLocale
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    Text("Choose what to review. Your swipe actions stay the same.")
+                    Text(L10n.text("Choose what to review. Your swipe actions stay the same."))
                         .font(.subheadline).foregroundStyle(.secondary)
                     ForEach(SwipeModeGroup.allCases) { group in
                         VStack(alignment: .leading, spacing: 12) {
-                            Text(group.rawValue).font(.title3.weight(.semibold))
+                            Text(L10n.key(group.rawValue)).font(.title3.weight(.semibold))
                             LazyVGrid(columns: columns, spacing: 12) {
                                 ForEach(group.modes) { mode in modeTile(mode) }
                             }
@@ -2313,8 +2357,8 @@ private struct SwipeModesSheet: View {
                 }
                 .padding(20)
             }
-            .navigationTitle("Swipe Modes").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .navigationTitle(L10n.text("Swipe Modes")).navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() } } }
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -2331,7 +2375,7 @@ private struct SwipeModesSheet: View {
                     if active { Image(systemName: "checkmark.circle.fill").foregroundStyle(.mint) }
                 }
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(mode.rawValue).font(.headline).foregroundStyle(.primary)
+                    Text(L10n.key(mode.rawValue)).font(.headline).foregroundStyle(.primary)
                     Text(mode.detail).font(.caption).foregroundStyle(.secondary)
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -2349,6 +2393,8 @@ private struct SwipeModesSheet: View {
 }
 
 struct ContentView: View {
+    @Environment(\.locale) private var appLanguageLocale
+    @AppStorage(AppLanguage.preferenceKey) private var appLanguage = AppLanguage.system.rawValue
     @StateObject private var library = PhotoLibrary()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -2384,6 +2430,7 @@ struct ContentView: View {
     private var removing: Bool { offset.width < 0 }
 
     var body: some View {
+        let _ = appLanguageLocale
         GeometryReader { window in
             appTabs
                 .disabled(swipeSharing.isPreparing)
@@ -2457,9 +2504,9 @@ struct ContentView: View {
             NavigationStack {
                 settingsContent
                     .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
-                    .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
+                    .navigationTitle(L10n.text("Settings")).navigationBarTitleDisplayMode(.inline)
                     .toolbar(.visible, for: .navigationBar)
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showingSettings = false } } }
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { showingSettings = false } } }
             }
             .presentationDetents([.large])
             .preferredColorScheme(.dark)
@@ -2473,7 +2520,7 @@ struct ContentView: View {
                 if library.authorization == .limited { limitedAccessNotice }
                 if section == .all { swipeArea }
                 else if !library.collectionReady(section) {
-                    ProgressView("Loading your collection…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ProgressView(L10n.text("Loading your collection…")).frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else { collection(for: section) }
             } else {
                 permissionView
@@ -2506,12 +2553,12 @@ struct ContentView: View {
                 cardZoom = PhotoZoom()
             }
         }
-        .alert("Couldn’t Complete Action", isPresented: Binding(
+        .alert(L10n.text("Couldn’t Complete Action"), isPresented: Binding(
             get: { photoActionError != nil || swipeSharing.error != nil },
             set: { if !$0 { photoActionError = nil; swipeSharing.error = nil } }
         )) {
-            Button("OK", role: .cancel) { photoActionError = nil; swipeSharing.error = nil }
-        } message: { Text(photoActionError ?? swipeSharing.error ?? "Please try again.") }
+            Button(L10n.text("OK"), role: .cancel) { photoActionError = nil; swipeSharing.error = nil }
+        } message: { Text(photoActionError ?? swipeSharing.error ?? L10n.text("Please try again.")) }
         .sheet(item: $swipeSharing.payload, onDismiss: { swipeSharing.cleanUp() }) { payload in
             SystemMediaShare(urls: payload.urls) { swipeSharing.payload = nil }
         }
@@ -2549,7 +2596,7 @@ struct ContentView: View {
     private var header: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                TabPageTitle(title: "Swipe")
+                TabPageTitle(title: L10n.text("Swipe"))
                 if library.swipeMode == .weekAgo {
                     Text(library.dayScope.previousWeekLabel)
                         .font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -2563,7 +2610,7 @@ struct ContentView: View {
             Spacer(minLength: 0)
             Button { showingSwipeModes = true } label: {
                 HStack(spacing: 6) {
-                    Text(library.swipeMode.rawValue).lineLimit(1)
+                    Text(L10n.key(library.swipeMode.rawValue)).lineLimit(1)
                     Image(systemName: "chevron.down").font(.caption2.weight(.bold))
                 }
                 .font(.subheadline.weight(.medium))
@@ -2572,8 +2619,8 @@ struct ContentView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain).disabled(!canChooseSwipeMode)
-            .accessibilityLabel("Swipe mode, \(library.swipeMode.rawValue)")
-            .accessibilityHint("Choose how to review your photos")
+            .accessibilityLabel(L10n.text("Swipe mode, \(L10n.key(library.swipeMode.rawValue))"))
+            .accessibilityHint(L10n.text("Choose how to review your photos"))
             collectionMenu
         }
         .padding(.horizontal, 8)
@@ -2587,9 +2634,9 @@ struct ContentView: View {
 
     private var limitedAccessNotice: some View {
         HStack {
-            Text("Showing selected photos and videos").font(.caption).foregroundStyle(.secondary)
+            Text(L10n.text("Showing selected photos and videos")).font(.caption).foregroundStyle(.secondary)
             Spacer()
-            Button("Manage") { openSettings() }.font(.caption.weight(.semibold))
+            Button(L10n.text("Manage")) { openSettings() }.font(.caption.weight(.semibold))
         }
         .padding(.horizontal, 8)
     }
@@ -2598,14 +2645,14 @@ struct ContentView: View {
         VStack(spacing: 20) {
             Spacer()
             Image(systemName: "photo.stack").font(.system(size: 54, weight: .light)).foregroundStyle(.mint)
-            Text("A little space for your memories.").font(.title2.weight(.semibold)).multilineTextAlignment(.center)
-            Text("Allow access to your photos and videos to start sorting. Choose All Photos for your whole library. Swiping never deletes an original from your iPhone.")
+            Text(L10n.text("A little space for your memories.")).font(.title2.weight(.semibold)).multilineTextAlignment(.center)
+            Text(L10n.text("Allow access to your photos and videos to start sorting. Choose All Photos for your whole library. Swiping never deletes an original from your iPhone."))
                 .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
             if library.authorization == .notDetermined {
-                Button("Choose Photo Access") { Task { await library.requestAccess() } }
+                Button(L10n.text("Choose Photo Access")) { Task { await library.requestAccess() } }
                     .buttonStyle(.borderedProminent).tint(.mint).foregroundStyle(.black)
             } else {
-                Button("Open Settings") { openSettings() }.buttonStyle(.bordered)
+                Button(L10n.text("Open Settings")) { openSettings() }.buttonStyle(.bordered)
             }
             Spacer()
         }
@@ -2621,15 +2668,15 @@ struct ContentView: View {
                 if !library.pending.isEmpty {
                     deck(size: CGSize(width: width, height: height))
                     VStack(spacing: 5) {
-                        Text("← remove · keep → · ↓ albums · ↑ repeat")
+                        Text(L10n.text("← remove · keep → · ↓ albums · ↑ repeat"))
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: 6) {
-                                Label("double-tap to favorite", systemImage: "heart")
-                                Text("· shake to undo")
+                                Label(L10n.text("double-tap to favorite"), systemImage: "heart")
+                                Text(L10n.text("· shake to undo"))
                             }
                             VStack(spacing: 4) {
-                                Label("double-tap to favorite", systemImage: "heart")
-                                Text("shake to undo")
+                                Label(L10n.text("double-tap to favorite"), systemImage: "heart")
+                                Text(L10n.text("shake to undo"))
                             }
                         }
                     }
@@ -2639,35 +2686,35 @@ struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityElement(children: .combine)
                 } else if library.isLoading {
-                    ProgressView("Loading photos…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ProgressView(L10n.text("Loading photos…")).frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if library.swipeMode == .weekAgo {
                     ContentUnavailableView {
-                        Label(library.libraryHasMedia ? "Week Rewind complete" : "No photos from this week",
+                        Label(library.libraryHasMedia ? L10n.text("Week Rewind complete") : L10n.text("No photos from this week"),
                               systemImage: library.libraryHasMedia ? "checkmark.circle" : "calendar")
                     } description: {
-                        Text("\(library.dayScope.previousWeekLabel). Today is excluded. New matching photos and videos will be available to review when added.")
+                        Text(L10n.text("\(library.dayScope.previousWeekLabel). Today is excluded. New matching photos and videos will be available to review when added."))
                     } actions: {
-                        Button("Check Again") { library.chooseSwipeMode(.weekAgo) }
+                        Button(L10n.text("Check Again")) { library.chooseSwipeMode(.weekAgo) }
                     }
                 } else if library.swipeMode == .onThisDay {
                     ContentUnavailableView {
-                        Label(library.libraryHasMedia ? "All done for today" : "No memories today",
+                        Label(library.libraryHasMedia ? L10n.text("All done for today") : L10n.text("No memories today"),
                               systemImage: library.libraryHasMedia ? "checkmark.circle" : "calendar")
                     } description: {
-                        Text("Photos and videos taken on \(library.dayScope.displayDate) across all years appear here. New matching items will appear when added, and you can review them again next year.")
+                        Text(L10n.text("Photos and videos taken on \(library.dayScope.displayDate) across all years appear here. New matching items will appear when added, and you can review them again next year."))
                     } actions: {
-                        Button("Check Again") { library.chooseSwipeMode(.onThisDay) }
+                        Button(L10n.text("Check Again")) { library.chooseSwipeMode(.onThisDay) }
                     }
                 } else if library.swipeMode != .all {
                     ContentUnavailableView {
-                        Label(library.libraryHasMedia ? "All caught up" : "No matching items", systemImage: library.swipeMode.symbol)
+                        Label(library.libraryHasMedia ? L10n.text("All caught up") : L10n.text("No matching items"), systemImage: library.swipeMode.symbol)
                     } description: {
-                        Text(library.libraryHasMedia ? "You’ve reviewed the items in this mode. Your kept and removed items are in Collection → Utilities." : "New items that match this mode will appear here when available in your library.")
+                        Text(library.libraryHasMedia ? L10n.text("You’ve reviewed the items in this mode. Your kept and removed items are in Collection → Utilities.") : L10n.text("New items that match this mode will appear here when available in your library."))
                     } actions: {
-                        Button("Check Again") { library.chooseSwipeMode(library.swipeMode) }
+                        Button(L10n.text("Check Again")) { library.chooseSwipeMode(library.swipeMode) }
                     }
                 } else {
-                    ContentUnavailableView(library.libraryHasMedia ? "All caught up" : "No photos yet", systemImage: "checkmark.circle", description: Text("Your kept and removed items are in Collection → Utilities. New photos will appear here."))
+                    ContentUnavailableView(library.libraryHasMedia ? L10n.text("All caught up") : L10n.text("No photos yet"), systemImage: "checkmark.circle", description: Text(L10n.text("Your kept and removed items are in Collection → Utilities. New photos will appear here.")))
                 }
                 Spacer(minLength: 8)
             }
@@ -2703,13 +2750,13 @@ struct ContentView: View {
                     HStack(spacing: 10) {
                         Button { openAlbums(for: asset) } label: {
                             Image(systemName: "rectangle.stack").frame(width: 44, height: 44)
-                        }.accessibilityLabel("Add to Album")
+                        }.accessibilityLabel(L10n.text("Add to Album"))
                         Button {
                             guard canChooseSwipeMode else { return }
                             swipeSharing.prepare([asset])
                         } label: {
                             Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
-                        }.accessibilityLabel("Share photo or video")
+                        }.accessibilityLabel(L10n.text("Share photo or video"))
                     }
                     .buttonStyle(.plain).font(.system(size: 17, weight: .medium))
                     .padding(5).background(.ultraThinMaterial, in: Capsule()).padding(16)
@@ -2724,7 +2771,7 @@ struct ContentView: View {
             }
             .overlay(alignment: .top) {
                 if front && offset.height > abs(offset.width) {
-                    Label("Album", systemImage: "rectangle.stack.badge.plus")
+                    Label(L10n.text("Album"), systemImage: "rectangle.stack.badge.plus")
                         .font(.subheadline.weight(.semibold))
                         .padding(12).background(.regularMaterial, in: Capsule())
                         .padding(.top, 20)
@@ -2734,7 +2781,7 @@ struct ContentView: View {
             }
             .overlay(alignment: .bottom) {
                 if front && -offset.height > abs(offset.width) {
-                    Label(library.recentAlbum.map { "Add to \($0.localizedTitle ?? "Album")" } ?? "Choose Album", systemImage: "rectangle.stack.badge.plus")
+                    Label(library.recentAlbum.map { L10n.text("Add to \($0.localizedTitle ?? L10n.text("Album"))") } ?? L10n.text("Choose Album"), systemImage: "rectangle.stack.badge.plus")
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1).truncationMode(.middle)
                         .padding(12).frame(maxWidth: min(size.width - 48, 280))
@@ -2745,10 +2792,10 @@ struct ContentView: View {
                 }
             }
             .overlay {
-                if front && isSavingAlbum { ProgressView("Adding to album…").padding(18).background(.regularMaterial, in: Capsule()) }
+                if front && isSavingAlbum { ProgressView(L10n.text("Adding to album…")).padding(18).background(.regularMaterial, in: Capsule()) }
             }
             .overlay {
-                if front && swipeSharing.isPreparing { ProgressView("Preparing to share…").padding(18).background(.regularMaterial, in: Capsule()) }
+                if front && swipeSharing.isPreparing { ProgressView(L10n.text("Preparing to share…")).padding(18).background(.regularMaterial, in: Capsule()) }
             }
             .overlay {
                 if front, let heartFeedback {
@@ -2777,18 +2824,18 @@ struct ContentView: View {
                     }
                 }
             }
-            .accessibilityAction(named: Text("Reset zoom")) { withAnimation { cardZoom = PhotoZoom() } }
+            .accessibilityAction(named: Text(L10n.text("Reset zoom"))) { withAnimation { cardZoom = PhotoZoom() } }
             .simultaneousGesture(TapGesture(count: 2).onEnded { toggleFavorite(asset) })
-            .accessibilityAction(named: Text(library.isFavorite(asset) ? "Remove from Favorites" : "Add to Favorites")) { toggleFavorite(asset) }
-            .accessibilityAction(named: Text("Share")) { if canChooseSwipeMode { swipeSharing.prepare([asset]) } }
-            .accessibilityAction(named: Text("Add to album")) { openAlbums(for: asset) }
-            .accessibilityAction(named: Text("Add to last album")) { reuseAlbum(for: asset, size: size) }
-            .accessibilityAction(named: Text("Keep")) { decide(asset, keep: true, size: size) }
-            .accessibilityAction(named: Text("Move to Recently Removed")) { decide(asset, keep: false, size: size) }
+            .accessibilityAction(named: Text(library.isFavorite(asset) ? L10n.text("Remove from Favorites") : L10n.text("Add to Favorites"))) { toggleFavorite(asset) }
+            .accessibilityAction(named: Text(L10n.text("Share"))) { if canChooseSwipeMode { swipeSharing.prepare([asset]) } }
+            .accessibilityAction(named: Text(L10n.text("Add to album"))) { openAlbums(for: asset) }
+            .accessibilityAction(named: Text(L10n.text("Add to last album"))) { reuseAlbum(for: asset, size: size) }
+            .accessibilityAction(named: Text(L10n.text("Keep"))) { decide(asset, keep: true, size: size) }
+            .accessibilityAction(named: Text(L10n.text("Move to Recently Removed"))) { decide(asset, keep: false, size: size) }
     }
 
     private var decisionBadge: some View {
-        Label(removing ? "Remove" : "Keep", systemImage: removing ? "trash.fill" : "heart.fill")
+        Label(removing ? L10n.text("Remove") : L10n.text("Keep"), systemImage: removing ? "trash.fill" : "heart.fill")
             .font(.headline)
             .padding(.horizontal, 16).padding(.vertical, 12)
             .background(removing ? Color.red : Color.green, in: Capsule())
@@ -2860,7 +2907,7 @@ struct ContentView: View {
                         heartFeedback = nil
                         isSavingAlbum = false
                     }
-                    albumNotice = "Added to \(album.localizedTitle ?? "Album") · Kept"
+                    albumNotice = L10n.text("Added to \(album.localizedTitle ?? L10n.text("Album")) · Kept")
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                 }
             } catch {
@@ -2878,7 +2925,7 @@ struct ContentView: View {
             let current = PHAsset.fetchAssets(withLocalIdentifiers: [asset.localIdentifier], options: nil).firstObject
             if let current, library.isFavorite(current) {
                 withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.85)) { offset = .zero }
-                photoActionError = "Favorites are protected. Double-tap the card to remove it from Favorites before swiping left."
+                photoActionError = L10n.text("Favorites are protected. Double-tap the card to remove it from Favorites before swiping left.")
                 UINotificationFeedbackGenerator().notificationOccurred(.warning)
                 return
             }
@@ -2918,7 +2965,7 @@ struct ContentView: View {
             if library.collectionReady(destination) {
                 collection(for: destination)
             } else {
-                ProgressView("Loading your collection…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView(L10n.text("Loading your collection…")).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .padding(.horizontal, 16)
@@ -2934,12 +2981,12 @@ struct ContentView: View {
         // animated selection indicator. Do not override UITabBarAppearance.
         TabView(selection: $appTab) {
             mainContent
-                .tabItem { Label("Swipe", systemImage: "hand.draw.fill") }
+                .tabItem { Label(L10n.text("Swipe"), systemImage: "hand.draw.fill") }
                 .tag(AppTab.swipe)
             CollectionAlbumsPage(library: library, isActive: appTab == .collection, openSettings: { showingSettings = true }) { destination in
                 utilityCollection(for: destination)
             }
-                .tabItem { Label("Collection", systemImage: "rectangle.stack.fill") }
+                .tabItem { Label(L10n.text("Collection"), systemImage: "rectangle.stack.fill") }
                 .tag(AppTab.collection)
         }
         .tint(.mint)
@@ -2947,12 +2994,22 @@ struct ContentView: View {
 
     private var settingsContent: some View {
         Form {
+            Section(header: Text(L10n.text("Language")),
+                    footer: Text(L10n.text("Use your device language. Unsupported languages use English."))) {
+                Picker(L10n.text("Language"), selection: $appLanguage) {
+                    ForEach(AppLanguage.allCases) { language in
+                        Text(language.nativeName).tag(language.rawValue)
+                    }
+                }
+                .pickerStyle(.navigationLink)
+            }
+
             Section {
-                Toggle("Return to Swipe Queue", isOn: $askBeforeQueueReturn)
-                Toggle("Add to Album", isOn: $askBeforeAlbumAdd)
-            } header: { Text("Confirmations") }
+                Toggle(L10n.text("Return to Swipe Queue"), isOn: $askBeforeQueueReturn)
+                Toggle(L10n.text("Add to Album"), isOn: $askBeforeAlbumAdd)
+            } header: { Text(L10n.text("Confirmations")) }
               footer: {
-                  Text("Choose when to ask before using a Return icon or adding to an existing album. Turn an option on to restore its prompt after choosing Don’t show next time. Return All always requires confirmation.")
+                  Text(L10n.text("Choose when to ask before using a Return icon or adding to an existing album. Turn an option on to restore its prompt after choosing Don’t show next time. Return All always requires confirmation."))
               }
         }
         .scrollContentBackground(.hidden)
@@ -2983,7 +3040,7 @@ struct ContentView: View {
                     offset = .zero
                     cardZoom = PhotoZoom()
                     heartFeedback = nil
-                    albumNotice = "Previous action undone"
+                    albumNotice = L10n.text("Previous action undone")
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                 }
             } catch { photoActionError = error.localizedDescription }
@@ -3054,6 +3111,7 @@ private struct DeletionRequest: Identifiable {
 }
 
 private struct CollectionBrowser: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let section: LibrarySection
     let slots: PhotoSlotFrames
@@ -3101,7 +3159,7 @@ private struct CollectionBrowser: View {
             ScrollViewReader { scrollProxy in
             ScrollView {
                 if items.isEmpty {
-                    ContentUnavailableView("Nothing here yet", systemImage: section.symbol)
+                    ContentUnavailableView(L10n.text("Nothing here yet"), systemImage: section.symbol)
                         .padding(.top, 48)
                 } else {
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
@@ -3159,15 +3217,16 @@ private struct CollectionBrowser: View {
     }
 
     var body: some View {
+        let _ = appLanguageLocale
         collectionContent
         .sheet(item: $albumSelection) { AlbumPicker(library: library, assets: $0.assets, manageMemberships: false) }
         .sheet(item: $sharing.payload, onDismiss: { sharing.cleanUp() }) { payload in
             SystemMediaShare(urls: payload.urls) { sharing.payload = nil }
         }
-        .alert("Couldn’t share", isPresented: Binding(get: { sharing.error != nil }, set: { if !$0 { sharing.error = nil } })) {
-            Button("OK", role: .cancel) { sharing.error = nil }
-        } message: { Text(sharing.error ?? "Please try again.") }
-        .overlay { if sharing.isPreparing { ProgressView("Preparing to share…").padding(20).background(.regularMaterial, in: Capsule()) } }
+        .alert(L10n.text("Couldn’t share"), isPresented: Binding(get: { sharing.error != nil }, set: { if !$0 { sharing.error = nil } })) {
+            Button(L10n.text("OK"), role: .cancel) { sharing.error = nil }
+        } message: { Text(sharing.error ?? L10n.text("Please try again.")) }
+        .overlay { if sharing.isPreparing { ProgressView(L10n.text("Preparing to share…")).padding(20).background(.regularMaterial, in: Capsule()) } }
         .sheet(item: $queueReturn, onDismiss: {
             if let request = confirmedReturn {
                 confirmedReturn = nil
@@ -3179,32 +3238,32 @@ private struct CollectionBrowser: View {
                 queueReturn = nil
             }
         }
-        .confirmationDialog("Delete from Apple Photos?", isPresented: Binding(
+        .confirmationDialog(L10n.text("Delete from Apple Photos?"), isPresented: Binding(
             get: { deletion != nil },
             set: { if !$0 { deletion = nil } }
         ), titleVisibility: .visible, presenting: deletion) { request in
-            Button("Delete \(request.assets.count) item(s)", role: .destructive) {
+            Button(L10n.text("Delete \(request.assets.count) item(s)"), role: .destructive) {
                 delete(request.assets)
             }
-            Button("Cancel", role: .cancel) { deletion = nil }
+            Button(L10n.text("Cancel"), role: .cancel) { deletion = nil }
         } message: { request in
-            Text("These \(request.assets.count) items will be deleted from your iPhone photo library and synced devices. Apple Photos normally keeps them in its Recently Deleted album for 30 days.")
+            Text(L10n.text("These \(request.assets.count) items will be deleted from your iPhone photo library and synced devices. Apple Photos normally keeps them in its Recently Deleted album for 30 days."))
         }
-        .alert("Couldn’t delete items", isPresented: Binding(
+        .alert(L10n.text("Couldn’t delete items"), isPresented: Binding(
             get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
         )) {
-            Button("OK", role: .cancel) { errorMessage = nil }
-        } message: { Text(errorMessage ?? "Please try again.") }
-        .overlay { if isDeleting { ProgressView("Deleting…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20)) } }
+            Button(L10n.text("OK"), role: .cancel) { errorMessage = nil }
+        } message: { Text(errorMessage ?? L10n.text("Please try again.")) }
+        .overlay { if isDeleting { ProgressView(L10n.text("Deleting…")).padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20)) } }
     }
 
     private var collectionToolbar: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(section.rawValue).font(.title2.weight(.semibold))
+                Text(L10n.key(section.rawValue)).font(.title2.weight(.semibold))
                 Spacer()
                 if !items.isEmpty {
-                    Button(isSelecting ? "Done" : "Select") {
+                    Button(isSelecting ? L10n.text("Done") : L10n.text("Select")) {
                         isSelecting.toggle()
                         if !isSelecting { selected.removeAll(); endSelectionDrag() }
                     }
@@ -3213,12 +3272,12 @@ private struct CollectionBrowser: View {
             }
             .frame(minHeight: 44)
             if section == .removed {
-                Text("Staged here until you confirm deletion from Apple Photos.")
+                Text(L10n.text("Staged here until you confirm deletion from Apple Photos."))
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 if isSelecting {
-                    Button(selected.count == items.count ? "Deselect All" : "Select All") {
+                    Button(selected.count == items.count ? L10n.text("Deselect All") : L10n.text("Select All")) {
                         selected = selected.count == items.count ? [] : Set(items.map(\.localIdentifier))
                     }
                     .font(.caption.weight(.semibold)).disabled(items.isEmpty)
@@ -3226,18 +3285,18 @@ private struct CollectionBrowser: View {
                 Spacer()
                 if section == .kept && selected.isEmpty && !items.isEmpty {
                     Button { requestQueueReturn(items, returnAll: true) } label: {
-                        Label("Return All to Swipe Queue", systemImage: "arrow.uturn.backward")
+                        Label(L10n.text("Return All to Swipe Queue"), systemImage: "arrow.uturn.backward")
                     }
                     .font(.subheadline.weight(.semibold)).tint(.mint)
                 }
                 if section == .removed && selected.isEmpty && !items.isEmpty {
-                    Button("Delete All", role: .destructive) { deletion = DeletionRequest(assets: items) }
+                    Button(L10n.text("Delete All"), role: .destructive) { deletion = DeletionRequest(assets: items) }
                         .font(.subheadline.weight(.semibold))
                 }
             }
             .frame(minHeight: 28)
             if isSelecting {
-                Text("Drag across items to select. Hold near the top or bottom to keep scrolling.")
+                Text(L10n.text("Drag across items to select. Hold near the top or bottom to keep scrolling."))
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -3284,8 +3343,8 @@ private struct CollectionBrowser: View {
                 }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(asset.mediaType == .video ? "Video" : "Photo")
-        .accessibilityValue((checked ? "Selected" : "Not selected") + (section == .kept && library.isFavorite(asset) ? ", Favorite" : ""))
+        .accessibilityLabel(asset.mediaType == .video ? L10n.text("Video") : L10n.text("Photo"))
+        .accessibilityValue((checked ? L10n.text("Selected") : L10n.text("Not selected")) + (section == .kept && library.isFavorite(asset) ? L10n.text(", Favorite") : ""))
         .background(GeometryReader { proxy in
             Color.clear.preference(key: CollectionFrames.self, value: [asset.localIdentifier: proxy.frame(in: .global)])
         })
@@ -3356,27 +3415,27 @@ private struct CollectionBrowser: View {
 
     private var selectionTray: some View {
         VStack(spacing: 8) {
-            Text("\(selected.count) selected").font(.caption).foregroundStyle(.secondary)
+            Text(L10n.text("\(selected.count) selected")).font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 8) {
                 Button {
                     requestQueueReturn(chosen)
                 } label: {
                     Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
-                }.accessibilityLabel("Return selected items to Swipe Queue")
+                }.accessibilityLabel(L10n.text("Return selected items to Swipe Queue"))
                 Spacer(minLength: 8)
                 if section == .kept {
                     Button { albumSelection = AlbumSelection(assets: chosen) } label: {
                         Image(systemName: "rectangle.stack").frame(width: 44, height: 44)
-                    }.accessibilityLabel("Add selected items to Album")
+                    }.accessibilityLabel(L10n.text("Add selected items to Album"))
                     Spacer(minLength: 8)
                     Button { sharing.prepare(chosen) } label: {
                         Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
-                    }.accessibilityLabel("Share selected items")
+                    }.accessibilityLabel(L10n.text("Share selected items"))
                     Spacer(minLength: 8)
                 }
                 Button(role: .destructive) { deletion = DeletionRequest(assets: chosen) } label: {
                     Image(systemName: "trash").foregroundStyle(.red).frame(width: 44, height: 44)
-                }.accessibilityLabel("Delete selected items")
+                }.accessibilityLabel(L10n.text("Delete selected items"))
             }
             .font(.system(size: 19, weight: .medium))
             .buttonStyle(.plain).tint(.mint)
@@ -3416,7 +3475,7 @@ private struct CollectionBrowser: View {
                 try await library.deleteReviewed(assets, from: section)
                 selected.subtract(assets.map(\.localIdentifier))
             } catch {
-                errorMessage = "Nothing was removed by the app. \(error.localizedDescription)"
+                errorMessage = L10n.text("Nothing was removed by the app. \(error.localizedDescription)")
             }
             isDeleting = false
         }
@@ -3664,6 +3723,7 @@ private struct PhotoZoom {
 }
 
 private struct MediaCard: View {
+    @Environment(\.locale) private var appLanguageLocale
     let asset: PHAsset
     let size: CGSize
     var zoom = PhotoZoom()
@@ -3672,6 +3732,7 @@ private struct MediaCard: View {
     let play: () -> Void
 
     var body: some View {
+        let _ = appLanguageLocale
         ZStack {
             Color(red: 0.08, green: 0.10, blue: 0.14)
             AssetThumbnail(asset: asset, target: CGSize(width: size.width * 2, height: size.height * 2), livePlaybackEnabled: livePlaybackEnabled)
@@ -3685,7 +3746,7 @@ private struct MediaCard: View {
                         .frame(width: 68, height: 68)
                         .background(.ultraThinMaterial, in: Circle())
                 }
-                .buttonStyle(.plain).accessibilityLabel("Play video")
+                .buttonStyle(.plain).accessibilityLabel(L10n.text("Play video"))
             }
         }
         .frame(width: size.width, height: size.height)
@@ -3699,11 +3760,11 @@ private struct MediaCard: View {
                     .padding(12)
                     .background(.ultraThinMaterial, in: Circle())
                     .padding(16)
-                    .accessibilityLabel("Favorite in Apple Photos")
+                    .accessibilityLabel(L10n.text("Favorite in Apple Photos"))
             }
         }
         .shadow(color: .black.opacity(0.22), radius: 16, y: 8)
-        .accessibilityLabel(asset.mediaType == .video ? "Video" : "Photo")
+        .accessibilityLabel(asset.mediaType == .video ? L10n.text("Video") : L10n.text("Photo"))
     }
 }
 
@@ -3960,7 +4021,7 @@ private final class LivePhotoPressView: UIView, UIGestureRecognizerDelegate {
                     self.liveView?.alpha = 1
                     self.liveView?.startPlayback(with: .full)
                 } else {
-                    self.message.text = "Live Photo unavailable"
+                    self.message.text = L10n.text("Live Photo unavailable")
                     self.message.isHidden = false
                 }
             }
@@ -3989,6 +4050,7 @@ private final class LivePhotoPressView: UIView, UIGestureRecognizerDelegate {
 }
 
 private struct AssetThumbnail: View {
+    @Environment(\.locale) private var appLanguageLocale
     let asset: PHAsset
     let target: CGSize
     let livePlaybackEnabled: Bool
@@ -4002,11 +4064,12 @@ private struct AssetThumbnail: View {
     }
 
     var body: some View {
+        let _ = appLanguageLocale
         ZStack {
             if let image = loader.image {
                 Image(uiImage: image).resizable().scaledToFit()
             } else if loader.failed {
-                Label("Unable to load from iCloud", systemImage: "icloud.slash")
+                Label(L10n.text("Unable to load from iCloud"), systemImage: "icloud.slash")
                     .font(.caption).foregroundStyle(.secondary).padding()
             } else { ProgressView().tint(.white) }
         }
@@ -4023,7 +4086,7 @@ private struct AssetThumbnail: View {
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
         }
-        .accessibilityHint(asset.mediaSubtypes.contains(.photoLive) && livePlaybackEnabled ? "Touch and hold to play Live Photo" : "")
+        .accessibilityHint(asset.mediaSubtypes.contains(.photoLive) && livePlaybackEnabled ? L10n.text("Touch and hold to play Live Photo") : "")
         .onAppear { loader.load(asset: asset, target: target) }
         .onChange(of: PhotoPreviewCache.shared.key(asset)) { _, _ in loader.load(asset: asset, target: target) }
         .onChange(of: target) { _, size in loader.load(asset: asset, target: size) }
@@ -4032,16 +4095,18 @@ private struct AssetThumbnail: View {
 }
 
 private struct VideoPlayback: View {
+    @Environment(\.locale) private var appLanguageLocale
     let asset: PHAsset
     @State private var player: AVPlayer?
     @State private var failed = false
 
     var body: some View {
+        let _ = appLanguageLocale
         ZStack {
             Color.black.ignoresSafeArea()
             if let player { VideoPlayer(player: player) }
-            else if failed { Text("This video could not be loaded. Check your iCloud connection.").padding() }
-            else { ProgressView("Loading video…") }
+            else if failed { Text(L10n.text("This video could not be loaded. Check your iCloud connection.")).padding() }
+            else { ProgressView(L10n.text("Loading video…")) }
         }
         .preferredColorScheme(.dark)
         .task {
@@ -4086,6 +4151,7 @@ private struct PhotoPagerVisibleArea: Shape {
 }
 
 private struct CollectionDetail: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let section: LibrarySection
     let slots: PhotoSlotFrames
@@ -4150,7 +4216,7 @@ private struct CollectionDetail: View {
     private var chromeVisible: Bool { returnDrag.height < 1 && returningAsset == nil }
     private var position: String {
         guard let index = itemIndices[currentID] else { return "" }
-        return "\(index + 1) of \(items.count)"
+        return L10n.text("\(index + 1) of \(items.count)")
     }
 
     private var detailContent: some View {
@@ -4158,7 +4224,7 @@ private struct CollectionDetail: View {
             Color.black.opacity(returningAsset == nil ? max(0, 1 - Double(returnDrag.height / 400)) : returnBackdrop).ignoresSafeArea()
             VStack(spacing: 16) {
                 HStack(spacing: 8) {
-                    Button("Done") { returnToSlot() }
+                    Button(L10n.text("Done")) { returnToSlot() }
                         .font(.subheadline.weight(.medium))
                         .frame(width: 48, height: 48)
                         .disabled(isDeleting || isRestoring)
@@ -4167,7 +4233,7 @@ private struct CollectionDetail: View {
                             .id(current.localIdentifier)
                             .frame(maxWidth: .infinity)
                     } else {
-                        Text(section.rawValue).font(.headline).frame(maxWidth: .infinity)
+                        Text(L10n.key(section.rawValue)).font(.headline).frame(maxWidth: .infinity)
                     }
                     if section == .kept {
                         // Balance Done so the tappable place/date pill stays centered.
@@ -4182,8 +4248,8 @@ private struct CollectionDetail: View {
                     .opacity(chromeVisible ? 1 : 0)
                     .allowsHitTesting(chromeVisible)
                 if items.isEmpty {
-                    ContentUnavailableView("Returned to Swipe Queue", systemImage: "checkmark.circle",
-                        description: Text("No items remain in this collection. Tap Done to return."))
+                    ContentUnavailableView(L10n.text("Returned to Swipe Queue"), systemImage: "checkmark.circle",
+                        description: Text(L10n.text("No items remain in this collection. Tap Done to return.")))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .transition(.identity)
                 } else {
@@ -4199,7 +4265,7 @@ private struct CollectionDetail: View {
             .padding(.trailing, screenInsets.trailing)
             .opacity(returningAsset == nil ? 1 : 0)
             .disabled(isDeleting || isRestoring || isUpdatingMedia || sharing.isPreparing || returningAsset != nil)
-            .overlay { if isDeleting { ProgressView("Deleting…").padding().background(.regularMaterial, in: Capsule()) } }
+            .overlay { if isDeleting { ProgressView(L10n.text("Deleting…")).padding().background(.regularMaterial, in: Capsule()) } }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
@@ -4239,6 +4305,7 @@ private struct CollectionDetail: View {
     }
 
     var body: some View {
+        let _ = appLanguageLocale
         detailContent
         .sheet(item: $infoTarget) { PhotoInformation(library: library, asset: $0.asset) }
         .sheet(item: $queueReturn, onDismiss: {
@@ -4257,24 +4324,24 @@ private struct CollectionDetail: View {
         .sheet(item: $sharing.payload, onDismiss: { sharing.cleanUp() }) { payload in
             SystemMediaShare(urls: payload.urls) { sharing.payload = nil }
         }
-        .alert("Couldn’t share", isPresented: Binding(get: { sharing.error != nil }, set: { if !$0 { sharing.error = nil } })) {
-            Button("OK", role: .cancel) { sharing.error = nil }
-        } message: { Text(sharing.error ?? "Please try again.") }
-        .overlay { if sharing.isPreparing { ProgressView("Preparing to share…").padding(20).background(.regularMaterial, in: Capsule()) } }
+        .alert(L10n.text("Couldn’t share"), isPresented: Binding(get: { sharing.error != nil }, set: { if !$0 { sharing.error = nil } })) {
+            Button(L10n.text("OK"), role: .cancel) { sharing.error = nil }
+        } message: { Text(sharing.error ?? L10n.text("Please try again.")) }
+        .overlay { if sharing.isPreparing { ProgressView(L10n.text("Preparing to share…")).padding(20).background(.regularMaterial, in: Capsule()) } }
         .sheet(item: $playing) { VideoPlayback(asset: $0.asset) }
-        .confirmationDialog("Delete from Apple Photos?", isPresented: Binding(
+        .confirmationDialog(L10n.text("Delete from Apple Photos?"), isPresented: Binding(
             get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
         ), titleVisibility: .visible, presenting: confirmation) { selection in
-            Button("Delete", role: .destructive) { deleteItem(selection.asset) }
-            Button("Cancel", role: .cancel) { confirmation = nil }
+            Button(L10n.text("Delete"), role: .destructive) { deleteItem(selection.asset) }
+            Button(L10n.text("Cancel"), role: .cancel) { confirmation = nil }
         } message: { _ in
-            Text("This item will be deleted from your iPhone library and synced devices. Apple Photos normally keeps it in Recently Deleted for 30 days.")
+            Text(L10n.text("This item will be deleted from your iPhone library and synced devices. Apple Photos normally keeps it in Recently Deleted for 30 days."))
         }
-        .alert("Couldn’t update item", isPresented: Binding(
+        .alert(L10n.text("Couldn’t update item"), isPresented: Binding(
             get: { deletionError != nil }, set: { if !$0 { deletionError = nil } }
         )) {
-            Button("OK", role: .cancel) { deletionError = nil }
-        } message: { Text(deletionError ?? "Please try again.") }
+            Button(L10n.text("OK"), role: .cancel) { deletionError = nil }
+        } message: { Text(deletionError ?? L10n.text("Please try again.")) }
     }
 
     private var viewerActions: some View {
@@ -4286,27 +4353,27 @@ private struct CollectionDetail: View {
                         requestCurrentReturn()
                     } label: {
                         Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
-                    }.accessibilityLabel("Return to Swipe Queue")
+                    }.accessibilityLabel(L10n.text("Return to Swipe Queue"))
                     Spacer(minLength: 8)
                     if section == .kept {
                         Button { toggleViewerFavorite() } label: {
                             Image(systemName: library.isFavorite(current) ? "heart.fill" : "heart")
                                 .foregroundStyle(library.isFavorite(current) ? Color.pink : Color.primary)
                                 .frame(width: 44, height: 44)
-                        }.accessibilityLabel(library.isFavorite(current) ? "Remove from Favorites" : "Add to Favorites")
+                        }.accessibilityLabel(library.isFavorite(current) ? L10n.text("Remove from Favorites") : L10n.text("Add to Favorites"))
                         Spacer(minLength: 8)
                         Button { openAlbumControl() } label: {
                             Image(systemName: "rectangle.stack").frame(width: 44, height: 44)
-                        }.accessibilityLabel("Manage Albums")
+                        }.accessibilityLabel(L10n.text("Manage Albums"))
                         Spacer(minLength: 8)
                         Button { sharing.prepare([current]) } label: {
                             Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
-                        }.accessibilityLabel("Share item")
+                        }.accessibilityLabel(L10n.text("Share item"))
                         Spacer(minLength: 8)
                     }
                     Button(role: .destructive) { confirmation = MediaSelection(asset: current) } label: {
                         Image(systemName: "trash").foregroundStyle(.red).frame(width: 44, height: 44)
-                    }.accessibilityLabel("Delete item")
+                    }.accessibilityLabel(L10n.text("Delete item"))
                 }
                 .font(.system(size: 19, weight: .medium)).buttonStyle(.plain).tint(.mint)
                 .padding(.horizontal, 12).padding(.vertical, 5)
@@ -4349,7 +4416,7 @@ private struct CollectionDetail: View {
                 returnDrag = .zero
                 isRestoring = false
                 }
-            UIAccessibility.post(notification: .announcement, argument: "Returned to Swipe Queue")
+            UIAccessibility.post(notification: .announcement, argument: L10n.text("Returned to Swipe Queue"))
         }
     }
 
@@ -4435,10 +4502,10 @@ private struct CollectionDetail: View {
                     }
                 }
             }
-            .accessibilityAction(named: Text("Reset zoom")) { withAnimation { zoom = PhotoZoom() } }
-            .accessibilityAction(named: Text("Close photo viewer")) { returnToSlot() }
-            .accessibilityAction(named: Text("Next item")) { pageBy(1) }
-            .accessibilityAction(named: Text("Previous item")) { pageBy(-1) }
+            .accessibilityAction(named: Text(L10n.text("Reset zoom"))) { withAnimation { zoom = PhotoZoom() } }
+            .accessibilityAction(named: Text(L10n.text("Close photo viewer"))) { returnToSlot() }
+            .accessibilityAction(named: Text(L10n.text("Next item"))) { pageBy(1) }
+            .accessibilityAction(named: Text(L10n.text("Previous item"))) { pageBy(-1) }
         }
     }
 
@@ -4560,7 +4627,7 @@ private struct CollectionDetail: View {
                     Image(systemName: "play.fill").font(.title)
                         .frame(width: 68, height: 68).background(.ultraThinMaterial, in: Circle())
                 }
-                .buttonStyle(.plain).accessibilityLabel("Play video")
+                .buttonStyle(.plain).accessibilityLabel(L10n.text("Play video"))
             }
         }
     }
@@ -4607,8 +4674,10 @@ private enum PhotoPlaceNames {
 
 /// Compact information action used on the card and collection viewer.
 private struct PhotoInfoButton: View {
+    @Environment(\.locale) private var appLanguageLocale
     let action: () -> Void
     var body: some View {
+        let _ = appLanguageLocale
         Button(action: action) {
             Image(systemName: "info.circle")
                 .font(.system(size: 22, weight: .medium))
@@ -4618,12 +4687,13 @@ private struct PhotoInfoButton: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Photo information")
-        .accessibilityHint("Show file details, date, camera and location")
+        .accessibilityLabel(L10n.text("Photo information"))
+        .accessibilityHint(L10n.text("Show file details, date, camera and location"))
     }
 }
 
 private struct PhotoDateHeader: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let asset: PHAsset
     let showInfo: () -> Void
@@ -4632,8 +4702,9 @@ private struct PhotoDateHeader: View {
     private var location: CLLocation? { library.location(for: asset) }
     private var lookupID: String { asset.localIdentifier + (location.map(PhotoPlaceNames.key) ?? "none") }
     private var dateLabel: String {
-        guard let date = asset.creationDate else { return "Date unavailable" }
+        guard let date = asset.creationDate else { return L10n.text("Date unavailable") }
         let formatter = DateFormatter()
+        formatter.locale = L10n.locale
         formatter.doesRelativeDateFormatting = true
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
@@ -4641,9 +4712,10 @@ private struct PhotoDateHeader: View {
     }
 
     var body: some View {
+        let _ = appLanguageLocale
         Button(action: showInfo) {
             VStack(spacing: 3) {
-                Text(place ?? (asset.mediaType == .video ? "Video" : "Photo"))
+                Text(place ?? (asset.mediaType == .video ? L10n.text("Video") : L10n.text("Photo")))
                     .font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                 Text(dateLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -4651,7 +4723,7 @@ private struct PhotoDateHeader: View {
             .modifier(FloatingTabGlass())
         }
         .buttonStyle(.plain).foregroundStyle(.primary)
-        .accessibilityHint("Show photo information")
+        .accessibilityHint(L10n.text("Show photo information"))
         .task(id: lookupID) {
             place = location.flatMap(PhotoPlaceNames.cached)
             if let location {
@@ -4674,14 +4746,14 @@ private struct PhotoMetadata {
 
     static func load(_ asset: PHAsset) async -> PhotoMetadata {
         let resource = PHAssetResource.assetResources(for: asset).first { $0.type == .photo || $0.type == .video }
-        let format = resource.flatMap { UTType($0.uniformTypeIdentifier)?.preferredFilenameExtension }?.uppercased() ?? "Unknown"
+        let format = resource.flatMap { UTType($0.uniformTypeIdentifier)?.preferredFilenameExtension }?.uppercased() ?? L10n.text("Unknown")
         let kind: String
-        if asset.mediaType == .video { kind = "Video" }
-        else if asset.mediaSubtypes.contains(.photoScreenshot) { kind = "Screenshot" }
-        else if asset.mediaSubtypes.contains(.photoLive) { kind = "Live Photo" }
-        else if asset.mediaSubtypes.contains(.photoPanorama) { kind = "Panorama" }
-        else { kind = "Photo" }
-        var info = PhotoMetadata(filename: resource?.originalFilename ?? "Unnamed item", format: format, kind: kind)
+        if asset.mediaType == .video { kind = L10n.text("Video") }
+        else if asset.mediaSubtypes.contains(.photoScreenshot) { kind = L10n.text("Screenshot") }
+        else if asset.mediaSubtypes.contains(.photoLive) { kind = L10n.text("Live Photo") }
+        else if asset.mediaSubtypes.contains(.photoPanorama) { kind = L10n.text("Panorama") }
+        else { kind = L10n.text("Photo") }
+        var info = PhotoMetadata(filename: resource?.originalFilename ?? L10n.text("Unnamed item"), format: format, kind: kind)
         let options = PHContentEditingInputRequestOptions()
         options.isNetworkAccessAllowed = true
         options.canHandleAdjustmentData = { _ in false }
@@ -4690,7 +4762,7 @@ private struct PhotoMetadata {
         }
         guard !Task.isCancelled else { return info }
         guard let input else {
-            info.loadWarning = "Some file details could not be loaded. iCloud media may need an Internet connection."
+            info.loadWarning = L10n.text("Some file details could not be loaded. iCloud media may need an Internet connection.")
             return info
         }
         if let url = input.fullSizeImageURL {
@@ -4741,6 +4813,7 @@ private struct PhotoMetadata {
 }
 
 private struct PhotoInformation: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let asset: PHAsset
     @Environment(\.dismiss) private var dismiss
@@ -4751,50 +4824,51 @@ private struct PhotoInformation: View {
     private var locationKey: String { location.map(PhotoPlaceNames.key) ?? "none" }
 
     var body: some View {
+        let _ = appLanguageLocale
         NavigationStack {
             List {
-                Section("Date & File") {
+                Section(L10n.text("Date & File")) {
                     if let date = asset.creationDate {
-                        Text(date.formatted(date: .complete, time: .shortened)).font(.subheadline)
-                    } else { Text("Date unavailable").foregroundStyle(.secondary) }
+                        Text(date.formatted(Date.FormatStyle(date: .complete, time: .shortened).locale(L10n.locale))).font(.subheadline)
+                    } else { Text(L10n.text("Date unavailable")).foregroundStyle(.secondary) }
                     if let metadata {
-                        LabeledContent("Filename", value: metadata.filename)
-                        LabeledContent("Type", value: metadata.kind)
-                        LabeledContent("Format", value: metadata.format)
+                        LabeledContent(L10n.text("Filename"), value: metadata.filename)
+                        LabeledContent(L10n.text("Type"), value: metadata.kind)
+                        LabeledContent(L10n.text("Format"), value: metadata.format)
                         if let bytes = metadata.bytes {
-                            LabeledContent("File size", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                            LabeledContent(L10n.text("File size"), value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
                         }
-                    } else { ProgressView("Reading file details…") }
-                    LabeledContent("Dimensions", value: "\(asset.pixelWidth) × \(asset.pixelHeight)")
+                    } else { ProgressView(L10n.text("Reading file details…")) }
+                    LabeledContent(L10n.text("Dimensions"), value: "\(asset.pixelWidth) × \(asset.pixelHeight)")
                     LabeledContent("Resolution", value: String(format: "%.1f MP", Double(asset.pixelWidth) * Double(asset.pixelHeight) / 1_000_000))
                     if asset.mediaType == .video {
                         LabeledContent("Duration", value: String(format: "%d:%02d", Int(asset.duration) / 60, Int(asset.duration) % 60))
                     }
                 }
-                Section("Camera") {
-                    Text(metadata?.camera ?? "Camera information unavailable").font(.subheadline)
-                    Text(metadata?.lens ?? "No lens information").font(.subheadline).foregroundStyle(.secondary)
+                Section(L10n.text("Camera")) {
+                    Text(metadata?.camera ?? L10n.text("Camera information unavailable")).font(.subheadline)
+                    Text(metadata?.lens ?? L10n.text("No lens information")).font(.subheadline).foregroundStyle(.secondary)
                     if let exposure = metadata?.exposure { Text(exposure).font(.caption.monospacedDigit()) }
                 }
                 Section {
                     if let location {
                         if let place { Text(place).font(.subheadline.weight(.medium)) }
-                        PhotoLocationMap(location: location, title: place ?? "Photo location").frame(height: 180)
+                        PhotoLocationMap(location: location, title: place ?? L10n.text("Photo location")).frame(height: 180)
                         Text(String(format: "%.5f, %.5f", location.coordinate.latitude, location.coordinate.longitude))
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
-                    Button(location == nil ? "Add a Location" : "Change Location", systemImage: "mappin.and.ellipse") {
+                    Button(location == nil ? L10n.text("Add a Location") : L10n.text("Change Location"), systemImage: "mappin.and.ellipse") {
                         showLocationEditor = true
                     }
-                } header: { Text("Location") }
-                  footer: { Text("Saving changes the location of this item in Apple Photos, including its synced library. It does not use your current device location.") }
+                } header: { Text(L10n.text("Location")) }
+                  footer: { Text(L10n.text("Saving changes the location of this item in Apple Photos, including its synced library. It does not use your current device location.")) }
                 if let warning = metadata?.loadWarning {
                     Section { Text(warning).font(.caption).foregroundStyle(.secondary) }
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Information").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .navigationTitle(L10n.text("Information")).navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() } } }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
@@ -4812,9 +4886,11 @@ private struct PhotoInformation: View {
 }
 
 private struct PhotoLocationMap: View {
+    @Environment(\.locale) private var appLanguageLocale
     let location: CLLocation
     let title: String
     var body: some View {
+        let _ = appLanguageLocale
         Map(initialPosition: .region(MKCoordinateRegion(center: location.coordinate, span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)))) {
             Marker(title, coordinate: location.coordinate)
         }
@@ -4823,6 +4899,7 @@ private struct PhotoLocationMap: View {
 }
 
 private struct PhotoLocationEditor: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let asset: PHAsset
     @Environment(\.dismiss) private var dismiss
@@ -4834,38 +4911,39 @@ private struct PhotoLocationEditor: View {
     @State private var errorMessage: String?
 
     var body: some View {
+        let _ = appLanguageLocale
         NavigationStack {
             List {
                 if let selected {
-                    Section("Selected Place") {
-                        Text(selected.name ?? "Location").font(.headline)
+                    Section(L10n.text("Selected Place")) {
+                        Text(selected.name ?? L10n.text("Location")).font(.headline)
                         if let address = selected.placemark.title { Text(address).font(.caption).foregroundStyle(.secondary) }
-                        PhotoLocationMap(location: CLLocation(latitude: selected.placemark.coordinate.latitude, longitude: selected.placemark.coordinate.longitude), title: selected.name ?? "Location")
+                        PhotoLocationMap(location: CLLocation(latitude: selected.placemark.coordinate.latitude, longitude: selected.placemark.coordinate.longitude), title: selected.name ?? L10n.text("Location"))
                             .frame(height: 180)
-                        Button("Save Location to Photo") { save(selected) }.fontWeight(.semibold)
+                        Button(L10n.text("Save Location to Photo")) { save(selected) }.fontWeight(.semibold)
                     }
                 }
-                if isSearching { ProgressView("Searching…") }
-                Section("Search Results") {
+                if isSearching { ProgressView(L10n.text("Searching…")) }
+                Section(L10n.text("Search Results")) {
                     ForEach(Array(results.enumerated()), id: \.offset) { entry in
                         Button { selected = entry.element } label: {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(entry.element.name ?? "Place").foregroundStyle(.primary)
+                                Text(entry.element.name ?? L10n.text("Place")).foregroundStyle(.primary)
                                 Text(entry.element.placemark.title ?? "").font(.caption).foregroundStyle(.secondary)
                             }
                         }
                     }
                     if results.isEmpty && !isSearching {
-                        Text(query.isEmpty ? "Search for a city, street, or place." : "No results yet. Try a different place name.")
+                        Text(query.isEmpty ? L10n.text("Search for a city, street, or place.") : L10n.text("No results yet. Try a different place name."))
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
             }
-            .searchable(text: $query, prompt: "Search for a place")
-            .navigationTitle("Photo Location").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(isSaving) } }
+            .searchable(text: $query, prompt: L10n.text("Search for a place"))
+            .navigationTitle(L10n.text("Photo Location")).navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button(L10n.text("Cancel")) { dismiss() }.disabled(isSaving) } }
             .disabled(isSaving)
-            .overlay { if isSaving { ProgressView("Saving location…").padding(20).background(.regularMaterial, in: Capsule()) } }
+            .overlay { if isSaving { ProgressView(L10n.text("Saving location…")).padding(20).background(.regularMaterial, in: Capsule()) } }
         }
         .interactiveDismissDisabled(isSaving)
         .preferredColorScheme(.dark)
@@ -4888,9 +4966,9 @@ private struct PhotoLocationEditor: View {
                 if !Task.isCancelled { results = []; isSearching = false; errorMessage = error.localizedDescription }
             }
         }
-        .alert("Couldn’t update location", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
-            Button("OK", role: .cancel) { errorMessage = nil }
-        } message: { Text(errorMessage ?? "Please try again.") }
+        .alert(L10n.text("Couldn’t update location"), isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
+            Button(L10n.text("OK"), role: .cancel) { errorMessage = nil }
+        } message: { Text(errorMessage ?? L10n.text("Please try again.")) }
     }
 
     private func save(_ item: MKMapItem) {
@@ -4914,6 +4992,7 @@ private struct QueueReturnRequest: Identifiable {
 }
 
 private struct QueueReturnConfirmation: View {
+    @Environment(\.locale) private var appLanguageLocale
     let count: Int
     var isReturnAll = false
     let onConfirm: () -> Void
@@ -4922,27 +5001,28 @@ private struct QueueReturnConfirmation: View {
     @State private var dontShowNextTime = false
 
     var body: some View {
+        let _ = appLanguageLocale
         ScrollView {
             VStack(spacing: 20) {
                 Image(systemName: "arrow.uturn.backward")
                     .font(.system(size: 28, weight: .medium)).foregroundStyle(.mint)
-                Text(isReturnAll ? "Return all \(count) kept items?" : (count == 1 ? "Return to Swipe Queue?" : "Return \(count) items to Swipe Queue?"))
+                Text(isReturnAll ? L10n.text("Return all \(count) kept items?") : (count == 1 ? L10n.text("Return to Swipe Queue?") : L10n.text("Return \(count) items to Swipe Queue?")))
                     .font(.title3.weight(.semibold)).multilineTextAlignment(.center)
-                Text("You can review \(count == 1 ? "this item" : "these items") again. Albums, Favorites, and originals in Apple Photos stay unchanged.")
+                Text(L10n.text("You can review \(count == 1 ? L10n.text("this item") : L10n.text("these items")) again. Albums, Favorites, and originals in Apple Photos stay unchanged."))
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 if !isReturnAll {
-                    Toggle("Don’t show next time", isOn: $dontShowNextTime)
+                    Toggle(L10n.text("Don’t show next time"), isOn: $dontShowNextTime)
                         .font(.subheadline).tint(.mint)
                 }
                 Button {
                     if !isReturnAll && dontShowNextTime { askBeforeQueueReturn = false }
                     onConfirm()
                 } label: {
-                    Text(isReturnAll ? "Return All to Swipe Queue" : "Return to Swipe Queue").font(.subheadline.weight(.semibold))
+                    Text(isReturnAll ? L10n.text("Return All to Swipe Queue") : L10n.text("Return to Swipe Queue")).font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity).padding(.vertical, 8)
                 }
                 .buttonStyle(.borderedProminent).tint(.mint).foregroundStyle(.black)
-                Button("Cancel", role: .cancel) { dismiss() }.font(.subheadline)
+                Button(L10n.text("Cancel"), role: .cancel) { dismiss() }.font(.subheadline)
             }.padding(24)
         }
         .presentationDetents([.medium, .large])
@@ -4986,7 +5066,7 @@ private final class MediaSharePreparation: ObservableObject {
                     let preferred: PHAssetResourceType = asset.mediaType == .video ? .fullSizeVideo : .fullSizePhoto
                     let fallback: PHAssetResourceType = asset.mediaType == .video ? .video : .photo
                     guard let resource = resources.first(where: { $0.type == preferred }) ?? resources.first(where: { $0.type == fallback }) else {
-                        throw NSError(domain: "PhotoCleaner", code: 10, userInfo: [NSLocalizedDescriptionKey: "One of these items could not be prepared for sharing."])
+                        throw NSError(domain: "PhotoCleaner", code: 10, userInfo: [NSLocalizedDescriptionKey: L10n.text("One of these items could not be prepared for sharing.")])
                     }
                     let name = URL(fileURLWithPath: resource.originalFilename).lastPathComponent
                     let url = folder.appendingPathComponent("\(index)-\(name)")
@@ -5069,6 +5149,7 @@ private struct AlbumOverview {
 }
 
 private struct AlbumAddConfirmation: View {
+    @Environment(\.locale) private var appLanguageLocale
     let name: String
     let count: Int
     let confirm: () -> Void
@@ -5077,22 +5158,23 @@ private struct AlbumAddConfirmation: View {
     @State private var dontShowNextTime = false
 
     var body: some View {
+        let _ = appLanguageLocale
         ScrollView {
             VStack(spacing: 20) {
                 Image(systemName: "rectangle.stack.badge.plus").font(.title).foregroundStyle(.mint)
-                Text("Add to “\(name)”?").font(.title3.weight(.semibold)).multilineTextAlignment(.center)
-                Text("Add \(count) selected item(s). Items already in this album will be skipped. Other albums stay unchanged.")
+                Text(L10n.text("Add to “\(name)”?")).font(.title3.weight(.semibold)).multilineTextAlignment(.center)
+                Text(L10n.text("Add \(count) selected item(s). Items already in this album will be skipped. Other albums stay unchanged."))
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Toggle("Don’t show next time", isOn: $dontShowNextTime).font(.subheadline).tint(.mint)
+                Toggle(L10n.text("Don’t show next time"), isOn: $dontShowNextTime).font(.subheadline).tint(.mint)
                 Button {
                     if dontShowNextTime { askBeforeAlbumAdd = false }
                     confirm()
                 } label: {
-                    Text("Add to Album").font(.subheadline.weight(.semibold))
+                    Text(L10n.text("Add to Album")).font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity).padding(.vertical, 8)
                 }
                 .buttonStyle(.borderedProminent).tint(.mint).foregroundStyle(.black)
-                Button("Cancel", role: .cancel) { dismiss() }
+                Button(L10n.text("Cancel"), role: .cancel) { dismiss() }
             }.padding(24)
         }
         .presentationDetents([.medium, .large])
@@ -5102,6 +5184,7 @@ private struct AlbumAddConfirmation: View {
 }
 
 private struct AlbumPicker: View {
+    @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let assets: [PHAsset]
     let markKept: Bool
@@ -5144,6 +5227,7 @@ private struct AlbumPicker: View {
     }
 
     var body: some View {
+        let _ = appLanguageLocale
         albumList
             .sheet(item: $addRequest, onDismiss: {
                 if let request = confirmedAdd {
@@ -5151,84 +5235,84 @@ private struct AlbumPicker: View {
                     save(to: request.album)
                 }
             }) { request in
-                AlbumAddConfirmation(name: request.album.localizedTitle ?? "Album", count: assets.count) {
+                AlbumAddConfirmation(name: request.album.localizedTitle ?? L10n.text("Album"), count: assets.count) {
                     confirmedAdd = request
                     addRequest = nil
                 }
             }
-            .confirmationDialog("Remove from album?", isPresented: Binding(
+            .confirmationDialog(L10n.text("Remove from album?"), isPresented: Binding(
                 get: { removeRequest != nil }, set: { if !$0 { removeRequest = nil } }
             ), titleVisibility: .visible, presenting: removeRequest) { request in
-                Button("Remove from Album", role: .destructive) { remove(from: request.album) }
-                Button("Cancel", role: .cancel) { removeRequest = nil }
+                Button(L10n.text("Remove from Album"), role: .destructive) { remove(from: request.album) }
+                Button(L10n.text("Cancel"), role: .cancel) { removeRequest = nil }
             } message: { request in
-                Text("Remove this item from “\(request.album.localizedTitle ?? "Album")”? It will remain in Kept, Apple Photos, and its other albums.")
+                Text(L10n.text("Remove this item from “\(request.album.localizedTitle ?? L10n.text("Album"))”? It will remain in Kept, Apple Photos, and its other albums."))
             }
-            .alert("New Album", isPresented: $creating) {
-                TextField("Album name", text: $title)
-                Button("Create & Add") { save(to: nil) }
+            .alert(L10n.text("New Album"), isPresented: $creating) {
+                TextField(L10n.text("Album name"), text: $title)
+                Button(L10n.text("Create & Add")) { save(to: nil) }
                     .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button("Cancel", role: .cancel) {}
-            } message: { Text("Create a uniquely named album and add the selected items. Capitalization does not make a name unique.") }
-            .alert("Couldn’t update album", isPresented: Binding(
+                Button(L10n.text("Cancel"), role: .cancel) {}
+            } message: { Text(L10n.text("Create a uniquely named album and add the selected items. Capitalization does not make a name unique.")) }
+            .alert(L10n.text("Couldn’t update album"), isPresented: Binding(
                 get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
             )) {
-                Button("OK", role: .cancel) { errorMessage = nil }
-            } message: { Text(errorMessage ?? "Please try again.") }
+                Button(L10n.text("OK"), role: .cancel) { errorMessage = nil }
+            } message: { Text(errorMessage ?? L10n.text("Please try again.")) }
     }
 
     private var albumList: some View {
         NavigationStack {
             List {
                 if manageMemberships {
-                    Section("Saved Albums") {
+                    Section(L10n.text("Saved Albums")) {
                         if savedAlbums.isEmpty && !isLoading {
-                            Text("Not saved to an album yet").font(.subheadline).foregroundStyle(.secondary)
+                            Text(L10n.text("Not saved to an album yet")).font(.subheadline).foregroundStyle(.secondary)
                         }
                         ForEach(savedAlbums, id: \.localIdentifier) { album in
                             HStack(spacing: 14) {
                                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.mint)
-                                Text(album.localizedTitle ?? "Untitled Album")
+                                Text(album.localizedTitle ?? L10n.text("Untitled Album"))
                                 Spacer()
                                 Button(role: .destructive) { removeRequest = AlbumDestination(album: album) } label: {
                                     Image(systemName: "minus.circle").frame(width: 44, height: 44)
                                 }
                                 .buttonStyle(.plain).foregroundStyle(.red)
                                 .disabled(!album.canPerform(.removeContent))
-                                .accessibilityLabel("Remove from \(album.localizedTitle ?? "album")")
+                                .accessibilityLabel(L10n.text("Remove from \(album.localizedTitle ?? L10n.text("album"))"))
                             }
                         }
                     }
                 }
                 Section {
                     Button { title = ""; creating = true } label: {
-                        Label("New Album", systemImage: "plus").foregroundStyle(.mint).padding(.vertical, 8)
+                        Label(L10n.text("New Album"), systemImage: "plus").foregroundStyle(.mint).padding(.vertical, 8)
                     }.buttonStyle(.plain)
                 }
-                Section(manageMemberships ? "Other Albums" : "Albums") {
+                Section(manageMemberships ? L10n.text("Other Albums") : L10n.text("Albums")) {
                     ForEach(availableAlbums, id: \.localIdentifier) { album in
                         Button { requestAdd(to: album) } label: {
                             HStack(spacing: 14) {
                                 Image(systemName: "rectangle.stack").foregroundStyle(.secondary)
-                                Text(album.localizedTitle ?? "Untitled Album").foregroundStyle(.primary)
+                                Text(album.localizedTitle ?? L10n.text("Untitled Album")).foregroundStyle(.primary)
                                 Spacer()
                                 Image(systemName: "plus").font(.caption).foregroundStyle(.mint)
                             }.padding(.vertical, 10)
                         }.buttonStyle(.plain)
                     }
                     if availableAlbums.isEmpty && !isLoading {
-                        Text("Create an album to add your items.").font(.subheadline).foregroundStyle(.secondary)
+                        Text(L10n.text("Create an album to add your items.")).font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle(manageMemberships ? "Albums" : "Add to Album")
+            .navigationTitle(manageMemberships ? L10n.text("Albums") : L10n.text("Add to Album"))
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(isSaving) } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() }.disabled(isSaving) } }
             .disabled(isSaving || isLoading)
             .overlay {
                 if isSaving || (isLoading && albums.isEmpty) {
-                    ProgressView(isSaving ? "Saving…" : "Loading albums…")
+                    ProgressView(isSaving ? L10n.text("Saving…") : L10n.text("Loading albums…"))
                         .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
                 }
             }
@@ -5284,7 +5368,7 @@ private struct AlbumPicker: View {
                 }
                 if markKept { for asset in assets { library.decide(asset, section: .kept) } }
                 let skipped = assets.count - added
-                notice = added == 0 ? "Already in \(name)" : "Added to \(name)" + (skipped > 0 ? " · \(skipped) already there" : "")
+                notice = added == 0 ? L10n.text("Already in \(name)") : L10n.text("Added to \(name)") + (skipped > 0 ? L10n.text(" · \(skipped) already there") : "")
                 await reloadAlbums()
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 if markKept {
@@ -5303,7 +5387,7 @@ private struct AlbumPicker: View {
         Task { @MainActor in
             do {
                 _ = try await library.remove(assets, from: album)
-                notice = "Removed from \(album.localizedTitle ?? "Album")"
+                notice = L10n.text("Removed from \(album.localizedTitle ?? L10n.text("Album"))")
                 await reloadAlbums()
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
             } catch { errorMessage = error.localizedDescription }
@@ -5318,12 +5402,14 @@ private struct HeartFeedback: Identifiable {
 }
 
 private struct HeartCelebration: View {
+    @Environment(\.locale) private var appLanguageLocale
     let favorite: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appeared = false
     @State private var faded = false
 
     var body: some View {
+        let _ = appLanguageLocale
         VStack(spacing: 12) {
             ZStack {
                 if favorite && !reduceMotion {
@@ -5340,7 +5426,7 @@ private struct HeartCelebration: View {
                     .foregroundStyle(favorite ? Color.pink : Color.mint)
                     .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
             }
-            Text(favorite ? "Added to Favorites" : "Favorite removed")
+            Text(favorite ? L10n.text("Added to Favorites") : L10n.text("Favorite removed"))
                 .font(.caption.weight(.semibold))
                 .padding(.horizontal, 14).padding(.vertical, 8)
                 .background(.ultraThinMaterial, in: Capsule())
@@ -5359,8 +5445,10 @@ private struct HeartCelebration: View {
 }
 
 struct TabPageTitle: View {
+    @Environment(\.locale) private var appLanguageLocale
     let title: String
     var body: some View {
+        let _ = appLanguageLocale
         Text(title)
             .font(.system(.largeTitle, design: .rounded, weight: .semibold))
             .tracking(-0.8)
@@ -5370,6 +5458,7 @@ struct TabPageTitle: View {
 }
 
 private struct FloatingTabGlass: ViewModifier {
+    @Environment(\.locale) private var appLanguageLocale
     var interactive = false
     @ViewBuilder
     func body(content: Content) -> some View {

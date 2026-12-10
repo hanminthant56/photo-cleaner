@@ -4,6 +4,12 @@
  classes = {};
  objectVersion = 56;
  objects = {
+ A00000000000000000000018 = {isa = PBXBuildFile; fileRef = A00000000000000000000019; };
+ A00000000000000000000019 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localization.swift; sourceTree = "<group>"; };
+ A0000000000000000000001A = {isa = PBXBuildFile; fileRef = A0000000000000000000001B; };
+ A0000000000000000000001B = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+ A0000000000000000000001C = {isa = PBXBuildFile; fileRef = A0000000000000000000001D; };
+ A0000000000000000000001D = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = InfoPlist.xcstrings; sourceTree = "<group>"; };
  A00000000000000000000016 = {isa = PBXBuildFile; fileRef = A00000000000000000000017; };
  A00000000000000000000017 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnThisDay.swift; sourceTree = "<group>"; };
  A00000000000000000000014 = {isa = PBXBuildFile; fileRef = A00000000000000000000015; };
@@ -14,13 +20,13 @@
  A00000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
  A00000000000000000000005 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = PhotoCleaner.app; sourceTree = BUILT_PRODUCTS_DIR; };
  A00000000000000000000006 = {isa = PBXGroup; children = (A00000000000000000000007, A00000000000000000000008); sourceTree = "<group>"; };
- A00000000000000000000007 = {isa = PBXGroup; children = (A00000000000000000000003, A00000000000000000000004, A00000000000000000000017, A00000000000000000000015); path = PhotoCleaner; sourceTree = "<group>"; };
+ A00000000000000000000007 = {isa = PBXGroup; children = (A00000000000000000000003, A00000000000000000000004, A00000000000000000000017, A00000000000000000000019, A0000000000000000000001B, A0000000000000000000001D, A00000000000000000000015); path = PhotoCleaner; sourceTree = "<group>"; };
  A00000000000000000000008 = {isa = PBXGroup; children = (A00000000000000000000005); name = Products; sourceTree = "<group>"; };
- A00000000000000000000009 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000001, A00000000000000000000002, A00000000000000000000016); runOnlyForDeploymentPostprocessing = 0; };
+ A00000000000000000000009 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000001, A00000000000000000000002, A00000000000000000000016, A00000000000000000000018); runOnlyForDeploymentPostprocessing = 0; };
  A0000000000000000000000A = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
- A0000000000000000000000B = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000014); runOnlyForDeploymentPostprocessing = 0; };
+ A0000000000000000000000B = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000014, A0000000000000000000001A, A0000000000000000000001C); runOnlyForDeploymentPostprocessing = 0; };
  A0000000000000000000000C = {isa = PBXNativeTarget; buildConfigurationList = A0000000000000000000000F; buildPhases = (A00000000000000000000009, A0000000000000000000000A, A0000000000000000000000B); buildRules = (); dependencies = (); name = PhotoCleaner; productName = PhotoCleaner; productReference = A00000000000000000000005; productType = "com.apple.product-type.application"; };
- A0000000000000000000000D = {isa = PBXProject; attributes = {BuildIndependentTargetsInParallel = YES; LastSwiftUpdateCheck = 1600; LastUpgradeCheck = 1600; }; buildConfigurationList = A0000000000000000000000E; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = A00000000000000000000006; productRefGroup = A00000000000000000000008; projectDirPath = ""; projectRoot = ""; targets = (A0000000000000000000000C); };
+ A0000000000000000000000D = {isa = PBXProject; attributes = {BuildIndependentTargetsInParallel = YES; LastSwiftUpdateCheck = 1600; LastUpgradeCheck = 1600; }; buildConfigurationList = A0000000000000000000000E; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, my, ja, "zh-Hans", Base); mainGroup = A00000000000000000000006; productRefGroup = A00000000000000000000008; projectDirPath = ""; projectRoot = ""; targets = (A0000000000000000000000C); };
  A0000000000000000000000E = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000010, A00000000000000000000011); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
  A0000000000000000000000F = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000012, A00000000000000000000013); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
  A00000000000000000000010 = {isa = XCBuildConfiguration; buildSettings = {CLANG_ENABLE_MODULES = YES; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG"; DEBUG_INFORMATION_FORMAT = dwarf; }; name = Debug; };

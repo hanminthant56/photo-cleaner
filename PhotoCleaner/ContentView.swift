@@ -451,7 +451,7 @@ private struct DuplicatePhotosPage: View {
                 ForEach(scan.groups) { group in
                     VStack(alignment: .leading, spacing: 10) {
                         Text(L10n.text("\(group.assets.count) exact copies")).font(.headline)
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 8)], spacing: 8) {
                             ForEach(group.assets, id: \.localIdentifier) { asset in
                                 Button {
                                     if selecting {
@@ -706,7 +706,7 @@ private struct AlbumAddPhotosSheet: View {
                         Text(L10n.text("Limited Photos access: only the items you allow are shown."))
                             .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
                     }
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 104, maximum: 180), spacing: 4)], spacing: 4) {
                         ForEach(assets, id: \.localIdentifier) { asset in cell(asset) }
                     }
                     if !ready || hasMore {
@@ -1294,7 +1294,7 @@ private struct AlbumContentsPage: View {
     var body: some View {
         let _ = appLanguageLocale
         ScrollView {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104, maximum: 180), spacing: 4)], spacing: 4) {
                 ForEach(assets, id: \.localIdentifier) { asset in
                     albumCell(asset)
                 }
@@ -2386,6 +2386,39 @@ private struct SwipeModesSheet: View {
     }
 }
 
+/// Two persistent children: the card and its hints. Measure the translated
+/// hints before allocating card height, so large text never steals card space.
+private struct SwipeStageLayout: Layout {
+    var compact: Bool
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let size = proposal.replacingUnspecifiedDimensions(by: CGSize(width: 520, height: 520))
+        return CGSize(width: size.width.isFinite ? max(1, size.width) : 520,
+                      height: size.height.isFinite ? max(1, size.height) : 520)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else { return }
+        let gap: CGFloat = compact ? 24 : 14
+        let cardWidth = min(compact ? bounds.width * 0.62 : bounds.width, 520)
+        let hintWidth = compact ? max(1, bounds.width - cardWidth - gap) : min(bounds.width, 520)
+        let hints = subviews[1].sizeThatFits(ProposedViewSize(width: hintWidth, height: nil))
+        let cardHeight = compact ? max(1, bounds.height - 16) : min(cardWidth * 1.4, max(1, bounds.height - hints.height - gap - 16))
+        if compact {
+            subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading,
+                              proposal: ProposedViewSize(width: cardWidth, height: cardHeight))
+            subviews[1].place(at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing,
+                              proposal: ProposedViewSize(width: hintWidth, height: hints.height))
+        } else {
+            let top = bounds.midY - (cardHeight + gap + hints.height) / 2
+            subviews[0].place(at: CGPoint(x: bounds.midX, y: top), anchor: .top,
+                              proposal: ProposedViewSize(width: cardWidth, height: cardHeight))
+            subviews[1].place(at: CGPoint(x: bounds.midX, y: top + cardHeight + gap), anchor: .top,
+                              proposal: ProposedViewSize(width: hintWidth, height: hints.height))
+        }
+    }
+}
+
 struct ContentView: View {
     @Environment(\.locale) private var appLanguageLocale
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -2683,21 +2716,15 @@ struct ContentView: View {
     private var swipeArea: some View {
         GeometryReader { geometry in
             let compact = verticalSizeClass == .compact
-            let width = compact ? min(geometry.size.width * 0.62, 520) : min(geometry.size.width, 520)
-            let height = compact ? max(1, geometry.size.height - 16) : min(width * 1.4, max(1, geometry.size.height - 88))
-            VStack(spacing: compact ? 8 : 14) {
-                if !compact { Spacer(minLength: 8) }
+            VStack(spacing: 0) {
                 if !library.pending.isEmpty {
-                    if compact {
-                        HStack(spacing: 24) {
-                            deck(size: CGSize(width: width, height: height))
-                            swipeHints.frame(maxWidth: .infinity)
+                    SwipeStageLayout(compact: compact) {
+                        GeometryReader { card in
+                            deck(size: card.size)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        deck(size: CGSize(width: width, height: height))
                         swipeHints
                     }
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: compact)
                 } else if library.isLoading {
                     ProgressView(L10n.text("Loading photos…")).frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if library.swipeMode == .weekAgo {
@@ -2729,7 +2756,6 @@ struct ContentView: View {
                 } else {
                     ContentUnavailableView(library.libraryHasMedia ? L10n.text("All caught up") : L10n.text("No photos yet"), systemImage: "checkmark.circle", description: Text(L10n.text("Your kept and removed items are in Collection → Utilities. New photos will appear here.")))
                 }
-                Spacer(minLength: 8)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -3175,7 +3201,7 @@ private struct CollectionBrowser: View {
                     ContentUnavailableView(L10n.text("Nothing here yet"), systemImage: section.symbol)
                         .padding(.top, 48)
                 } else {
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 12)], spacing: 12) {
                         ForEach(items, id: \.localIdentifier) { asset in
                             collectionCell(asset).id(asset.localIdentifier)
                         }
@@ -3733,6 +3759,13 @@ private struct PhotoZoom {
     }
 
     mutating func finishPan() { baseOffset = offset }
+
+    mutating func resize(from oldSize: CGSize, to newSize: CGSize) {
+        guard oldSize.width > 0, oldSize.height > 0 else { return }
+        offset = CGSize(width: offset.width * newSize.width / oldSize.width,
+                        height: offset.height * newSize.height / oldSize.height)
+        baseOffset = offset
+    }
 }
 
 private struct MediaCard: View {
@@ -3867,20 +3900,48 @@ private final class ThumbnailLoader: ObservableObject {
     @Published var failed = false
     private var request: PHImageRequestID?
     private var generation = UUID()
+    private var contentKey: String?
+    private var hasLoaded = false
+    private var resizeTask: Task<Void, Never>?
 
-    init(asset: PHAsset) { image = PhotoPreviewCache.shared.preview(asset) }
+    init(asset: PHAsset) {
+        let cache = PhotoPreviewCache.shared
+        image = cache.preview(asset)
+        contentKey = cache.key(asset)
+    }
 
     func load(asset: PHAsset, target: CGSize) {
         cancel()
         guard target.width > 0, target.height > 0 else { return }
         let cache = PhotoPreviewCache.shared
+        let key = cache.key(asset)
+        let sameContent = contentKey == key
+        let resizingVisibleImage = hasLoaded && sameContent && image != nil
+        hasLoaded = true
+        if !sameContent || image == nil { image = cache.preview(asset) }
+        contentKey = key
         if let rendered = cache.rendered(asset, target: target) {
             image = rendered
             failed = false
             return
         }
-        image = cache.preview(asset)
         failed = false
+        if resizingVisibleImage {
+            // Initial opens stay immediate. Only an already-visible image waits
+            // briefly, coalescing the intermediate sizes generated by rotation.
+            resizeTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                guard let self else { return }
+                self.resizeTask = nil
+                self.requestImage(asset: asset, target: target)
+            }
+        } else {
+            requestImage(asset: asset, target: target)
+        }
+    }
+
+    private func requestImage(asset: PHAsset, target: CGSize) {
+        let cache = PhotoPreviewCache.shared
         let token = generation
         let options = PHImageRequestOptions()
         options.isNetworkAccessAllowed = true
@@ -3894,7 +3955,13 @@ private final class ThumbnailLoader: ObservableObject {
                 if let image {
                     cache.store(image, asset: asset, target: target, final: !degraded)
                     // Do not replace the cached preview with a smaller interim image.
-                    self.image = degraded ? (cache.preview(asset) ?? image) : image
+                    if degraded {
+                        let candidate = cache.preview(asset) ?? image
+                        let currentPixels = self.image.map { $0.size.width * $0.size.height } ?? 0
+                        if candidate.size.width * candidate.size.height > currentPixels { self.image = candidate }
+                    } else {
+                        self.image = image
+                    }
                     self.failed = false
                 } else if !degraded { self.failed = self.image == nil }
                 if !degraded { self.request = nil }
@@ -3903,6 +3970,7 @@ private final class ThumbnailLoader: ObservableObject {
     }
 
     func cancel() {
+        resizeTask?.cancel(); resizeTask = nil
         generation = UUID()
         if let request { PhotoPreviewCache.shared.manager.cancelImageRequest(request) }
         request = nil
@@ -4539,6 +4607,15 @@ private struct CollectionDetail: View {
             .onChange(of: geometry.frame(in: .global)) { _, frame in
                 viewportFrame = frame
                 animateOpening()
+            }
+            .onChange(of: geometry.size) { oldSize, newSize in
+                // Keep the current asset and zoomed region, independent of the
+                // changed page width. Normal rotation never reopens the viewer.
+                zoom.resize(from: oldSize, to: newSize)
+                if !isRestoring && returningAsset == nil && !opening {
+                    pageDrag = 0
+                    returnDrag = .zero
+                }
             }
             .coordinateSpace(name: "detailViewport")
             .simultaneousGesture(pageGesture(size: geometry.size))

@@ -24,12 +24,11 @@ private enum LibrarySection: String, CaseIterable, Hashable {
 }
 
 private enum AppTab: String, CaseIterable, Hashable {
-    case swipe = "Swipe", collection = "Collection", settings = "Settings"
+    case swipe = "Swipe", collection = "Collection"
     var symbol: String {
         switch self {
         case .swipe: return "hand.draw.fill"
-        case .collection: return "rectangle.stack"
-        case .settings: return "gearshape"
+        case .collection: return "rectangle.stack.fill"
         }
     }
 }
@@ -218,15 +217,20 @@ private struct LibraryMediaActionBar: View {
     @ObservedObject var library: PhotoLibrary
     let assets: [PHAsset]
     var manageMemberships = false
+    var sourceAlbum: PHAssetCollection?
     var busyChanged: (Bool) -> Void = { _ in }
     var deleted: (Set<String>) -> Void = { _ in }
     var albumsChanged: () -> Void = {}
+    var removedFromAlbum: (Set<String>) -> Void = { _ in }
     @StateObject private var sharing = MediaSharePreparation()
     @State private var album: AlbumSelection?
     @State private var deletion: DeletionRequest?
     @State private var deleting = false
     @State private var error: String?
 
+    private var canRemoveFromAlbum: Bool {
+        sourceAlbum?.assetCollectionType == .album && sourceAlbum?.canPerform(.removeContent) == true
+    }
     private var busy: Bool { deleting || sharing.isPreparing || album != nil || deletion != nil || sharing.payload != nil }
     var body: some View {
         HStack(spacing: 14) {
@@ -238,7 +242,7 @@ private struct LibraryMediaActionBar: View {
             }.accessibilityLabel("Albums").disabled(assets.isEmpty || busy)
             Button(role: .destructive) { deletion = DeletionRequest(assets: assets) } label: {
                 Image(systemName: "trash").foregroundStyle(.red).frame(width: 44, height: 44)
-            }.accessibilityLabel("Delete from Apple Photos").disabled(assets.isEmpty || busy)
+            }.accessibilityLabel(canRemoveFromAlbum ? "Remove from album or delete from Apple Photos" : "Delete from Apple Photos").disabled(assets.isEmpty || busy)
         }
         .font(.title3).buttonStyle(.plain).padding(6).modifier(FloatingTabGlass())
         .overlay {
@@ -248,18 +252,43 @@ private struct LibraryMediaActionBar: View {
         .sheet(item: $sharing.payload, onDismiss: { sharing.cleanUp() }) { payload in
             SystemMediaShare(urls: payload.urls) { sharing.payload = nil }
         }
-        .confirmationDialog("Delete from Apple Photos?", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), titleVisibility: .visible) {
+        .confirmationDialog(canRemoveFromAlbum ? "Remove or Delete?" : "Delete from Apple Photos?", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), titleVisibility: .visible) {
             if let request = deletion {
-                Button(request.assets.count == 1 ? "Delete Item" : "Delete \(request.assets.count) Items", role: .destructive) { remove(request.assets) }
+                if canRemoveFromAlbum, let sourceAlbum {
+                    Button("Remove from Album") { removeFromSource(request.assets, album: sourceAlbum) }
+                }
+                Button("Delete from Apple Photos", role: .destructive) { remove(request.assets) }
             }
             Button("Cancel", role: .cancel) { deletion = nil }
         } message: {
-            Text("These items will move to Recently Deleted in Apple Photos and be removed from their albums. Favorites must be unfavorited first.")
+            if canRemoveFromAlbum {
+                Text("Remove keeps these items in your photo library and other albums. Delete moves them to Recently Deleted in Apple Photos. Favorites must be unfavorited before deleting.")
+            } else {
+                Text("These items will move to Recently Deleted in Apple Photos and be removed from their albums. Favorites must be unfavorited first.")
+            }
         }
         .alert("Couldn’t Complete Action", isPresented: Binding(get: { error != nil || sharing.error != nil }, set: { if !$0 { error = nil; sharing.error = nil } })) {
             Button("OK", role: .cancel) { error = nil; sharing.error = nil }
         } message: { Text(error ?? sharing.error ?? "") }
         .onChange(of: busy) { _, value in busyChanged(value) }
+    }
+
+    private func removeFromSource(_ items: [PHAsset], album: PHAssetCollection) {
+        deletion = nil
+        deleting = true
+        busyChanged(true)
+        Task { @MainActor in
+            do {
+                _ = try await library.remove(items, from: album)
+                deleting = false
+                busyChanged(false)
+                removedFromAlbum(Set(items.map(\.localIdentifier)))
+            } catch {
+                deleting = false
+                busyChanged(false)
+                self.error = error.localizedDescription
+            }
+        }
     }
 
     private func remove(_ items: [PHAsset]) {
@@ -420,6 +449,110 @@ private struct BrowsableAlbum: Identifiable {
     var title: String { collection.localizedTitle ?? "Untitled Album" }
 }
 
+@MainActor
+private final class AlbumManagementController: ObservableObject {
+    @Published var renameTarget: BrowsableAlbum?
+    @Published var deleteTarget: BrowsableAlbum?
+    @Published var deleting = false
+    @Published var error: String?
+
+    func delete(_ album: BrowsableAlbum, library: PhotoLibrary) {
+        deleteTarget = nil
+        deleting = true
+        Task { @MainActor in
+            defer { deleting = false }
+            do { try await library.deleteAlbum(album.collection) }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+private struct AlbumContextActions: View {
+    let album: BrowsableAlbum
+    @ObservedObject var manager: AlbumManagementController
+    var body: some View {
+        if album.collection.assetCollectionType == .album {
+            if album.collection.canPerform(.rename) {
+                Button("Rename Album", systemImage: "pencil") { manager.renameTarget = album }
+            }
+            if album.collection.canPerform(.delete) {
+                Button("Delete Album", systemImage: "trash", role: .destructive) { manager.deleteTarget = album }
+            }
+        }
+    }
+}
+
+private struct AlbumManagementDialogs: ViewModifier {
+    @ObservedObject var library: PhotoLibrary
+    @ObservedObject var manager: AlbumManagementController
+    func body(content: Content) -> some View {
+        content
+            .allowsHitTesting(!manager.deleting)
+            .overlay {
+                if manager.deleting { ProgressView("Deleting album…").padding().background(.regularMaterial, in: Capsule()) }
+            }
+            .sheet(item: $manager.renameTarget) { AlbumRenameSheet(library: library, album: $0) }
+            .confirmationDialog("Delete Album?", isPresented: Binding(get: { manager.deleteTarget != nil }, set: { if !$0 { manager.deleteTarget = nil } }), titleVisibility: .visible) {
+                if let album = manager.deleteTarget {
+                    Button("Delete Album", role: .destructive) { manager.delete(album, library: library) }
+                }
+                Button("Cancel", role: .cancel) { manager.deleteTarget = nil }
+            } message: {
+                Text("This removes “\(manager.deleteTarget?.title ?? "Album")” from Apple Photos. Its photos and videos stay in your library and other albums.")
+            }
+            .alert("Couldn’t Delete Album", isPresented: Binding(get: { manager.error != nil }, set: { if !$0 { manager.error = nil } })) {
+                Button("OK", role: .cancel) { manager.error = nil }
+            } message: { Text(manager.error ?? "") }
+    }
+}
+
+private struct AlbumRenameSheet: View {
+    @ObservedObject var library: PhotoLibrary
+    let album: BrowsableAlbum
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var saving = false
+    @State private var error: String?
+    @FocusState private var nameFocused: Bool
+    init(library: PhotoLibrary, album: BrowsableAlbum) {
+        self.library = library; self.album = album
+        _name = State(initialValue: album.title)
+    }
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Album Name") {
+                    TextField("Name", text: $name).textInputAutocapitalization(.words).autocorrectionDisabled()
+                        .focused($nameFocused).disabled(saving)
+                }
+            }
+            .navigationTitle("Rename Album").navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { save() }.disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .overlay { if saving { ProgressView() } }
+        }
+        .task { nameFocused = true }
+        .interactiveDismissDisabled(saving)
+        .presentationDetents([.medium, .large])
+        .alert("Couldn’t Rename Album", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK", role: .cancel) { error = nil }
+        } message: { Text(error ?? "") }
+    }
+    private func save() {
+        saving = true
+        Task { @MainActor in
+            defer { saving = false }
+            do { try await library.renameAlbum(album.collection, to: name); dismiss() }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
 private struct AlbumGroups {
     var user: [BrowsableAlbum] = []
     var system: [BrowsableAlbum] = []
@@ -467,19 +600,49 @@ private actor AlbumContentsPager {
 
 }
 
+/// Matching native glass menus on the two main page headers.
+private struct AppOptionsMenu: View {
+    let openSettings: () -> Void
+    var undo: (() -> Void)?
+    var canUndo = false
+    var body: some View {
+        Menu {
+            Button("Settings", systemImage: "gearshape") { openSettings() }
+            if let undo {
+                Divider()
+                Button("Undo Last Action", systemImage: "arrow.uturn.backward", action: undo).disabled(!canUndo)
+            }
+        } label: {
+            Image(systemName: "ellipsis").font(.system(size: 20, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .modifier(FloatingTabGlass(interactive: true))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("More options")
+    }
+}
+
 private struct CollectionAlbumsPage<ReviewContent: View>: View {
     @ObservedObject var library: PhotoLibrary
     let isActive: Bool
+    let openSettings: () -> Void
     let reviewContent: (LibrarySection) -> ReviewContent
     @State private var groups = AlbumGroups()
     @State private var loading = false
     @State private var loaded = false
     @State private var coverRevision = UUID()
+    @State private var loadGeneration = UUID()
 
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 12) {
-                TabPageTitle(title: "Collection").padding(.horizontal, 24).padding(.top, 12)
+                HStack {
+                    TabPageTitle(title: "Collection")
+                    Spacer()
+                    AppOptionsMenu(openSettings: openSettings)
+                }
+                .padding(.horizontal, 24).padding(.top, 12)
                 if !library.hasAccess {
                     ContentUnavailableView {
                         Label("Photo Access", systemImage: "photo.badge.exclamationmark")
@@ -497,7 +660,7 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 28) {
                             AlbumCarouselSection(library: library, title: "Albums", albums: groups.user, coverRevision: coverRevision)
-                            AlbumCarouselSection(library: library, title: "From Photos", albums: groups.system.filter { $0.collection.assetCollectionSubtype != .smartAlbumFavorites }, coverRevision: coverRevision)
+                            AlbumCarouselSection(library: library, title: "From Photos", albums: groups.system.filter { $0.collection.assetCollectionSubtype != .smartAlbumFavorites }, coverRevision: coverRevision, sourceType: .smartAlbum)
                             utilities
                             Label("Hidden and Recently Deleted are managed in Apple Photos.", systemImage: "lock")
                                 .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 24)
@@ -513,8 +676,9 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
             }
             .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .navigationBar)
         }
-        .task(id: isActive && library.hasAccess) {
+        .task(id: "\(isActive)-\(library.hasAccess)-\(library.albumRevision)-\(library.libraryChangeRevision)") {
             guard isActive, library.hasAccess else { return }
             await reload()
         }
@@ -562,11 +726,12 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
     }
 
     @MainActor private func reload() async {
-        guard !loading else { return }
+        let generation = UUID()
+        loadGeneration = generation
         loading = true
-        defer { loading = false }
+        defer { if loadGeneration == generation { loading = false } }
         let fetched = await Task.detached(priority: .userInitiated) { AlbumGroups.fetch() }.value
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, loadGeneration == generation else { return }
         groups = fetched
         coverRevision = UUID()
         loaded = true
@@ -600,11 +765,13 @@ private struct AlbumCarouselSection: View {
     let title: String
     let albums: [BrowsableAlbum]
     let coverRevision: UUID
+    var sourceType: PHAssetCollectionType = .album
+    @StateObject private var manager = AlbumManagementController()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             NavigationLink {
-                AlbumCategoryList(library: library, title: title, albums: albums, coverRevision: coverRevision)
+                AlbumCategoryList(library: library, title: title, albums: albums, coverRevision: coverRevision, sourceType: sourceType)
             } label: {
                 HStack(spacing: 8) {
                     Text(title).font(.title2.bold())
@@ -637,6 +804,7 @@ private struct AlbumCarouselSection: View {
                                     .clipShape(RoundedRectangle(cornerRadius: 22))
                             }
                             .buttonStyle(.plain)
+                            .contextMenu { AlbumContextActions(album: album, manager: manager) }
                             .accessibilityLabel(album.title)
                             .accessibilityHint("Open album photos and videos")
                         }
@@ -647,6 +815,7 @@ private struct AlbumCarouselSection: View {
                 .scrollTargetBehavior(.viewAligned)
             }
         }
+        .modifier(AlbumManagementDialogs(library: library, manager: manager))
     }
 }
 
@@ -655,10 +824,14 @@ private struct AlbumCategoryList: View {
     let title: String
     let albums: [BrowsableAlbum]
     let coverRevision: UUID
+    var sourceType: PHAssetCollectionType = .album
+    @StateObject private var manager = AlbumManagementController()
+    @State private var refreshedAlbums: [BrowsableAlbum]?
+    private var displayedAlbums: [BrowsableAlbum] { refreshedAlbums ?? albums }
 
     var body: some View {
         List {
-            ForEach(albums) { album in
+            ForEach(displayedAlbums) { album in
                 NavigationLink {
                     AlbumContentsPage(library: library, album: album)
                 } label: {
@@ -669,13 +842,21 @@ private struct AlbumCategoryList: View {
                         Text(album.title).font(.body).padding(.vertical, 8)
                     }
                 }
+                .contextMenu { AlbumContextActions(album: album, manager: manager) }
             }
         }
         .overlay {
-            if albums.isEmpty {
+            if displayedAlbums.isEmpty {
                 ContentUnavailableView("No Albums", systemImage: "rectangle.stack")
             }
         }
+        .modifier(AlbumManagementDialogs(library: library, manager: manager))
+        .task(id: "\(library.albumRevision)-\(library.libraryChangeRevision)") {
+            let fetched = await Task.detached(priority: .userInitiated) { AlbumGroups.fetch() }.value
+            guard !Task.isCancelled else { return }
+            refreshedAlbums = sourceType == .album ? fetched.user : fetched.system.filter { $0.collection.assetCollectionSubtype != .smartAlbumFavorites }
+        }
+        .toolbar(.visible, for: .navigationBar)
         .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
         .scrollContentBackground(.hidden)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
@@ -724,11 +905,6 @@ private struct AlbumCoverImage: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
             .clipped()
-            .overlay {
-                if asset.mediaSubtypes.contains(.photoLive) {
-                    LivePhotoPlaybackSurface(asset: asset, target: target, fillsBounds: true)
-                }
-            }
             .onAppear { loader.load(asset: asset, target: target) }
             .onChange(of: target) { _, size in loader.load(asset: asset, target: size) }
             .onDisappear { loader.cancel() }
@@ -772,8 +948,8 @@ private struct AlbumContentsPage: View {
             if selecting {
                 VStack(spacing: 6) {
                     Text("\(chosen.count) selected").font(.caption).foregroundStyle(.secondary)
-                    LibraryMediaActionBar(library: library, assets: chosen, busyChanged: { busy = $0 }, deleted: removeItemsFromGrid,
-                        albumsChanged: { Task { await reconcileMembership() } })
+                    LibraryMediaActionBar(library: library, assets: chosen, sourceAlbum: album.collection, busyChanged: { busy = $0 }, deleted: removeItemsFromGrid,
+                        albumsChanged: { Task { await reconcileMembership() } }, removedFromAlbum: removeItemsFromGrid)
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, 10)
                 .background(Color(red: 0.035, green: 0.055, blue: 0.09))
@@ -787,6 +963,7 @@ private struct AlbumContentsPage: View {
         }
         .navigationBarBackButtonHidden(busy)
         .onChange(of: library.deletionRevision) { old, _ in removeItemsFromGrid(library.deletedIDs(since: old)) }
+        .toolbar(.visible, for: .navigationBar)
         .navigationTitle(album.title).navigationBarTitleDisplayMode(.inline)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .refreshable {
@@ -795,7 +972,7 @@ private struct AlbumContentsPage: View {
             await loadMore()
         }
         .sheet(item: $selected, onDismiss: { Task { await reconcileMembership() } }) { selection in
-            AlbumPhotoPreview(library: library, asset: selection.asset)
+            AlbumPhotoPreview(library: library, asset: selection.asset, sourceAlbum: album.collection, sourceRemoved: removeItemsFromGrid)
         }
     }
 
@@ -869,6 +1046,8 @@ private struct AlbumContentsPage: View {
 private struct AlbumPhotoPreview: View {
     @ObservedObject var library: PhotoLibrary
     let asset: PHAsset
+    var sourceAlbum: PHAssetCollection?
+    var sourceRemoved: (Set<String>) -> Void = { _ in }
     @Environment(\.dismiss) private var dismiss
     @State private var info = false
     @State private var playing = false
@@ -893,8 +1072,9 @@ private struct AlbumPhotoPreview: View {
                     }
                     .disabled(updating || busy)
                     .accessibilityLabel(library.isFavorite(asset) ? "Remove from Favorites" : "Add to Favorites")
-                    LibraryMediaActionBar(library: library, assets: [asset], manageMemberships: true,
-                        busyChanged: { busy = $0 }, deleted: { _ in dismiss() })
+                    LibraryMediaActionBar(library: library, assets: [asset], manageMemberships: true, sourceAlbum: sourceAlbum,
+                        busyChanged: { busy = $0 }, deleted: { _ in dismiss() },
+                        removedFromAlbum: { ids in sourceRemoved(ids); dismiss() })
                         .disabled(updating)
                 }
             }
@@ -1099,6 +1279,7 @@ private final class PhotoLibrary: ObservableObject {
     @Published private(set) var dayScope = OnThisDayScope()
     @Published private(set) var libraryChangeRevision = 0
     @Published private(set) var deletionRevision = 0
+    @Published private(set) var albumRevision = 0
     private var deletedIDRevisions: [String: Int] = [:]
     private var changeRelay: PhotoLibraryChangeRelay?
     private var dayReviews: [String: Set<String>] = [:]
@@ -1458,7 +1639,7 @@ private final class PhotoLibrary: ObservableObject {
         return albums.sorted { ($0.localizedTitle ?? "") < ($1.localizedTitle ?? "") }
     }
 
-    private func normalizedAlbumName(_ name: String) -> String {
+    private nonisolated func normalizedAlbumName(_ name: String) -> String {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
             .precomposedStringWithCanonicalMapping
             .folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
@@ -1486,6 +1667,7 @@ private final class PhotoLibrary: ObservableObject {
         } else { lastAction = nil }
         await rememberAlbum(album.localIdentifier)
         reviewRevision += 1
+        if !missing.isEmpty { albumRevision += 1 }
         return missing.count
     }
 
@@ -1522,6 +1704,56 @@ private final class PhotoLibrary: ObservableObject {
             await rememberAlbum(createdID)
         }
         reviewRevision += 1
+        albumRevision += 1
+    }
+
+    func renameAlbum(_ album: PHAssetCollection, to name: String) async throws {
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else {
+            throw NSError(domain: "PhotoCleaner", code: 7, userInfo: [NSLocalizedDescriptionKey: "Enter an album name."])
+        }
+        let id = album.localIdentifier
+        let normalized = normalizedAlbumName(title)
+        let current = try await Task.detached(priority: .userInitiated) { [self] () throws -> PHAssetCollection in
+            guard let current = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject,
+                  current.assetCollectionType == .album, current.canPerform(.rename) else {
+                throw NSError(domain: "PhotoCleaner", code: 32, userInfo: [NSLocalizedDescriptionKey: "This album is unavailable or can’t be renamed."])
+            }
+            let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+            var duplicate = false
+            albums.enumerateObjects { album, _, stop in
+                if album.localIdentifier != id && self.normalizedAlbumName(album.localizedTitle ?? "") == normalized {
+                    duplicate = true; stop.pointee = true
+                }
+            }
+            guard !duplicate else {
+                throw NSError(domain: "PhotoCleaner", code: 8, userInfo: [NSLocalizedDescriptionKey: "An album named “\(title)” already exists. Choose a different name."])
+            }
+            return current
+        }.value
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetCollectionChangeRequest(for: current)?.title = title
+        }
+        if sessionAlbumID == id { await refreshRecentAlbum() }
+        lastAction = nil
+        albumRevision += 1; reviewRevision += 1
+    }
+
+    func deleteAlbum(_ album: PHAssetCollection) async throws {
+        let id = album.localIdentifier
+        let current = try await Task.detached(priority: .userInitiated) { () throws -> PHAssetCollection in
+            guard let current = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject,
+                  current.assetCollectionType == .album, current.canPerform(.delete) else {
+                throw NSError(domain: "PhotoCleaner", code: 33, userInfo: [NSLocalizedDescriptionKey: "This album is unavailable or can’t be deleted."])
+            }
+            return current
+        }.value
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetCollectionChangeRequest.deleteAssetCollections([current] as NSArray)
+        }
+        if sessionAlbumID == id { sessionAlbumID = nil; recentAlbum = nil }
+        lastAction = nil
+        albumRevision += 1; reviewRevision += 1
     }
 
     func remove(_ asset: PHAsset, from album: PHAssetCollection) async throws {
@@ -1529,21 +1761,32 @@ private final class PhotoLibrary: ObservableObject {
     }
 
     func remove(_ assets: [PHAsset], from album: PHAssetCollection) async throws -> Int {
-        guard album.canPerform(.removeContent) else {
-            throw NSError(domain: "PhotoCleaner", code: 9, userInfo: [NSLocalizedDescriptionKey: "This album is read-only. Its items were not changed."])
-        }
-        let existing = PHAsset.fetchAssets(in: album, options: nil)
-        var ids: Set<String> = []
-        existing.enumerateObjects { asset, _, _ in ids.insert(asset.localIdentifier) }
-        let present = assets.filter { ids.remove($0.localIdentifier) != nil }
-        if !present.isEmpty {
+        let id = album.localIdentifier
+        let selectedIDs = Array(Set(assets.map(\.localIdentifier)))
+        let resolved = try await Task.detached(priority: .userInitiated) { () throws -> (PHAssetCollection, [PHAsset]) in
+            guard let current = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject,
+                  current.assetCollectionType == .album, current.canPerform(.removeContent) else {
+                throw NSError(domain: "PhotoCleaner", code: 9, userInfo: [NSLocalizedDescriptionKey: "This album is unavailable or read-only. Its items were not changed."])
+            }
+            let members = PHAsset.fetchAssets(in: current, options: nil)
+            var present: [PHAsset] = []
+            for start in stride(from: 0, to: selectedIDs.count, by: 128) {
+                let selected = PHAsset.fetchAssets(withLocalIdentifiers: Array(selectedIDs[start..<min(start + 128, selectedIDs.count)]), options: nil)
+                selected.enumerateObjects { asset, _, _ in
+                    if members.index(of: asset) != NSNotFound { present.append(asset) }
+                }
+            }
+            return (current, present)
+        }.value
+        if !resolved.1.isEmpty {
             try await PHPhotoLibrary.shared().performChanges {
-                PHAssetCollectionChangeRequest(for: album)?.removeAssets(present as NSArray)
+                PHAssetCollectionChangeRequest(for: resolved.0)?.removeAssets(resolved.1 as NSArray)
             }
         }
         lastAction = nil
         reviewRevision += 1
-        return present.count
+        if !resolved.1.isEmpty { albumRevision += 1 }
+        return resolved.1.count
     }
 
     func undoPreviousAction() async throws -> Bool {
@@ -1754,6 +1997,7 @@ struct ContentView: View {
     @State private var wasBackgrounded = false
     @State private var dayChangeRevision = 0
     @State private var showingSwipeModes = false
+    @State private var showingSettings = false
 
     private var progress: CGFloat { min(abs(offset.width) / 180, 1) }
     private var removing: Bool { offset.width < 0 }
@@ -1803,7 +2047,7 @@ struct ContentView: View {
             do {
                 try await Task.sleep(for: .milliseconds(750))
                 while isDismissing || isSavingAlbum || isUpdatingFavorite || isUndoing || cardPinching || offset != .zero ||
-                      albumTarget != nil || mainInfoTarget != nil || playing != nil || showingSwipeModes || swipeSharing.isPreparing || swipeSharing.payload != nil {
+                      albumTarget != nil || mainInfoTarget != nil || playing != nil || showingSwipeModes || showingSettings || swipeSharing.isPreparing || swipeSharing.payload != nil {
                     try await Task.sleep(for: .milliseconds(200))
                 }
             } catch { return }
@@ -1815,7 +2059,6 @@ struct ContentView: View {
                 switchSection(.all)
                 if library.swipeMode.updatesForLibraryChanges { dayChangeRevision += 1 }
             }
-            else if tab == .settings { library.prepareCollection(.all) }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
@@ -1826,9 +2069,20 @@ struct ContentView: View {
                 library.refresh(synchronizeEdits: true)
             }
         }
-        .background(ShakeUndoReceiver(enabled: appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && mainInfoTarget == nil && playing == nil && !showingSwipeModes && !swipeSharing.isPreparing && swipeSharing.payload == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
+        .background(ShakeUndoReceiver(enabled: appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && mainInfoTarget == nil && playing == nil && !showingSwipeModes && !showingSettings && !swipeSharing.isPreparing && swipeSharing.payload == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
             undoPreviousAction()
         })
+        .sheet(isPresented: $showingSettings) {
+            NavigationStack {
+                settingsContent
+                    .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
+                    .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
+                    .toolbar(.visible, for: .navigationBar)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showingSettings = false } } }
+            }
+            .presentationDetents([.large])
+            .preferredColorScheme(.dark)
+        }
     }
 
     private var mainContent: some View {
@@ -1908,7 +2162,7 @@ struct ContentView: View {
 
     private var canChooseSwipeMode: Bool {
         library.hasAccess && library.hasLoadedSnapshot && !isDismissing && !isSavingAlbum &&
-        !isUpdatingFavorite && !isUndoing && !cardPinching && !swipeSharing.isPreparing && swipeSharing.payload == nil && offset == .zero
+        !isUpdatingFavorite && !isUndoing && !cardPinching && !showingSettings && !swipeSharing.isPreparing && swipeSharing.payload == nil && offset == .zero
     }
 
     private var header: some View {
@@ -1933,7 +2187,7 @@ struct ContentView: View {
                 }
                 .font(.subheadline.weight(.medium))
                 .padding(.horizontal, 12).frame(minHeight: 44)
-                .modifier(FloatingTabGlass())
+                .modifier(FloatingTabGlass(interactive: true))
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain).disabled(!canChooseSwipeMode)
@@ -1945,21 +2199,9 @@ struct ContentView: View {
     }
 
     private var collectionMenu: some View {
-        Menu {
-            Button("Swipe Modes", systemImage: "slider.horizontal.3") { showingSwipeModes = true }
-                .disabled(!canChooseSwipeMode)
-            Divider()
-            Button("Undo Last Action", systemImage: "arrow.uturn.backward") { undoPreviousAction() }
-                .disabled(!library.canUndo || isUndoing || isDismissing || isUpdatingFavorite || isSavingAlbum)
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 20, weight: .semibold))
-                .frame(width: 44, height: 44)
-                .background(.white.opacity(0.06), in: Circle())
-                .contentShape(Circle())
-        }
-        .disabled(isDismissing)
-        .accessibilityLabel("Swipe options")
+        AppOptionsMenu(openSettings: { showingSettings = true }, undo: { undoPreviousAction() },
+            canUndo: library.canUndo && !isUndoing && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !swipeSharing.isPreparing)
+            .disabled(isDismissing || isSavingAlbum)
     }
 
     private var limitedAccessNotice: some View {
@@ -2069,7 +2311,7 @@ struct ContentView: View {
         let front = depth == 0
         let scale: CGFloat = front ? 1 : 1 - CGFloat(depth) * 0.035 + progress * 0.035
         let lift: CGFloat = front ? 0 : CGFloat(depth) * 10 - progress * 10
-        return MediaCard(asset: asset, size: size, zoom: front ? cardZoom : PhotoZoom(), favorite: library.isFavorite(asset), livePlaybackEnabled: front && !cardPinching && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && albumTarget == nil && mainInfoTarget == nil && playing == nil && !swipeSharing.isPreparing && swipeSharing.payload == nil) { playing = MediaSelection(asset: asset) }
+        return MediaCard(asset: asset, size: size, zoom: front ? cardZoom : PhotoZoom(), favorite: library.isFavorite(asset), livePlaybackEnabled: front && !cardPinching && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && !showingSettings && albumTarget == nil && mainInfoTarget == nil && playing == nil && !swipeSharing.isPreparing && swipeSharing.payload == nil) { playing = MediaSelection(asset: asset) }
             .overlay(alignment: removing ? .topTrailing : .topLeading) {
                 if front && abs(offset.width) >= abs(offset.height) {
                     decisionBadge.opacity(Double(progress)).padding(20).allowsHitTesting(false)
@@ -2145,7 +2387,7 @@ struct ContentView: View {
             .contentShape(RoundedRectangle(cornerRadius: 28))
             .highPriorityGesture(swipeGesture(for: asset, size: size))
             .overlay {
-                PinchMotionSurface(active: front && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && albumTarget == nil && mainInfoTarget == nil && playing == nil && !swipeSharing.isPreparing && swipeSharing.payload == nil) { motion in
+                PinchMotionSurface(active: front && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && !showingSettings && albumTarget == nil && mainInfoTarget == nil && playing == nil && !swipeSharing.isPreparing && swipeSharing.payload == nil) { motion in
                     if motion.ended { cardPinching = false }
                     else {
                         cardPinching = true
@@ -2301,6 +2543,7 @@ struct ContentView: View {
         .padding(.horizontal, 16)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .onAppear { library.prepareCollection(destination) }
         .onDisappear { library.prepareCollection(.all) }
     }
@@ -2312,26 +2555,13 @@ struct ContentView: View {
             mainContent
                 .tabItem { Label("Swipe", systemImage: "hand.draw.fill") }
                 .tag(AppTab.swipe)
-            CollectionAlbumsPage(library: library, isActive: appTab == .collection) { destination in
+            CollectionAlbumsPage(library: library, isActive: appTab == .collection, openSettings: { showingSettings = true }) { destination in
                 utilityCollection(for: destination)
             }
-                .tabItem { Label("Collection", systemImage: "rectangle.stack") }
+                .tabItem { Label("Collection", systemImage: "rectangle.stack.fill") }
                 .tag(AppTab.collection)
-            settingsPage
-                .tabItem { Label("Settings", systemImage: "gearshape") }
-                .tag(AppTab.settings)
         }
         .tint(.mint)
-    }
-
-    private var settingsPage: some View {
-        VStack(spacing: 12) {
-            TabPageTitle(title: "Settings")
-                .padding(.horizontal, 24).padding(.top, 12)
-            settingsContent
-        }
-        .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
-        .foregroundStyle(.white)
     }
 
     private var settingsContent: some View {
@@ -4736,11 +4966,13 @@ struct TabPageTitle: View {
 }
 
 private struct FloatingTabGlass: ViewModifier {
+    var interactive = false
     @ViewBuilder
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            content.glassEffect(.regular, in: Capsule())
+            if interactive { content.glassEffect(.regular.interactive(), in: Capsule()) }
+            else { content.glassEffect(.regular, in: Capsule()) }
         } else { fallback(content) }
         #else
         fallback(content)

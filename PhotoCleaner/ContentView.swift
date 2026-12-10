@@ -901,7 +901,8 @@ private final class PhotoLibrary: ObservableObject {
     private var addedAlbumForReview: [String: String] = [:]
     var canUndo: Bool { lastAction != nil }
 
-    private let recentAlbumKey = "PhotoCleaner.recentAlbum.v1"
+    // Deliberately session-only: a fresh process must ask for an album again.
+    private var sessionAlbumID: String?
     private let storageKey = "PhotoCleaner.decisions.v1"
     private let datesKey = "PhotoCleaner.decisionDates.v1"
 
@@ -988,8 +989,8 @@ private final class PhotoLibrary: ObservableObject {
                 dayReviews = stored.2
                 preferencesLoaded = true
             }
-            // Resolve the saved destination before rendering any swipe cards so
-            // the upward-drag hint never advertises a picker for a valid album.
+            // Revalidate this session's destination before publishing cards.
+            // A fresh launch has no destination and correctly opens the chooser.
             await refreshRecentAlbum()
             guard !Task.isCancelled, generation == refreshGeneration else { return }
             await worker.reset(generation: generation, mode: mode, scope: scope)
@@ -1328,19 +1329,18 @@ private final class PhotoLibrary: ObservableObject {
     }
 
     func refreshRecentAlbum() async {
-        guard hasAccess else { recentAlbum = nil; return }
-        let key = recentAlbumKey
-        let resolved = await Task.detached(priority: .userInitiated) { () -> (String?, PHAssetCollection?) in
-            let id = UserDefaults.standard.string(forKey: key)
-            let album = id.flatMap { PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [$0], options: nil).firstObject }
-            return (id, album?.canPerform(.addContent) == true ? album : nil)
+        guard hasAccess, let id = sessionAlbumID else { recentAlbum = nil; return }
+        let album = await Task.detached(priority: .userInitiated) {
+            let fetched = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject
+            return fetched?.canPerform(.addContent) == true ? fetched : nil
         }.value
-        guard hasAccess, UserDefaults.standard.string(forKey: key) == resolved.0 else { return }
-        recentAlbum = resolved.1
+        guard hasAccess, sessionAlbumID == id else { return }
+        recentAlbum = album
+        if album == nil { sessionAlbumID = nil }
     }
 
     private func rememberAlbum(_ id: String) async {
-        UserDefaults.standard.set(id, forKey: recentAlbumKey)
+        sessionAlbumID = id
         await refreshRecentAlbum()
     }
 
@@ -1640,7 +1640,9 @@ struct ContentView: View {
             .pickerStyle(.segmented)
             .disabled(!library.hasLoadedSnapshot || isDismissing || isSavingAlbum || isUpdatingFavorite || isUndoing || cardPinching || offset != .zero)
             if library.swipeMode == .onThisDay {
-                Text("\(library.dayScope.displayDate) · Every year")
+                let captureDate = library.pending.first?.creationDate
+                let year = captureDate.map { library.dayScope.calendar.component(.year, from: $0) } ?? library.dayScope.year
+                Text("\(library.dayScope.displayDate) · \(String(year))")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

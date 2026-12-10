@@ -192,7 +192,7 @@ private final class DuplicateScanModel: ObservableObject {
                 self.groups = result.groups
                 self.checked = result.checked; self.total = result.checked; self.skipped = result.skipped
                 self.running = false
-                self.status = result.groups.isEmpty ? "No exact copies found among the photos checked." : "Scan complete. Nothing has been deleted."
+                self.status = result.groups.isEmpty ? "No exact copies found among the photos checked." : "Scan complete."
                 self.task = nil
             } catch {
                 guard let self, self.scanID == id else { return }
@@ -212,11 +212,102 @@ private final class DuplicateScanModel: ObservableObject {
     }
 }
 
+/// Shared gallery actions. Selection routes always add only; a single-photo
+/// route may also manage existing album memberships through the same picker.
+private struct LibraryMediaActionBar: View {
+    @ObservedObject var library: PhotoLibrary
+    let assets: [PHAsset]
+    var manageMemberships = false
+    var busyChanged: (Bool) -> Void = { _ in }
+    var deleted: (Set<String>) -> Void = { _ in }
+    var albumsChanged: () -> Void = {}
+    @StateObject private var sharing = MediaSharePreparation()
+    @State private var album: AlbumSelection?
+    @State private var deletion: DeletionRequest?
+    @State private var deleting = false
+    @State private var error: String?
+
+    private var busy: Bool { deleting || sharing.isPreparing || album != nil || deletion != nil || sharing.payload != nil }
+    var body: some View {
+        HStack(spacing: 14) {
+            Button { sharing.prepare(assets) } label: {
+                Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
+            }.accessibilityLabel("Share").disabled(assets.isEmpty || busy)
+            Button { album = AlbumSelection(assets: assets) } label: {
+                Image(systemName: "rectangle.stack").frame(width: 44, height: 44)
+            }.accessibilityLabel("Albums").disabled(assets.isEmpty || busy)
+            Button(role: .destructive) { deletion = DeletionRequest(assets: assets) } label: {
+                Image(systemName: "trash").foregroundStyle(.red).frame(width: 44, height: 44)
+            }.accessibilityLabel("Delete from Apple Photos").disabled(assets.isEmpty || busy)
+        }
+        .font(.title3).buttonStyle(.plain).padding(6).modifier(FloatingTabGlass())
+        .overlay {
+            if deleting || sharing.isPreparing { ProgressView().padding(8).background(.regularMaterial, in: Circle()) }
+        }
+        .sheet(item: $album, onDismiss: albumsChanged) { AlbumPicker(library: library, assets: $0.assets, manageMemberships: manageMemberships) }
+        .sheet(item: $sharing.payload, onDismiss: { sharing.cleanUp() }) { payload in
+            SystemMediaShare(urls: payload.urls) { sharing.payload = nil }
+        }
+        .confirmationDialog("Delete from Apple Photos?", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), titleVisibility: .visible) {
+            if let request = deletion {
+                Button(request.assets.count == 1 ? "Delete Item" : "Delete \(request.assets.count) Items", role: .destructive) { remove(request.assets) }
+            }
+            Button("Cancel", role: .cancel) { deletion = nil }
+        } message: {
+            Text("These items will move to Recently Deleted in Apple Photos and be removed from their albums. Favorites must be unfavorited first.")
+        }
+        .alert("Couldn’t Complete Action", isPresented: Binding(get: { error != nil || sharing.error != nil }, set: { if !$0 { error = nil; sharing.error = nil } })) {
+            Button("OK", role: .cancel) { error = nil; sharing.error = nil }
+        } message: { Text(error ?? sharing.error ?? "") }
+        .onChange(of: busy) { _, value in busyChanged(value) }
+    }
+
+    private func remove(_ items: [PHAsset]) {
+        deletion = nil
+        deleting = true
+        busyChanged(true)
+        Task { @MainActor in
+            do {
+                let ids = try await library.deleteFromLibrary(items)
+                deleting = false
+                busyChanged(false)
+                deleted(ids)
+            } catch {
+                deleting = false
+                busyChanged(false)
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct MediaSelectionBadge: ViewModifier {
+    let selecting: Bool
+    let checked: Bool
+    func body(content: Content) -> some View {
+        content
+            .overlay { if checked { RoundedRectangle(cornerRadius: 10).strokeBorder(.mint, lineWidth: 3) } }
+            .overlay(alignment: .bottomTrailing) {
+                if selecting {
+                    Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                        .font(.title2).foregroundStyle(checked ? Color.mint : Color.white)
+                        .padding(6).background(.black.opacity(0.5), in: Circle()).padding(5)
+                        .allowsHitTesting(false)
+                }
+            }
+            .accessibilityValue(selecting ? (checked ? "Selected" : "Not selected") : "")
+    }
+}
+
 private struct DuplicatePhotosPage: View {
     @ObservedObject var library: PhotoLibrary
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var scan = DuplicateScanModel()
     @State private var selected: MediaSelection?
+    @State private var selecting = false
+    @State private var checked: Set<String> = []
+    @State private var busy = false
+    private var chosen: [PHAsset] { scan.groups.flatMap(\.assets).filter { checked.contains($0.localIdentifier) } }
 
     var body: some View {
         ScrollView {
@@ -231,7 +322,7 @@ private struct DuplicatePhotosPage: View {
                     Button("Stop Scan", role: .cancel) { scan.cancel() }
                 } else {
                     Button(scan.status.isEmpty ? "Scan for Exact Copies" : "Scan Again") { scan.start() }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.borderedProminent).disabled(selecting || busy)
                 }
                 if !scan.status.isEmpty { Text(scan.status).font(.subheadline) }
                 if scan.skipped > 0 {
@@ -243,12 +334,17 @@ private struct DuplicatePhotosPage: View {
                         Text("\(group.assets.count) exact copies").font(.headline)
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                             ForEach(group.assets, id: \.localIdentifier) { asset in
-                                Button { selected = MediaSelection(asset: asset) } label: {
-                                    DuplicatePhotoThumbnail(asset: asset, favorite: library.isFavorite(asset))
+                                Button {
+                                    if selecting {
+                                        if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
+                                    } else { selected = MediaSelection(asset: asset) }
+                                } label: {
+                                    DuplicatePhotoThumbnail(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy)
+                                        .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.plain).disabled(busy)
                                 .accessibilityLabel("Duplicate photo")
-                                .accessibilityValue(library.isFavorite(asset) ? "Favorite" : "")
+                                .accessibilityValue((selecting ? (checked.contains(asset.localIdentifier) ? "Selected" : "Not selected") : "") + (library.isFavorite(asset) ? ", Favorite" : ""))
                             }
                         }
                     }
@@ -256,6 +352,24 @@ private struct DuplicatePhotosPage: View {
             }
             .padding(20)
         }
+        .safeAreaInset(edge: .bottom) {
+            if selecting {
+                VStack(spacing: 6) {
+                    Text("\(chosen.count) selected").font(.caption).foregroundStyle(.secondary)
+                    LibraryMediaActionBar(library: library, assets: chosen, busyChanged: { busy = $0 }, deleted: removeDeleted)
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 10)
+                .background(Color(red: 0.035, green: 0.055, blue: 0.09))
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(selecting ? "Cancel" : "Select") { selecting.toggle(); checked.removeAll() }
+                    .disabled(busy || scan.running || (!selecting && scan.groups.isEmpty))
+            }
+        }
+        .navigationBarBackButtonHidden(busy)
+        .onChange(of: library.deletionRevision) { old, _ in removeDeleted(library.deletedIDs(since: old)) }
         .navigationTitle("Duplicate Photos").navigationBarTitleDisplayMode(.inline)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .sheet(item: $selected) { AlbumPhotoPreview(library: library, asset: $0.asset) }
@@ -264,16 +378,27 @@ private struct DuplicatePhotosPage: View {
             if phase != .active { scan.cancel() }
         }
     }
+    private func removeDeleted(_ ids: Set<String>) {
+        scan.groups = scan.groups.compactMap { group in
+            let remaining = group.assets.filter { !ids.contains($0.localIdentifier) }
+            return remaining.count > 1 ? DuplicatePhotoGroup(id: group.id, assets: remaining) : nil
+        }
+        checked.formIntersection(Set(scan.groups.flatMap(\.assets).map(\.localIdentifier)))
+        if !scan.running && !scan.status.isEmpty {
+            scan.status = scan.groups.isEmpty ? "No duplicate groups remain in these results." : "Scan complete."
+        }
+    }
 }
 
 private struct DuplicatePhotoThumbnail: View {
     let asset: PHAsset
     let favorite: Bool
+    var livePlaybackEnabled = true
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         GeometryReader { geometry in
-            AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale))
+            AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale), livePlaybackEnabled: livePlaybackEnabled)
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .background(.white.opacity(0.05))
                 .overlay(alignment: .bottomLeading) {
@@ -335,6 +460,11 @@ private actor AlbumContentsPager {
         cursor = end
         return (assets, cursor < result.count)
     }
+    func currentMembers(_ assets: [PHAsset], in album: PHAssetCollection) -> Set<String> {
+        let current = PHAsset.fetchAssets(in: album, options: nil)
+        return Set(assets.filter { current.index(of: $0) != NSNotFound }.map(\.localIdentifier))
+    }
+
 }
 
 private struct CollectionAlbumsPage<ReviewContent: View>: View {
@@ -615,41 +745,17 @@ private struct AlbumContentsPage: View {
     @State private var loading = false
     @State private var hasMore = true
     @State private var selected: MediaSelection?
+    @State private var selecting = false
+    @State private var checked: Set<String> = []
+    @State private var busy = false
+    @State private var excludedFromPager: Set<String> = []
+    private var chosen: [PHAsset] { assets.filter { checked.contains($0.localIdentifier) } }
 
     var body: some View {
         ScrollView {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
                 ForEach(assets, id: \.localIdentifier) { asset in
-                    Button { selected = MediaSelection(asset: asset) } label: {
-                        GeometryReader { geometry in
-                            AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale))
-                                .frame(width: geometry.size.width, height: geometry.size.height)
-                                .background(.white.opacity(0.05))
-                                .overlay(alignment: .bottomLeading) {
-                                    if library.isFavorite(asset) {
-                                        Image(systemName: "heart.fill").font(.caption.weight(.semibold))
-                                            .foregroundStyle(.white).padding(6)
-                                            .background(.black.opacity(0.45), in: Circle()).padding(5)
-                                    }
-                                }
-                                .overlay(alignment: .bottomTrailing) {
-                                    if asset.mediaType == .video {
-                                        Image(systemName: "play.fill").font(.caption.weight(.semibold))
-                                            .foregroundStyle(.white).padding(8).shadow(radius: 3)
-                                    }
-                                }
-                                .clipped()
-                        }
-                        .aspectRatio(1, contentMode: .fit)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(asset.mediaType == .video ? "Video" : "Photo")
-                    .accessibilityValue(library.isFavorite(asset) ? "Favorite" : "")
-                    .onAppear {
-                        if asset.localIdentifier == assets.last?.localIdentifier {
-                            Task { await loadMore() }
-                        }
-                    }
+                    albumCell(asset)
                 }
             }
             .padding(.horizontal, 4)
@@ -662,26 +768,101 @@ private struct AlbumContentsPage: View {
                     .padding(.top, 48)
             }
         }
+        .safeAreaInset(edge: .bottom) {
+            if selecting {
+                VStack(spacing: 6) {
+                    Text("\(chosen.count) selected").font(.caption).foregroundStyle(.secondary)
+                    LibraryMediaActionBar(library: library, assets: chosen, busyChanged: { busy = $0 }, deleted: removeItemsFromGrid,
+                        albumsChanged: { Task { await reconcileMembership() } })
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 10)
+                .background(Color(red: 0.035, green: 0.055, blue: 0.09))
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(selecting ? "Cancel" : "Select") { selecting.toggle(); checked.removeAll() }
+                    .disabled(busy || (!selecting && assets.isEmpty))
+            }
+        }
+        .navigationBarBackButtonHidden(busy)
+        .onChange(of: library.deletionRevision) { old, _ in removeItemsFromGrid(library.deletedIDs(since: old)) }
         .navigationTitle(album.title).navigationBarTitleDisplayMode(.inline)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .refreshable {
             guard !loading else { return }
-            pager = AlbumContentsPager(); assets = []; hasMore = true
+            pager = AlbumContentsPager(); assets = []; hasMore = true; checked = []; excludedFromPager = []
             await loadMore()
         }
-        .sheet(item: $selected) { selection in
+        .sheet(item: $selected, onDismiss: { Task { await reconcileMembership() } }) { selection in
             AlbumPhotoPreview(library: library, asset: selection.asset)
         }
+    }
+
+    private func albumCell(_ asset: PHAsset) -> some View {
+        Button {
+            if selecting {
+                if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
+            } else { selected = MediaSelection(asset: asset) }
+        } label: {
+            GeometryReader { geometry in
+                AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale), livePlaybackEnabled: !selecting && !busy && selected == nil)
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .background(.white.opacity(0.05))
+                    .overlay(alignment: .bottomLeading) {
+                        if library.isFavorite(asset) {
+                            Image(systemName: "heart.fill").font(.caption.weight(.semibold))
+                                .foregroundStyle(.white).padding(6)
+                                .background(.black.opacity(0.45), in: Circle()).padding(5)
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if asset.mediaType == .video && !selecting {
+                            Image(systemName: "play.fill").font(.caption.weight(.semibold))
+                                .foregroundStyle(.white).padding(8).shadow(radius: 3)
+                        }
+                    }
+                    .clipped()
+            }
+            .aspectRatio(1, contentMode: .fit)
+            .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
+        }
+        .buttonStyle(.plain).disabled(busy)
+        .accessibilityLabel(asset.mediaType == .video ? "Video" : "Photo")
+        .accessibilityValue((selecting ? (checked.contains(asset.localIdentifier) ? "Selected" : "Not selected") : "") + (library.isFavorite(asset) ? ", Favorite" : ""))
+        .onAppear {
+            if asset.localIdentifier == assets.last?.localIdentifier {
+                Task { await loadMore() }
+            }
+        }
+    }
+
+    private func removeItemsFromGrid(_ ids: Set<String>) {
+        excludedFromPager.formUnion(ids)
+        assets.removeAll { ids.contains($0.localIdentifier) }
+        checked.subtract(ids)
+    }
+
+    @MainActor private func reconcileMembership() async {
+        let snapshot = assets
+        let members = await pager.currentMembers(snapshot, in: album.collection)
+        let missing = Set(snapshot.map(\.localIdentifier)).subtracting(members)
+        removeItemsFromGrid(missing)
     }
 
     @MainActor private func loadMore() async {
         guard !loading, hasMore else { return }
         loading = true
         defer { loading = false }
-        let page = await pager.next(in: album.collection)
-        let known = Set(assets.map(\.localIdentifier))
-        assets.append(contentsOf: page.assets.filter { !known.contains($0.localIdentifier) })
-        hasMore = page.hasMore
+        while hasMore {
+            let page = await pager.next(in: album.collection)
+            let known = Set(assets.map(\.localIdentifier))
+            let available = page.assets.filter { !known.contains($0.localIdentifier) && !excludedFromPager.contains($0.localIdentifier) }
+            assets.append(contentsOf: available)
+            hasMore = page.hasMore
+            if !available.isEmpty { break }
+            await Task.yield()
+        }
     }
 }
 
@@ -692,27 +873,34 @@ private struct AlbumPhotoPreview: View {
     @State private var info = false
     @State private var playing = false
     @State private var updating = false
+    @State private var busy = false
     @State private var error: String?
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                PhotoDateHeader(library: library, asset: asset) { info = true }
+                PhotoDateHeader(library: library, asset: asset) { info = true }.disabled(busy)
                 GeometryReader { geometry in
-                    MediaCard(asset: asset, size: geometry.size, favorite: library.isFavorite(asset), livePlaybackEnabled: !info && !playing && !updating) { playing = true }
+                    MediaCard(asset: asset, size: geometry.size, favorite: library.isFavorite(asset), livePlaybackEnabled: !info && !playing && !updating && !busy) { playing = true }
                         .onTapGesture(count: 2) { toggleFavorite() }
+                        .allowsHitTesting(!busy)
                 }
-                Button(action: toggleFavorite) {
-                    Image(systemName: library.isFavorite(asset) ? "heart.fill" : "heart")
-                        .font(.title2).foregroundStyle(library.isFavorite(asset) ? Color.pink : Color.primary)
-                        .frame(width: 48, height: 48)
+                HStack(spacing: 12) {
+                    Button(action: toggleFavorite) {
+                        Image(systemName: library.isFavorite(asset) ? "heart.fill" : "heart")
+                            .font(.title2).foregroundStyle(library.isFavorite(asset) ? Color.pink : Color.primary)
+                            .frame(width: 48, height: 48).modifier(FloatingTabGlass())
+                    }
+                    .disabled(updating || busy)
+                    .accessibilityLabel(library.isFavorite(asset) ? "Remove from Favorites" : "Add to Favorites")
+                    LibraryMediaActionBar(library: library, assets: [asset], manageMemberships: true,
+                        busyChanged: { busy = $0 }, deleted: { _ in dismiss() })
+                        .disabled(updating)
                 }
-                .disabled(updating)
-                .accessibilityLabel(library.isFavorite(asset) ? "Remove from Favorites" : "Add to Favorites")
             }
             .padding()
             .background(Color.black.ignoresSafeArea())
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(busy || updating) } }
         }
         .sheet(isPresented: $info) { PhotoInformation(library: library, asset: asset) }
         .fullScreenCover(isPresented: $playing) {
@@ -723,13 +911,14 @@ private struct AlbumPhotoPreview: View {
                 }
         }
         .presentationDetents([.large])
+        .interactiveDismissDisabled(busy || updating)
         .alert("Couldn’t Update Favorite", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK", role: .cancel) { error = nil }
         } message: { Text(error ?? "") }
     }
 
     private func toggleFavorite() {
-        guard !updating else { return }
+        guard !updating, !busy else { return }
         updating = true
         Task { @MainActor in
             defer { updating = false }
@@ -909,6 +1098,8 @@ private final class PhotoLibrary: ObservableObject {
     @Published private(set) var swipeMode: SwipeReviewMode = .all
     @Published private(set) var dayScope = OnThisDayScope()
     @Published private(set) var libraryChangeRevision = 0
+    @Published private(set) var deletionRevision = 0
+    private var deletedIDRevisions: [String: Int] = [:]
     private var changeRelay: PhotoLibraryChangeRelay?
     private var dayReviews: [String: Set<String>] = [:]
     private let dayReviewsKey = "PhotoCleaner.dayReviews.v1"
@@ -1166,28 +1357,51 @@ private final class PhotoLibrary: ObservableObject {
             throw NSError(domain: "PhotoCleaner", code: 4, userInfo: [NSLocalizedDescriptionKey: "Choose items from Kept or Recently Removed before deleting."])
         }
         let staged = items.filter { decisions[$0.localIdentifier] == section.rawValue }
-        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: staged.map(\.localIdentifier), options: nil)
-        var candidates: [PHAsset] = []
-        fetched.enumerateObjects { asset, _, _ in candidates.append(asset) }
-        guard !candidates.isEmpty else { return }
-        guard !candidates.contains(where: { isFavorite($0) }) else {
-            throw NSError(domain: "PhotoCleaner", code: 2, userInfo: [NSLocalizedDescriptionKey: "Favorites are protected. Remove the heart in Apple Photos before deleting these items. Nothing in this selection was deleted."])
+        _ = try await deleteFromLibrary(staged)
+    }
+
+    func deletedIDs(since revision: Int) -> Set<String> {
+        Set(deletedIDRevisions.compactMap { $0.value > revision ? $0.key : nil })
+    }
+
+    /// All gallery delete routes use the same fresh-asset and favorite checks.
+    @discardableResult
+    func deleteFromLibrary(_ items: [PHAsset]) async throws -> Set<String> {
+        let ids = Array(Set(items.map(\.localIdentifier)))
+        let candidates = await Task.detached(priority: .userInitiated) {
+            var loaded: [PHAsset] = []
+            for start in stride(from: 0, to: ids.count, by: 128) {
+                let result = PHAsset.fetchAssets(withLocalIdentifiers: Array(ids[start..<min(start + 128, ids.count)]), options: nil)
+                result.enumerateObjects { asset, _, _ in loaded.append(asset) }
+            }
+            return loaded
+        }.value
+        guard !ids.isEmpty else { return [] }
+        guard !candidates.contains(where: { $0.isFavorite || isFavorite($0) }) else {
+            throw NSError(domain: "PhotoCleaner", code: 2, userInfo: [NSLocalizedDescriptionKey: "Favorites are protected. Remove the favorite heart before deleting these items. Nothing in this selection was deleted."])
         }
-        try await PHPhotoLibrary.shared().performChanges {
-            PHAssetChangeRequest.deleteAssets(candidates as NSArray)
+        guard candidates.allSatisfy({ $0.canPerform(.delete) }) else {
+            throw NSError(domain: "PhotoCleaner", code: 31, userInfo: [NSLocalizedDescriptionKey: "Some items can’t be deleted from this library. Nothing was deleted."])
+        }
+        if !candidates.isEmpty {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.deleteAssets(candidates as NSArray)
+            }
         }
         lastAction = nil
-        // Preserve decisions if iOS denies/cancels the request; update only on success.
-        for asset in candidates {
+        for asset in items {
             decisions.removeValue(forKey: asset.localIdentifier)
             decisionDates.removeValue(forKey: asset.localIdentifier)
         }
-        let deletedIDs = Set(candidates.map(\.localIdentifier))
-        assets.removeAll { deletedIDs.contains($0.localIdentifier) }
-        excludedAssetIDs.formUnion(deletedIDs)
-        for id in deletedIDs { assetPositions.removeValue(forKey: id) }
-        save(changed: candidates)
-        ensureQueueBuffer()
+        let deleted = Set(ids)
+        assets.removeAll { deleted.contains($0.localIdentifier) }
+        excludedAssetIDs.formUnion(deleted)
+        for id in deleted { assetPositions.removeValue(forKey: id) }
+        save(changed: items)
+        let next = deletionRevision + 1
+        for id in deleted { deletedIDRevisions[id] = next }
+        deletionRevision = next
+        return deleted
     }
 
     func toggleFavorite(_ asset: PHAsset) async throws -> Bool {
@@ -1525,6 +1739,7 @@ struct ContentView: View {
     @State private var inspectedSection: LibrarySection = .kept
     @State private var viewedID: String?
     @StateObject private var photoSlots = PhotoSlotFrames()
+    @StateObject private var swipeSharing = MediaSharePreparation()
     @State private var albumTarget: MediaSelection?
     @State private var mainInfoTarget: MediaSelection?
     @State private var heartFeedback: HeartFeedback?
@@ -1546,6 +1761,7 @@ struct ContentView: View {
     var body: some View {
         GeometryReader { window in
             appTabs
+                .disabled(swipeSharing.isPreparing)
                 .frame(width: window.size.width, height: window.size.height)
                 .accessibilityHidden(inspected != nil)
                 .overlay(alignment: .topLeading) {
@@ -1587,7 +1803,7 @@ struct ContentView: View {
             do {
                 try await Task.sleep(for: .milliseconds(750))
                 while isDismissing || isSavingAlbum || isUpdatingFavorite || isUndoing || cardPinching || offset != .zero ||
-                      albumTarget != nil || mainInfoTarget != nil || playing != nil || showingSwipeModes {
+                      albumTarget != nil || mainInfoTarget != nil || playing != nil || showingSwipeModes || swipeSharing.isPreparing || swipeSharing.payload != nil {
                     try await Task.sleep(for: .milliseconds(200))
                 }
             } catch { return }
@@ -1610,7 +1826,7 @@ struct ContentView: View {
                 library.refresh(synchronizeEdits: true)
             }
         }
-        .background(ShakeUndoReceiver(enabled: appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && mainInfoTarget == nil && playing == nil && !showingSwipeModes && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
+        .background(ShakeUndoReceiver(enabled: appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && mainInfoTarget == nil && playing == nil && !showingSwipeModes && !swipeSharing.isPreparing && swipeSharing.payload == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
             undoPreviousAction()
         })
     }
@@ -1655,11 +1871,15 @@ struct ContentView: View {
                 cardZoom = PhotoZoom()
             }
         }
-        .alert("Couldn’t update photo", isPresented: Binding(
-            get: { photoActionError != nil }, set: { if !$0 { photoActionError = nil } }
+        .alert("Couldn’t Complete Action", isPresented: Binding(
+            get: { photoActionError != nil || swipeSharing.error != nil },
+            set: { if !$0 { photoActionError = nil; swipeSharing.error = nil } }
         )) {
-            Button("OK", role: .cancel) { photoActionError = nil }
-        } message: { Text(photoActionError ?? "Please try again.") }
+            Button("OK", role: .cancel) { photoActionError = nil; swipeSharing.error = nil }
+        } message: { Text(photoActionError ?? swipeSharing.error ?? "Please try again.") }
+        .sheet(item: $swipeSharing.payload, onDismiss: { swipeSharing.cleanUp() }) { payload in
+            SystemMediaShare(urls: payload.urls) { swipeSharing.payload = nil }
+        }
         .sheet(isPresented: $showingSwipeModes) {
             SwipeModesSheet(selected: library.swipeMode) { mode in
                 showingSwipeModes = false
@@ -1676,7 +1896,7 @@ struct ContentView: View {
     }
 
     private func switchSection(_ destination: LibrarySection) {
-        guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing else { return }
+        guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing, !swipeSharing.isPreparing, swipeSharing.payload == nil else { return }
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -1688,7 +1908,7 @@ struct ContentView: View {
 
     private var canChooseSwipeMode: Bool {
         library.hasAccess && library.hasLoadedSnapshot && !isDismissing && !isSavingAlbum &&
-        !isUpdatingFavorite && !isUndoing && !cardPinching && offset == .zero
+        !isUpdatingFavorite && !isUndoing && !cardPinching && !swipeSharing.isPreparing && swipeSharing.payload == nil && offset == .zero
     }
 
     private var header: some View {
@@ -1849,7 +2069,7 @@ struct ContentView: View {
         let front = depth == 0
         let scale: CGFloat = front ? 1 : 1 - CGFloat(depth) * 0.035 + progress * 0.035
         let lift: CGFloat = front ? 0 : CGFloat(depth) * 10 - progress * 10
-        return MediaCard(asset: asset, size: size, zoom: front ? cardZoom : PhotoZoom(), favorite: library.isFavorite(asset), livePlaybackEnabled: front && !cardPinching && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && albumTarget == nil && mainInfoTarget == nil && playing == nil) { playing = MediaSelection(asset: asset) }
+        return MediaCard(asset: asset, size: size, zoom: front ? cardZoom : PhotoZoom(), favorite: library.isFavorite(asset), livePlaybackEnabled: front && !cardPinching && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && albumTarget == nil && mainInfoTarget == nil && playing == nil && !swipeSharing.isPreparing && swipeSharing.payload == nil) { playing = MediaSelection(asset: asset) }
             .overlay(alignment: removing ? .topTrailing : .topLeading) {
                 if front && abs(offset.width) >= abs(offset.height) {
                     decisionBadge.opacity(Double(progress)).padding(20).allowsHitTesting(false)
@@ -1861,6 +2081,12 @@ struct ContentView: View {
                         Button { openAlbums(for: asset) } label: {
                             Image(systemName: "rectangle.stack").frame(width: 44, height: 44)
                         }.accessibilityLabel("Add to Album")
+                        Button {
+                            guard canChooseSwipeMode else { return }
+                            swipeSharing.prepare([asset])
+                        } label: {
+                            Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
+                        }.accessibilityLabel("Share photo or video")
                     }
                     .buttonStyle(.plain).font(.system(size: 17, weight: .medium))
                     .padding(5).background(.ultraThinMaterial, in: Capsule()).padding(16)
@@ -1899,6 +2125,9 @@ struct ContentView: View {
                 if front && isSavingAlbum { ProgressView("Adding to album…").padding(18).background(.regularMaterial, in: Capsule()) }
             }
             .overlay {
+                if front && swipeSharing.isPreparing { ProgressView("Preparing to share…").padding(18).background(.regularMaterial, in: Capsule()) }
+            }
+            .overlay {
                 if front, let heartFeedback {
                     HeartCelebration(favorite: heartFeedback.favorite)
                         .id(heartFeedback.id)
@@ -1911,12 +2140,12 @@ struct ContentView: View {
             .offset(front ? offset : .zero)
             .rotationEffect(.degrees(front && !reduceMotion ? Double(offset.width / 45) : 0))
             .zIndex(Double(3 - depth))
-            .allowsHitTesting(front && !isDismissing && !isSavingAlbum)
+            .allowsHitTesting(front && !isDismissing && !isSavingAlbum && !swipeSharing.isPreparing && swipeSharing.payload == nil)
             .accessibilityHidden(!front)
             .contentShape(RoundedRectangle(cornerRadius: 28))
             .highPriorityGesture(swipeGesture(for: asset, size: size))
             .overlay {
-                PinchMotionSurface(active: front && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && albumTarget == nil && mainInfoTarget == nil && playing == nil) { motion in
+                PinchMotionSurface(active: front && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && albumTarget == nil && mainInfoTarget == nil && playing == nil && !swipeSharing.isPreparing && swipeSharing.payload == nil) { motion in
                     if motion.ended { cardPinching = false }
                     else {
                         cardPinching = true
@@ -1928,6 +2157,7 @@ struct ContentView: View {
             .accessibilityAction(named: Text("Reset zoom")) { withAnimation { cardZoom = PhotoZoom() } }
             .simultaneousGesture(TapGesture(count: 2).onEnded { toggleFavorite(asset) })
             .accessibilityAction(named: Text(library.isFavorite(asset) ? "Remove from Favorites" : "Add to Favorites")) { toggleFavorite(asset) }
+            .accessibilityAction(named: Text("Share")) { if canChooseSwipeMode { swipeSharing.prepare([asset]) } }
             .accessibilityAction(named: Text("Add to album")) { openAlbums(for: asset) }
             .accessibilityAction(named: Text("Add to last album")) { reuseAlbum(for: asset, size: size) }
             .accessibilityAction(named: Text("Keep")) { decide(asset, keep: true, size: size) }
@@ -1946,7 +2176,7 @@ struct ContentView: View {
     private func swipeGesture(for asset: PHAsset, size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .named("swipeDeck"))
             .onChanged { value in
-                guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing else { return }
+                guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing, !swipeSharing.isPreparing, swipeSharing.payload == nil else { return }
                 guard !cardPinching, Date().timeIntervalSince(cardPinchEnded) > 0.12 else { return }
                 if cardZoom.scale > 1.01 {
                     cardZoom.pan(value.translation, in: size)
@@ -1955,7 +2185,7 @@ struct ContentView: View {
                 offset = value.translation
             }
             .onEnded { value in
-                guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing else { return }
+                guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing, !swipeSharing.isPreparing, swipeSharing.payload == nil else { return }
                 guard !cardPinching, Date().timeIntervalSince(cardPinchEnded) > 0.12 else { return }
                 if cardZoom.scale > 1.01 { cardZoom.finishPan(); return }
                 let actual = value.translation
@@ -1977,7 +2207,7 @@ struct ContentView: View {
     }
 
     private func openAlbums(for asset: PHAsset) {
-        guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing else { return }
+        guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing, !swipeSharing.isPreparing, swipeSharing.payload == nil else { return }
         withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.9)) {
             offset = .zero
         }
@@ -1985,7 +2215,7 @@ struct ContentView: View {
     }
 
     private func reuseAlbum(for asset: PHAsset, size: CGSize) {
-        guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing else { return }
+        guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing, !swipeSharing.isPreparing, swipeSharing.payload == nil else { return }
         isSavingAlbum = true
         Task { @MainActor in
             await library.refreshRecentAlbum()
@@ -2020,7 +2250,7 @@ struct ContentView: View {
     }
 
     private func decide(_ asset: PHAsset, keep: Bool, size: CGSize) {
-        guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing else { return }
+        guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing, !swipeSharing.isPreparing, swipeSharing.payload == nil else { return }
         if !keep {
             let current = PHAsset.fetchAssets(withLocalIdentifiers: [asset.localIdentifier], options: nil).firstObject
             if let current, library.isFavorite(current) {
@@ -2119,7 +2349,7 @@ struct ContentView: View {
     }
 
     private func toggleFavorite(_ asset: PHAsset) {
-        guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing, offset == .zero else { return }
+        guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing, !swipeSharing.isPreparing, swipeSharing.payload == nil, offset == .zero else { return }
         isUpdatingFavorite = true
         Task { @MainActor in
             do {
@@ -3159,7 +3389,7 @@ private struct AssetThumbnail: View {
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
         }
-        .accessibilityHint(asset.mediaSubtypes.contains(.photoLive) ? "Touch and hold to play Live Photo" : "")
+        .accessibilityHint(asset.mediaSubtypes.contains(.photoLive) && livePlaybackEnabled ? "Touch and hold to play Live Photo" : "")
         .onAppear { loader.load(asset: asset, target: target) }
         .onChange(of: PhotoPreviewCache.shared.key(asset)) { _, _ in loader.load(asset: asset, target: target) }
         .onChange(of: target) { _, size in loader.load(asset: asset, target: size) }

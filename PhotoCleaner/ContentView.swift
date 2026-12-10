@@ -784,6 +784,9 @@ private actor PhotoLibraryPager {
             datePredicate = NSCompoundPredicate(orPredicateWithSubpredicates: ranges.map {
                 NSPredicate(format: "creationDate >= %@ AND creationDate < %@", $0.start as NSDate, $0.end as NSDate)
             })
+        } else if mode == .weekAgo {
+            let day = scope.weekAgo.interval
+            datePredicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", day.start as NSDate, day.end as NSDate)
         }
         fetchLimit = 128
         LaunchDiagnostics.mark("Initial Photos query started (worker)")
@@ -934,8 +937,8 @@ private final class PhotoLibrary: ObservableObject {
     }
 
     private func needsReview(_ asset: PHAsset) -> Bool {
-        if swipeMode == .onThisDay {
-            return dayScope.needsReview(id: asset.localIdentifier, captureDate: asset.creationDate, history: dayReviews)
+        if swipeMode.usesDateScope {
+            return swipeMode.needsReview(id: asset.localIdentifier, captureDate: asset.creationDate, today: dayScope, history: dayReviews)
         }
         return decisions[asset.localIdentifier] == nil
     }
@@ -1091,7 +1094,9 @@ private final class PhotoLibrary: ObservableObject {
 
     func decide(_ asset: PHAsset, section: LibrarySection) {
         let id = asset.localIdentifier
-        let day = swipeMode == .onThisDay ? DayReviewUndo(key: dayScope.key, wasReviewed: dayReviews[dayScope.key]?.contains(id) ?? false) : nil
+        let day = swipeMode.reviewKey(for: dayScope).map { key in
+            DayReviewUndo(key: key, wasReviewed: dayReviews[key]?.contains(id) ?? false)
+        }
         lastAction = .review(id: id, decision: decisions[id], date: decisionDates[id],
                              addedAlbum: addedAlbumForReview.removeValue(forKey: id), day: day)
         if let day { dayReviews[day.key, default: []].insert(id) }
@@ -1104,7 +1109,7 @@ private final class PhotoLibrary: ObservableObject {
         lastAction = nil
         decisions.removeValue(forKey: asset.localIdentifier)
         decisionDates.removeValue(forKey: asset.localIdentifier)
-        if swipeMode == .onThisDay { dayReviews[dayScope.key]?.remove(asset.localIdentifier) }
+        if let key = swipeMode.reviewKey(for: dayScope) { dayReviews[key]?.remove(asset.localIdentifier) }
         save(changed: [asset])
     }
 
@@ -1113,7 +1118,7 @@ private final class PhotoLibrary: ObservableObject {
         for asset in items {
             decisions.removeValue(forKey: asset.localIdentifier)
             decisionDates.removeValue(forKey: asset.localIdentifier)
-            if swipeMode == .onThisDay { dayReviews[dayScope.key]?.remove(asset.localIdentifier) }
+            if let key = swipeMode.reviewKey(for: dayScope) { dayReviews[key]?.remove(asset.localIdentifier) }
         }
         save(changed: items)
     }
@@ -1521,7 +1526,7 @@ struct ContentView: View {
             dayChangeRevision += 1
         }
         .task(id: "\(library.libraryChangeRevision)-\(dayChangeRevision)") {
-            guard library.swipeMode == .onThisDay, appTab == .swipe, scenePhase == .active,
+            guard library.swipeMode.usesDateScope, appTab == .swipe, scenePhase == .active,
                   library.libraryChangeRevision > 0 || dayChangeRevision > 0 else { return }
             do {
                 try await Task.sleep(for: .milliseconds(750))
@@ -1530,13 +1535,13 @@ struct ContentView: View {
                     try await Task.sleep(for: .milliseconds(200))
                 }
             } catch { return }
-            guard library.swipeMode == .onThisDay, appTab == .swipe, scenePhase == .active else { return }
+            guard library.swipeMode.usesDateScope, appTab == .swipe, scenePhase == .active else { return }
             library.refresh()
         }
         .onChange(of: appTab) { _, tab in
             if tab == .swipe {
                 switchSection(.all)
-                if library.swipeMode == .onThisDay { dayChangeRevision += 1 }
+                if library.swipeMode.usesDateScope { dayChangeRevision += 1 }
             }
             else if tab == .settings { library.prepareCollection(.all) }
         }
@@ -1634,10 +1639,11 @@ struct ContentView: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 TabPageTitle(title: "Swipe")
-                if library.swipeMode == .onThisDay {
+                if library.swipeMode.usesDateScope {
+                    let target = library.swipeMode.displayScope(for: library.dayScope)
                     let captureDate = library.pending.first?.creationDate
-                    let year = captureDate.map { library.dayScope.calendar.component(.year, from: $0) } ?? library.dayScope.year
-                    Text("\(library.dayScope.displayDate) · \(String(year))")
+                    let year = captureDate.map { target.calendar.component(.year, from: $0) } ?? target.year
+                    Text("\(target.displayDate) · \(String(year))")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -1733,6 +1739,16 @@ struct ContentView: View {
                     .accessibilityElement(children: .combine)
                 } else if library.isLoading {
                     ProgressView("Loading photos…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if library.swipeMode == .weekAgo {
+                    let target = library.swipeMode.displayScope(for: library.dayScope)
+                    ContentUnavailableView {
+                        Label(library.libraryHasMedia ? "Week Rewind complete" : "No photos from that day",
+                              systemImage: library.libraryHasMedia ? "checkmark.circle" : "calendar")
+                    } description: {
+                        Text("Photos and videos taken on \(target.displayDate), \(String(target.year)) appear here. New matching items will be available to review when added.")
+                    } actions: {
+                        Button("Check Again") { library.chooseSwipeMode(.weekAgo) }
+                    }
                 } else if library.swipeMode == .onThisDay {
                     ContentUnavailableView {
                         Label(library.libraryHasMedia ? "All done for today" : "No memories today",

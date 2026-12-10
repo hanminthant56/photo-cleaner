@@ -90,4 +90,63 @@ final class OnThisDayTests: XCTestCase {
         let stored = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: [String]])
         XCTAssertFalse(scope.needsReview(id: "a", captureDate: date("2020-12-10T12:00:00Z"), history: stored.mapValues { Set($0) }))
     }
+
+    func testWeekRewindUsesExactlyOneDateIncludingItsCaptureYear() {
+        let today = december2026()
+        XCTAssertEqual(today.weekAgo.key, "2026-12-03")
+        let mode = SwipeReviewMode.weekAgo
+        for capture in ["2026-12-03T00:00:00Z", "2026-12-03T23:59:59Z"] {
+            XCTAssertTrue(mode.needsReview(id: "new", captureDate: date(capture), today: today, history: [:]))
+        }
+        for capture in ["2026-12-02T23:59:59Z", "2026-12-04T00:00:00Z", "2026-12-10T12:00:00Z", "2025-12-03T12:00:00Z"] {
+            XCTAssertFalse(mode.needsReview(id: "new", captureDate: date(capture), today: today, history: [:]))
+        }
+        XCTAssertFalse(mode.needsReview(id: "new", captureDate: nil, today: today, history: [:]))
+    }
+
+    func testWeekRewindRemembersCompletedItemsButIncludesNewImports() throws {
+        let today = december2026()
+        let key = try XCTUnwrap(SwipeReviewMode.weekAgo.reviewKey(for: today))
+        let history: [String: Set<String>] = [key: ["reviewed"]]
+        let capture = date("2026-12-03T12:00:00Z")
+        XCTAssertFalse(SwipeReviewMode.weekAgo.needsReview(id: "reviewed", captureDate: capture, today: today, history: history))
+        XCTAssertTrue(SwipeReviewMode.weekAgo.needsReview(id: "new-import", captureDate: capture, today: today, history: history))
+    }
+
+    func testWeekRewindHistoryIsIndependentOfDateRewind() throws {
+        let today = december2026()
+        let legacyKey = try XCTUnwrap(SwipeReviewMode.onThisDay.reviewKey(for: today))
+        let weekKey = try XCTUnwrap(SwipeReviewMode.weekAgo.reviewKey(for: today))
+        XCTAssertEqual(legacyKey, today.key)
+        XCTAssertNotEqual(legacyKey, weekKey)
+        XCTAssertTrue(weekKey.hasPrefix(today.yearPrefix))
+        let history: [String: Set<String>] = [legacyKey: ["id"]]
+        XCTAssertTrue(SwipeReviewMode.weekAgo.needsReview(id: "id", captureDate: date("2026-12-03T12:00:00Z"), today: today, history: history))
+        XCTAssertFalse(SwipeReviewMode.onThisDay.needsReview(id: "id", captureDate: date("2020-12-10T12:00:00Z"), today: today, history: history))
+    }
+
+    func testWeekRewindCrossesYearBoundaryAndKeepsCurrentReviewYearKey() throws {
+        let today = OnThisDayScope(now: date("2027-01-03T12:00:00Z"), timeZone: utc)
+        XCTAssertEqual(today.weekAgo.key, "2026-12-27")
+        let key = try XCTUnwrap(SwipeReviewMode.weekAgo.reviewKey(for: today))
+        XCTAssertTrue(key.hasPrefix(today.yearPrefix))
+        XCTAssertTrue(SwipeReviewMode.weekAgo.needsReview(id: "id", captureDate: date("2026-12-27T12:00:00Z"), today: today, history: [:]))
+    }
+
+    func testWeekRewindUsesCalendarDaysAcrossDaylightSaving() {
+        let today = OnThisDayScope(now: date("2026-03-15T12:00:00Z"), timeZone: TimeZone(identifier: "America/New_York")!)
+        let target = today.weekAgo.interval
+        XCTAssertEqual(today.weekAgo.key, "2026-03-08")
+        XCTAssertEqual(target.start, date("2026-03-08T05:00:00Z"))
+        XCTAssertEqual(target.end, date("2026-03-09T04:00:00Z"))
+        XCTAssertEqual(target.duration, 23 * 3600)
+    }
+
+    func testWeekRewindIncludesLeapDayWhenItIsSevenDaysBeforeToday() {
+        let leap = OnThisDayScope(now: date("2028-03-07T12:00:00Z"), timeZone: utc)
+        XCTAssertEqual(leap.weekAgo.key, "2028-02-29")
+        let ordinary = OnThisDayScope(now: date("2027-03-07T12:00:00Z"), timeZone: utc)
+        XCTAssertEqual(ordinary.weekAgo.key, "2027-02-28")
+    }
+
 }

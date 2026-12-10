@@ -3,10 +3,40 @@ import Foundation
 enum SwipeReviewMode: String, CaseIterable, Identifiable {
     case all = "All Photos"
     case onThisDay = "Date Rewind"
+    case weekAgo = "Week Rewind"
     var id: String { rawValue }
-    var symbol: String { self == .all ? "photo.on.rectangle" : "calendar" }
+    var usesDateScope: Bool { self != .all }
+    var symbol: String {
+        switch self {
+        case .all: return "photo.on.rectangle"
+        case .onThisDay: return "calendar"
+        case .weekAgo: return "clock.arrow.circlepath"
+        }
+    }
     var detail: String {
-        self == .all ? "Review the photos and videos waiting in your queue." : "Revisit this date across the years, with a fresh review each year."
+        switch self {
+        case .all: return "Review the photos and videos waiting in your queue."
+        case .onThisDay: return "Revisit this date across the years, with a fresh review each year."
+        case .weekAgo: return "Review photos and videos taken exactly one week ago."
+        }
+    }
+
+    func displayScope(for today: OnThisDayScope) -> OnThisDayScope {
+        self == .weekAgo ? today.weekAgo : today
+    }
+
+    func reviewKey(for today: OnThisDayScope) -> String? {
+        switch self {
+        case .all: return nil
+        case .onThisDay: return today.key // Existing saved progress remains valid.
+        case .weekAgo: return today.key + "/week"
+        }
+    }
+
+    func needsReview(id: String, captureDate: Date?, today: OnThisDayScope, history: [String: Set<String>]) -> Bool {
+        guard let key = reviewKey(for: today) else { return false }
+        let matches = self == .weekAgo ? today.weekAgo.matchesExactDay(captureDate) : today.matches(captureDate)
+        return matches && !(history[key]?.contains(id) ?? false)
     }
 }
 
@@ -31,13 +61,27 @@ struct OnThisDayScope: Equatable {
         calendar.timeZone = timeZone
         return calendar
     }
+    var startOfDay: Date {
+        calendar.date(from: DateComponents(year: year, month: month, day: day))!
+    }
+    var interval: DateInterval {
+        DateInterval(start: startOfDay, end: calendar.date(byAdding: .day, value: 1, to: startOfDay)!)
+    }
+    var weekAgo: OnThisDayScope {
+        OnThisDayScope(now: calendar.date(byAdding: .day, value: -7, to: startOfDay)!, timeZone: timeZone)
+    }
+    func matchesExactDay(_ date: Date?) -> Bool {
+        guard let date else { return false }
+        return date >= interval.start && date < interval.end
+    }
+
     var key: String { String(format: "%04d-%02d-%02d", year, month, day) }
     var yearPrefix: String { String(format: "%04d-", year) }
     var displayDate: String {
         let formatter = DateFormatter()
         formatter.calendar = calendar; formatter.timeZone = timeZone
         formatter.setLocalizedDateFormatFromTemplate("MMMMd")
-        return formatter.string(from: calendar.date(from: DateComponents(year: year, month: month, day: day))!)
+        return formatter.string(from: startOfDay)
     }
 
     func matches(_ date: Date?) -> Bool {

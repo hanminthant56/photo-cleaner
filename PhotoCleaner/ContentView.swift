@@ -749,6 +749,27 @@ private struct PhotoLibraryPage {
     let hasMore: Bool
 }
 
+private extension SwipeReviewMode {
+    func includes(_ asset: PHAsset) -> Bool {
+        let media: SwipeMediaType
+        switch asset.mediaType {
+        case .image: media = .photo
+        case .video: media = .video
+        default: media = .other
+        }
+        let recording: Bool
+        #if compiler(>=6.2)
+        recording = asset.mediaSubtypes.contains(.videoScreenRecording)
+        #else
+        // Public SDK 26 PhotosTypes.h defines this iOS 13+ flag as 1 << 19.
+        // Use its documented value when compiling with older SDK headers.
+        recording = asset.mediaSubtypes.contains(PHAssetMediaSubtype(rawValue: 1 << 19))
+        #endif
+        return includes(media: media, isScreenshot: asset.mediaSubtypes.contains(.photoScreenshot),
+                        isScreenRecording: recording)
+    }
+}
+
 /// Holds a lazy Photos query off the UI thread. Never enumerates the complete
 /// library at launch; every read materializes at most 128 asset records.
 private actor PhotoLibraryPager {
@@ -757,10 +778,15 @@ private actor PhotoLibraryPager {
     private var fetchLimit = 128
     private var generation = UUID()
     private var datePredicate: NSPredicate?
+    private var mode: SwipeReviewMode = .all
 
     private func fetchPrefix() -> PHFetchResult<PHAsset> {
         let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+        switch mode {
+        case .photos: options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        case .videos: options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.video.rawValue)
+        default: options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+        }
         if let datePredicate {
             options.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [options.predicate!, datePredicate])
         }
@@ -776,6 +802,7 @@ private actor PhotoLibraryPager {
     }
 
     func reset(generation: UUID, mode: SwipeReviewMode, scope: OnThisDayScope) {
+        self.mode = mode
         datePredicate = nil
         if mode == .onThisDay {
             let bounds = PHFetchOptions()
@@ -821,6 +848,9 @@ private actor PhotoLibraryPager {
         var entries: [PhotoLibraryPage.Entry] = []
         for index in cursor..<end {
             let asset = result.object(at: index)
+            // Screen flags are read from public PHAsset metadata on this worker,
+            // avoiding unsupported predicate-key aliases and guessed filenames.
+            guard mode.includes(asset) else { continue }
             entries.append(.init(asset: asset, id: asset.localIdentifier, position: rank(asset)))
         }
         cursor = end
@@ -943,6 +973,7 @@ private final class PhotoLibrary: ObservableObject {
     }
 
     private func needsReview(_ asset: PHAsset) -> Bool {
+        guard swipeMode.includes(asset) else { return false }
         if swipeMode.usesDateScope {
             return swipeMode.needsReview(id: asset.localIdentifier, captureDate: asset.creationDate, today: dayScope, history: dayReviews)
         }
@@ -1047,6 +1078,7 @@ private final class PhotoLibrary: ObservableObject {
                 guard let page = await worker.next(generation: generation), !Task.isCancelled,
                       generation == refreshGeneration else { return }
                 hasMorePages = page.hasMore
+                if !page.entries.isEmpty { libraryHasMedia = true }
                 mergePage(page.entries, intoQueue: true)
                 isLoading = pending.isEmpty && hasMorePages
                 if !pending.isEmpty { reviewRevision += 1 }
@@ -1420,42 +1452,61 @@ private struct SwipeModesSheet: View {
     let selected: SwipeReviewMode
     let choose: (SwipeReviewMode) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var columns: [GridItem] {
+        typeSize.isAccessibilitySize ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum: 140), spacing: 12)]
+    }
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    ForEach(SwipeReviewMode.allCases) { mode in
-                        Button { choose(mode) } label: {
-                            HStack(spacing: 14) {
-                                Image(systemName: mode.symbol)
-                                    .font(.title3).foregroundStyle(.mint)
-                                    .frame(width: 40, height: 40)
-                                    .background(.mint.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(mode.rawValue).font(.headline).foregroundStyle(.primary)
-                                    Text(mode.detail).font(.subheadline).foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 0)
-                                if mode == selected {
-                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.mint)
-                                }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    Text("Choose what to review. Your swipe actions stay the same.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    ForEach(SwipeModeGroup.allCases) { group in
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(group.rawValue).font(.title3.weight(.semibold))
+                            LazyVGrid(columns: columns, spacing: 12) {
+                                ForEach(group.modes) { mode in modeTile(mode) }
                             }
-                            .padding(.vertical, 8).contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(mode == selected ? .isSelected : [])
                     }
-                } footer: {
-                    Text("Choose a mode, then swipe to sort your photos.")
                 }
+                .padding(20)
             }
             .navigationTitle("Swipe Modes").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .preferredColorScheme(.dark)
+    }
+
+    private func modeTile(_ mode: SwipeReviewMode) -> some View {
+        let active = mode == selected
+        return Button { choose(mode) } label: {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Image(systemName: mode.symbol).font(.title2).foregroundStyle(.mint)
+                    Spacer(minLength: 0)
+                    if active { Image(systemName: "checkmark.circle.fill").foregroundStyle(.mint) }
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(mode.rawValue).font(.headline).foregroundStyle(.primary)
+                    Text(mode.detail).font(.caption).foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 144, alignment: .topLeading)
+            .background(active ? Color.mint.opacity(0.12) : Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 20))
+            .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(active ? Color.mint.opacity(0.65) : Color.white.opacity(0.08), lineWidth: active ? 1.5 : 1) }
+            .contentShape(RoundedRectangle(cornerRadius: 20))
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 
@@ -1531,7 +1582,7 @@ struct ContentView: View {
             dayChangeRevision += 1
         }
         .task(id: "\(library.libraryChangeRevision)-\(dayChangeRevision)") {
-            guard library.swipeMode.usesDateScope, appTab == .swipe, scenePhase == .active,
+            guard library.swipeMode.updatesForLibraryChanges, appTab == .swipe, scenePhase == .active,
                   library.libraryChangeRevision > 0 || dayChangeRevision > 0 else { return }
             do {
                 try await Task.sleep(for: .milliseconds(750))
@@ -1540,13 +1591,13 @@ struct ContentView: View {
                     try await Task.sleep(for: .milliseconds(200))
                 }
             } catch { return }
-            guard library.swipeMode.usesDateScope, appTab == .swipe, scenePhase == .active else { return }
+            guard library.swipeMode.updatesForLibraryChanges, appTab == .swipe, scenePhase == .active else { return }
             library.refresh()
         }
         .onChange(of: appTab) { _, tab in
             if tab == .swipe {
                 switchSection(.all)
-                if library.swipeMode.usesDateScope { dayChangeRevision += 1 }
+                if library.swipeMode.updatesForLibraryChanges { dayChangeRevision += 1 }
             }
             else if tab == .settings { library.prepareCollection(.all) }
         }
@@ -1763,6 +1814,14 @@ struct ContentView: View {
                         Text("Photos and videos taken on \(library.dayScope.displayDate) across all years appear here. New matching items will appear when added, and you can review them again next year.")
                     } actions: {
                         Button("Check Again") { library.chooseSwipeMode(.onThisDay) }
+                    }
+                } else if library.swipeMode != .all {
+                    ContentUnavailableView {
+                        Label(library.libraryHasMedia ? "All caught up" : "No matching items", systemImage: library.swipeMode.symbol)
+                    } description: {
+                        Text(library.libraryHasMedia ? "You’ve reviewed the items in this mode. Your kept and removed items are in Collection → Utilities." : "New items that match this mode will appear here when available in your library.")
+                    } actions: {
+                        Button("Check Again") { library.chooseSwipeMode(library.swipeMode) }
                     }
                 } else {
                     ContentUnavailableView(library.libraryHasMedia ? "All caught up" : "No photos yet", systemImage: "checkmark.circle", description: Text("Your kept and removed items are in Collection → Utilities. New photos will appear here."))

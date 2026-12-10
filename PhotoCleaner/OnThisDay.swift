@@ -1,29 +1,57 @@
 import Foundation
 
+enum SwipeMediaType: Equatable { case photo, video, other }
+
+enum SwipeModeGroup: String, CaseIterable, Identifiable {
+    case browse = "Browse", revisit = "Revisit"
+    var id: String { rawValue }
+    var modes: [SwipeReviewMode] { SwipeReviewMode.allCases.filter { $0.group == self } }
+}
+
 enum SwipeReviewMode: String, CaseIterable, Identifiable {
     case all = "All Photos"
+    case photos = "Photos"
+    case videos = "Videos"
+    case screenCaptures = "Screen Captures"
     case onThisDay = "Date Rewind"
     case weekAgo = "Week Rewind"
     var id: String { rawValue }
-    var usesDateScope: Bool { self != .all }
+    var usesDateScope: Bool { self == .onThisDay || self == .weekAgo }
+    var updatesForLibraryChanges: Bool { self != .all }
+    var group: SwipeModeGroup { usesDateScope ? .revisit : .browse }
     var symbol: String {
         switch self {
         case .all: return "photo.on.rectangle"
+        case .photos: return "photo"
+        case .videos: return "play.rectangle"
+        case .screenCaptures: return "viewfinder"
         case .onThisDay: return "calendar"
         case .weekAgo: return "clock.arrow.circlepath"
         }
     }
     var detail: String {
         switch self {
-        case .all: return "Review the photos and videos waiting in your queue."
+        case .all: return "Everything waiting to be reviewed."
+        case .photos: return "Photos, including Live Photos."
+        case .videos: return "Videos, including screen recordings."
+        case .screenCaptures: return "Screenshots and screen recordings."
         case .onThisDay: return "Revisit this date across the years, with a fresh review each year."
         case .weekAgo: return "Review the previous seven days, excluding today."
         }
     }
 
+    func includes(media: SwipeMediaType, isScreenshot: Bool = false, isScreenRecording: Bool = false) -> Bool {
+        switch self {
+        case .photos: return media == .photo
+        case .videos: return media == .video
+        case .screenCaptures: return (media == .photo && isScreenshot) || (media == .video && isScreenRecording)
+        case .all, .onThisDay, .weekAgo: return media == .photo || media == .video
+        }
+    }
+
     func reviewKey(for today: OnThisDayScope, captureDate: Date? = nil) -> String? {
         switch self {
-        case .all: return nil
+        case .all, .photos, .videos, .screenCaptures: return nil
         case .onThisDay: return today.key // Existing saved progress remains valid.
         case .weekAgo:
             guard let captureDate, today.matchesPreviousWeek(captureDate) else { return nil }

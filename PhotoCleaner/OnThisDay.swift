@@ -2,8 +2,12 @@ import Foundation
 
 enum SwipeReviewMode: String, CaseIterable, Identifiable {
     case all = "All Photos"
-    case onThisDay = "On This Day"
+    case onThisDay = "Date Rewind"
     var id: String { rawValue }
+    var symbol: String { self == .all ? "photo.on.rectangle" : "calendar" }
+    var detail: String {
+        self == .all ? "Review the photos and videos waiting in your queue." : "Revisit this date across the years, with a fresh review each year."
+    }
 }
 
 /// The review key uses today's year, not the capture year. Gregorian month/day

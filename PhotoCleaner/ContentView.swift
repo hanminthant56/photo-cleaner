@@ -1406,6 +1406,49 @@ private final class PhotoLibrary: ObservableObject {
     func flushPendingWrites() { persistenceQueue.sync {} }
 }
 
+private struct SwipeModesSheet: View {
+    let selected: SwipeReviewMode
+    let choose: (SwipeReviewMode) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(SwipeReviewMode.allCases) { mode in
+                        Button { choose(mode) } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: mode.symbol)
+                                    .font(.title3).foregroundStyle(.mint)
+                                    .frame(width: 40, height: 40)
+                                    .background(.mint.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(mode.rawValue).font(.headline).foregroundStyle(.primary)
+                                    Text(mode.detail).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                                if mode == selected {
+                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.mint)
+                                }
+                            }
+                            .padding(.vertical, 8).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(mode == selected ? .isSelected : [])
+                    }
+                } footer: {
+                    Text("Choose a mode, then swipe to sort your photos.")
+                }
+            }
+            .navigationTitle("Swipe Modes").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .preferredColorScheme(.dark)
+    }
+}
+
 struct ContentView: View {
     @StateObject private var library = PhotoLibrary()
     @Environment(\.scenePhase) private var scenePhase
@@ -1434,6 +1477,7 @@ struct ContentView: View {
     @State private var photoActionError: String?
     @State private var wasBackgrounded = false
     @State private var dayChangeRevision = 0
+    @State private var showingSwipeModes = false
 
     private var progress: CGFloat { min(abs(offset.width) / 180, 1) }
     private var removing: Bool { offset.width < 0 }
@@ -1482,7 +1526,7 @@ struct ContentView: View {
             do {
                 try await Task.sleep(for: .milliseconds(750))
                 while isDismissing || isSavingAlbum || isUpdatingFavorite || isUndoing || cardPinching || offset != .zero ||
-                      albumTarget != nil || mainInfoTarget != nil || playing != nil {
+                      albumTarget != nil || mainInfoTarget != nil || playing != nil || showingSwipeModes {
                     try await Task.sleep(for: .milliseconds(200))
                 }
             } catch { return }
@@ -1505,7 +1549,7 @@ struct ContentView: View {
                 library.refresh(synchronizeEdits: true)
             }
         }
-        .background(ShakeUndoReceiver(enabled: appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && mainInfoTarget == nil && playing == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
+        .background(ShakeUndoReceiver(enabled: appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && mainInfoTarget == nil && playing == nil && !showingSwipeModes && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
             undoPreviousAction()
         })
     }
@@ -1515,10 +1559,7 @@ struct ContentView: View {
             header
             if library.hasAccess {
                 if library.authorization == .limited { limitedAccessNotice }
-                if section == .all {
-                    swipeModeControl
-                    swipeArea
-                }
+                if section == .all { swipeArea }
                 else if !library.collectionReady(section) {
                     ProgressView("Loading your collection…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else { collection(for: section) }
@@ -1558,6 +1599,14 @@ struct ContentView: View {
         )) {
             Button("OK", role: .cancel) { photoActionError = nil }
         } message: { Text(photoActionError ?? "Please try again.") }
+        .sheet(isPresented: $showingSwipeModes) {
+            SwipeModesSheet(selected: library.swipeMode) { mode in
+                showingSwipeModes = false
+                guard mode != library.swipeMode else { return }
+                offset = .zero; cardZoom = PhotoZoom(); heartFeedback = nil
+                library.chooseSwipeMode(mode)
+            }
+        }
         .sheet(item: $playing) { selection in VideoPlayback(asset: selection.asset) }
         .sheet(item: $mainInfoTarget) { PhotoInformation(library: library, asset: $0.asset) }
         .sheet(item: $albumTarget) { selection in
@@ -1576,10 +1625,36 @@ struct ContentView: View {
         }
     }
 
+    private var canChooseSwipeMode: Bool {
+        library.hasAccess && library.hasLoadedSnapshot && !isDismissing && !isSavingAlbum &&
+        !isUpdatingFavorite && !isUndoing && !cardPinching && offset == .zero
+    }
+
     private var header: some View {
-        HStack {
-            TabPageTitle(title: "Swipe")
-            Spacer()
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                TabPageTitle(title: "Swipe")
+                if library.swipeMode == .onThisDay {
+                    let captureDate = library.pending.first?.creationDate
+                    let year = captureDate.map { library.dayScope.calendar.component(.year, from: $0) } ?? library.dayScope.year
+                    Text("\(library.dayScope.displayDate) · \(String(year))")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            Button { showingSwipeModes = true } label: {
+                HStack(spacing: 6) {
+                    Text(library.swipeMode.rawValue).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.caption2.weight(.bold))
+                }
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, 12).frame(minHeight: 44)
+                .modifier(FloatingTabGlass())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain).disabled(!canChooseSwipeMode)
+            .accessibilityLabel("Swipe mode, \(library.swipeMode.rawValue)")
+            .accessibilityHint("Choose how to review your photos")
             collectionMenu
         }
         .padding(.horizontal, 8)
@@ -1587,7 +1662,8 @@ struct ContentView: View {
 
     private var collectionMenu: some View {
         Menu {
-            Button("All Photos", systemImage: "photo.on.rectangle") { switchSection(.all) }
+            Button("Swipe Modes", systemImage: "slider.horizontal.3") { showingSwipeModes = true }
+                .disabled(!canChooseSwipeMode)
             Divider()
             Button("Undo Last Action", systemImage: "arrow.uturn.backward") { undoPreviousAction() }
                 .disabled(!library.canUndo || isUndoing || isDismissing || isUpdatingFavorite || isSavingAlbum)
@@ -1627,26 +1703,6 @@ struct ContentView: View {
             Spacer()
         }
         .padding(24)
-    }
-
-    private var swipeModeControl: some View {
-        VStack(spacing: 8) {
-            Picker("Swipe photos", selection: Binding(get: { library.swipeMode }, set: { mode in
-                offset = .zero; cardZoom = PhotoZoom(); heartFeedback = nil
-                library.chooseSwipeMode(mode)
-            })) {
-                ForEach(SwipeReviewMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
-            }
-            .pickerStyle(.segmented)
-            .disabled(!library.hasLoadedSnapshot || isDismissing || isSavingAlbum || isUpdatingFavorite || isUndoing || cardPinching || offset != .zero)
-            if library.swipeMode == .onThisDay {
-                let captureDate = library.pending.first?.creationDate
-                let year = captureDate.map { library.dayScope.calendar.component(.year, from: $0) } ?? library.dayScope.year
-                Text("\(library.dayScope.displayDate) · \(String(year))")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        .padding(.horizontal, 8)
     }
 
     private var swipeArea: some View {
@@ -1779,7 +1835,7 @@ struct ContentView: View {
             .contentShape(RoundedRectangle(cornerRadius: 28))
             .highPriorityGesture(swipeGesture(for: asset, size: size))
             .overlay {
-                PinchMotionSurface(active: front && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && albumTarget == nil && mainInfoTarget == nil && playing == nil) { motion in
+                PinchMotionSurface(active: front && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && albumTarget == nil && mainInfoTarget == nil && playing == nil) { motion in
                     if motion.ended { cardPinching = false }
                     else {
                         cardPinching = true

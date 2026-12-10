@@ -556,12 +556,12 @@ private final class AlbumManagementController: ObservableObject {
         }
     }
 
-    func delete(_ album: BrowsableAlbum, library: PhotoLibrary) {
+    func delete(_ album: BrowsableAlbum, includingPhotos: Bool, library: PhotoLibrary) {
         deleteTarget = nil
         deleting = true
         Task { @MainActor in
             defer { deleting = false }
-            do { try await library.deleteAlbum(album.collection) }
+            do { try await library.deleteAlbum(album.collection, includingPhotos: includingPhotos) }
             catch { self.error = error.localizedDescription }
         }
     }
@@ -637,11 +637,12 @@ private struct AlbumManagementDialogs: ViewModifier {
             .sheet(item: $manager.renameTarget) { AlbumRenameSheet(library: library, album: $0) }
             .confirmationDialog("Delete Album?", isPresented: Binding(get: { manager.deleteTarget != nil }, set: { if !$0 { manager.deleteTarget = nil } }), titleVisibility: .visible) {
                 if let album = manager.deleteTarget {
-                    Button("Delete Album", role: .destructive) { manager.delete(album, library: library) }
+                    Button("Delete Album Only", role: .destructive) { manager.delete(album, includingPhotos: false, library: library) }
+                    Button("Delete Album & Photos", role: .destructive) { manager.delete(album, includingPhotos: true, library: library) }
                 }
                 Button("Cancel", role: .cancel) { manager.deleteTarget = nil }
             } message: {
-                Text("This removes “\(manager.deleteTarget?.title ?? "Album")” from Apple Photos. Its photos and videos stay in your library and other albums.")
+                Text("Delete only “\(manager.deleteTarget?.title ?? "Album")” to keep its photos and videos. Delete Album & Photos also deletes its items from Apple Photos and every other album. Favorites are protected.")
             }
             .alert("Couldn’t Delete Album", isPresented: Binding(get: { manager.error != nil }, set: { if !$0 { manager.error = nil } })) {
                 Button("OK", role: .cancel) { manager.error = nil }
@@ -1908,23 +1909,33 @@ private final class PhotoLibrary: ObservableObject {
             return loaded
         }.value
         guard !ids.isEmpty else { return [] }
+        try validatePhotoDeletion(candidates)
+        if !candidates.isEmpty {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.deleteAssets(candidates as NSArray)
+            }
+        }
+        recordDeletedAssets(items)
+        return Set(ids)
+    }
+
+    private func validatePhotoDeletion(_ candidates: [PHAsset]) throws {
         guard !candidates.contains(where: { $0.isFavorite || isFavorite($0) }) else {
             throw NSError(domain: "PhotoCleaner", code: 2, userInfo: [NSLocalizedDescriptionKey: "Favorites are protected. Remove the favorite heart before deleting these items. Nothing in this selection was deleted."])
         }
         guard candidates.allSatisfy({ $0.canPerform(.delete) }) else {
             throw NSError(domain: "PhotoCleaner", code: 31, userInfo: [NSLocalizedDescriptionKey: "Some items can’t be deleted from this library. Nothing was deleted."])
         }
-        if !candidates.isEmpty {
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.deleteAssets(candidates as NSArray)
-            }
-        }
+    }
+
+    /// Publish only after Photos commits successfully; all delete routes share cleanup.
+    private func recordDeletedAssets(_ items: [PHAsset]) {
         lastAction = nil
         for asset in items {
             decisions.removeValue(forKey: asset.localIdentifier)
             decisionDates.removeValue(forKey: asset.localIdentifier)
         }
-        let deleted = Set(ids)
+        let deleted = Set(items.map(\.localIdentifier))
         assets.removeAll { deleted.contains($0.localIdentifier) }
         excludedAssetIDs.formUnion(deleted)
         for id in deleted { assetPositions.removeValue(forKey: id) }
@@ -1932,7 +1943,6 @@ private final class PhotoLibrary: ObservableObject {
         let next = deletionRevision + 1
         for id in deleted { deletedIDRevisions[id] = next }
         deletionRevision = next
-        return deleted
     }
 
     func toggleFavorite(_ asset: PHAsset) async throws -> Bool {
@@ -2094,18 +2104,34 @@ private final class PhotoLibrary: ObservableObject {
         albumRevision += 1; reviewRevision += 1
     }
 
-    func deleteAlbum(_ album: PHAssetCollection) async throws {
+    func deleteAlbum(_ album: PHAssetCollection, includingPhotos: Bool = false) async throws {
         let id = album.localIdentifier
-        let current = try await Task.detached(priority: .userInitiated) { () throws -> PHAssetCollection in
+        let resolved = try await Task.detached(priority: .userInitiated) { () throws -> (PHAssetCollection, [PHAsset]) in
             guard let current = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject,
                   current.assetCollectionType == .album, current.canPerform(.delete) else {
                 throw NSError(domain: "PhotoCleaner", code: 33, userInfo: [NSLocalizedDescriptionKey: "This album is unavailable or can’t be deleted."])
             }
-            return current
+            var members: [PHAsset] = []
+            if includingPhotos {
+                // Fetch the entire album, including items outside the currently loaded page.
+                let options = PHFetchOptions()
+                options.includeHiddenAssets = true
+                PHAsset.fetchAssets(in: current, options: options).enumerateObjects { asset, _, _ in
+                    members.append(asset)
+                }
+            }
+            return (current, members)
         }.value
+        let (current, members) = resolved
+        if includingPhotos { try validatePhotoDeletion(members) }
+        // One Photos transaction: a failed photo deletion must also leave the album intact.
         try await PHPhotoLibrary.shared().performChanges {
+            if includingPhotos && !members.isEmpty {
+                PHAssetChangeRequest.deleteAssets(members as NSArray)
+            }
             PHAssetCollectionChangeRequest.deleteAssetCollections([current] as NSArray)
         }
+        if includingPhotos && !members.isEmpty { recordDeletedAssets(members) }
         if sessionAlbumID == id { sessionAlbumID = nil; recentAlbum = nil }
         lastAction = nil
         albumRevision += 1; reviewRevision += 1

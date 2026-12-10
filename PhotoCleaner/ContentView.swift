@@ -1,5 +1,6 @@
 import SwiftUI
 import Photos
+import PhotosUI
 import AVKit
 import Combine
 import CoreLocation
@@ -593,6 +594,11 @@ private struct AlbumCoverImage: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
             .clipped()
+            .overlay {
+                if asset.mediaSubtypes.contains(.photoLive) {
+                    LivePhotoPlaybackSurface(asset: asset, target: target, fillsBounds: true)
+                }
+            }
             .onAppear { loader.load(asset: asset, target: target) }
             .onChange(of: target) { _, size in loader.load(asset: asset, target: size) }
             .onDisappear { loader.cancel() }
@@ -693,7 +699,7 @@ private struct AlbumPhotoPreview: View {
             VStack(spacing: 12) {
                 PhotoDateHeader(library: library, asset: asset) { info = true }
                 GeometryReader { geometry in
-                    MediaCard(asset: asset, size: geometry.size, favorite: library.isFavorite(asset)) { playing = true }
+                    MediaCard(asset: asset, size: geometry.size, favorite: library.isFavorite(asset), livePlaybackEnabled: !info && !playing && !updating) { playing = true }
                         .onTapGesture(count: 2) { toggleFavorite() }
                 }
                 Button(action: toggleFavorite) {
@@ -785,7 +791,7 @@ private actor PhotoLibraryPager {
                 NSPredicate(format: "creationDate >= %@ AND creationDate < %@", $0.start as NSDate, $0.end as NSDate)
             })
         } else if mode == .weekAgo {
-            let day = scope.weekAgo.interval
+            let day = scope.previousWeek
             datePredicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", day.start as NSDate, day.end as NSDate)
         }
         fetchLimit = 128
@@ -956,7 +962,7 @@ private final class PhotoLibrary: ObservableObject {
         let mode = swipeMode
         dayScope = OnThisDayScope()
         let scope = dayScope
-        dayReviews = dayReviews.filter { $0.key.hasPrefix(scope.yearPrefix) }
+        dayReviews = scope.retainedHistory(dayReviews)
         authorization = status
         guard hasAccess else {
             changeRelay = nil
@@ -979,12 +985,11 @@ private final class PhotoLibrary: ObservableObject {
             if !preferencesLoaded {
                 LaunchDiagnostics.mark("Review history load started (worker)")
                 let keys = (storageKey, datesKey, dayReviewsKey)
-                let prefix = scope.yearPrefix
                 let stored = await Task.detached(priority: .userInitiated) {
                     let annual = UserDefaults.standard.dictionary(forKey: keys.2) as? [String: [String]] ?? [:]
                     return (UserDefaults.standard.dictionary(forKey: keys.0) as? [String: String] ?? [:],
                             UserDefaults.standard.dictionary(forKey: keys.1) as? [String: Double] ?? [:],
-                            annual.filter { $0.key.hasPrefix(prefix) }.mapValues { Set($0) })
+                            scope.retainedHistory(annual).mapValues { Set($0) })
                 }.value
                 guard !Task.isCancelled, generation == refreshGeneration else { return }
                 LaunchDiagnostics.mark("Review history load returned")
@@ -1094,7 +1099,7 @@ private final class PhotoLibrary: ObservableObject {
 
     func decide(_ asset: PHAsset, section: LibrarySection) {
         let id = asset.localIdentifier
-        let day = swipeMode.reviewKey(for: dayScope).map { key in
+        let day = swipeMode.reviewKey(for: dayScope, captureDate: asset.creationDate).map { key in
             DayReviewUndo(key: key, wasReviewed: dayReviews[key]?.contains(id) ?? false)
         }
         lastAction = .review(id: id, decision: decisions[id], date: decisionDates[id],
@@ -1109,7 +1114,7 @@ private final class PhotoLibrary: ObservableObject {
         lastAction = nil
         decisions.removeValue(forKey: asset.localIdentifier)
         decisionDates.removeValue(forKey: asset.localIdentifier)
-        if let key = swipeMode.reviewKey(for: dayScope) { dayReviews[key]?.remove(asset.localIdentifier) }
+        if let key = swipeMode.reviewKey(for: dayScope, captureDate: asset.creationDate) { dayReviews[key]?.remove(asset.localIdentifier) }
         save(changed: [asset])
     }
 
@@ -1118,7 +1123,7 @@ private final class PhotoLibrary: ObservableObject {
         for asset in items {
             decisions.removeValue(forKey: asset.localIdentifier)
             decisionDates.removeValue(forKey: asset.localIdentifier)
-            if let key = swipeMode.reviewKey(for: dayScope) { dayReviews[key]?.remove(asset.localIdentifier) }
+            if let key = swipeMode.reviewKey(for: dayScope, captureDate: asset.creationDate) { dayReviews[key]?.remove(asset.localIdentifier) }
         }
         save(changed: items)
     }
@@ -1639,11 +1644,13 @@ struct ContentView: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 TabPageTitle(title: "Swipe")
-                if library.swipeMode.usesDateScope {
-                    let target = library.swipeMode.displayScope(for: library.dayScope)
+                if library.swipeMode == .weekAgo {
+                    Text(library.dayScope.previousWeekLabel)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                } else if library.swipeMode == .onThisDay {
                     let captureDate = library.pending.first?.creationDate
-                    let year = captureDate.map { target.calendar.component(.year, from: $0) } ?? target.year
-                    Text("\(target.displayDate) · \(String(year))")
+                    let year = captureDate.map { library.dayScope.calendar.component(.year, from: $0) } ?? library.dayScope.year
+                    Text("\(library.dayScope.displayDate) · \(String(year))")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -1740,12 +1747,11 @@ struct ContentView: View {
                 } else if library.isLoading {
                     ProgressView("Loading photos…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if library.swipeMode == .weekAgo {
-                    let target = library.swipeMode.displayScope(for: library.dayScope)
                     ContentUnavailableView {
-                        Label(library.libraryHasMedia ? "Week Rewind complete" : "No photos from that day",
+                        Label(library.libraryHasMedia ? "Week Rewind complete" : "No photos from this week",
                               systemImage: library.libraryHasMedia ? "checkmark.circle" : "calendar")
                     } description: {
-                        Text("Photos and videos taken on \(target.displayDate), \(String(target.year)) appear here. New matching items will be available to review when added.")
+                        Text("\(library.dayScope.previousWeekLabel). Today is excluded. New matching photos and videos will be available to review when added.")
                     } actions: {
                         Button("Check Again") { library.chooseSwipeMode(.weekAgo) }
                     }
@@ -1784,7 +1790,7 @@ struct ContentView: View {
         let front = depth == 0
         let scale: CGFloat = front ? 1 : 1 - CGFloat(depth) * 0.035 + progress * 0.035
         let lift: CGFloat = front ? 0 : CGFloat(depth) * 10 - progress * 10
-        return MediaCard(asset: asset, size: size, zoom: front ? cardZoom : PhotoZoom(), favorite: library.isFavorite(asset)) { playing = MediaSelection(asset: asset) }
+        return MediaCard(asset: asset, size: size, zoom: front ? cardZoom : PhotoZoom(), favorite: library.isFavorite(asset), livePlaybackEnabled: front && !cardPinching && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && albumTarget == nil && mainInfoTarget == nil && playing == nil) { playing = MediaSelection(asset: asset) }
             .overlay(alignment: removing ? .topTrailing : .topLeading) {
                 if front && abs(offset.width) >= abs(offset.height) {
                     decisionBadge.opacity(Double(progress)).padding(20).allowsHitTesting(false)
@@ -2347,7 +2353,7 @@ private struct CollectionBrowser: View {
             } else { inspect(asset) }
         } label: {
             GeometryReader { geometry in
-                AssetThumbnail(asset: asset, target: CGSize(width: ceil(geometry.size.width * displayScale), height: ceil(210 * displayScale)))
+                AssetThumbnail(asset: asset, target: CGSize(width: ceil(geometry.size.width * displayScale), height: ceil(210 * displayScale)), livePlaybackEnabled: !isSelecting && viewedID != asset.localIdentifier)
                     .frame(width: geometry.size.width, height: 210)
             }
                 .frame(height: 210).frame(maxWidth: .infinity)
@@ -2739,12 +2745,13 @@ private struct MediaCard: View {
     let size: CGSize
     var zoom = PhotoZoom()
     var favorite = false
+    var livePlaybackEnabled = true
     let play: () -> Void
 
     var body: some View {
         ZStack {
             Color(red: 0.08, green: 0.10, blue: 0.14)
-            AssetThumbnail(asset: asset, target: CGSize(width: size.width * 2, height: size.height * 2))
+            AssetThumbnail(asset: asset, target: CGSize(width: size.width * 2, height: size.height * 2), livePlaybackEnabled: livePlaybackEnabled)
                 .frame(width: size.width, height: size.height)
                 .scaleEffect(zoom.scale)
                 .offset(zoom.offset)
@@ -2905,14 +2912,169 @@ private final class ThumbnailLoader: ObservableObject {
     }
 }
 
+/// The still preview remains visible until a deliberate hold requests motion.
+/// No Live Photo data or native player is created while merely browsing a grid.
+private struct LivePhotoPlaybackSurface: UIViewRepresentable {
+    let asset: PHAsset
+    let target: CGSize
+    var enabled = true
+    var fillsBounds = false
+
+    func makeUIView(context: Context) -> LivePhotoPressView { LivePhotoPressView() }
+    func updateUIView(_ view: LivePhotoPressView, context: Context) {
+        view.configure(asset: asset, target: target, enabled: enabled, fillsBounds: fillsBounds)
+    }
+    static func dismantleUIView(_ view: LivePhotoPressView, coordinator: ()) { view.stop() }
+}
+
+private final class LivePhotoPressView: UIView, UIGestureRecognizerDelegate {
+    private var asset: PHAsset?
+    private var target = CGSize.zero
+    private var fillsBounds = false
+    private var playbackEnabled = true
+    private var holding = false
+    private var generation = UUID()
+    private var request: PHImageRequestID?
+    private var liveView: PHLivePhotoView?
+    private var inactiveObserver: NSObjectProtocol?
+    private let indicator = UIActivityIndicatorView(style: .medium)
+    private let message = UILabel()
+    private lazy var hold = UILongPressGestureRecognizer(target: self, action: #selector(handleHold(_:)))
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        clipsToBounds = true
+        hold.minimumPressDuration = 0.35
+        hold.allowableMovement = 12
+        hold.numberOfTouchesRequired = 1
+        // A completed hold consumes the tap, while movement before recognition
+        // fails the hold and lets normal scrolling/swiping proceed.
+        hold.cancelsTouchesInView = true
+        hold.delegate = self
+        addGestureRecognizer(hold)
+        indicator.hidesWhenStopped = true
+        indicator.isUserInteractionEnabled = false
+        addSubview(indicator)
+        message.font = .preferredFont(forTextStyle: .caption1)
+        message.textColor = .white
+        message.backgroundColor = UIColor.black.withAlphaComponent(0.65)
+        message.textAlignment = .center
+        message.numberOfLines = 2
+        message.isUserInteractionEnabled = false
+        message.isHidden = true
+        addSubview(message)
+        isAccessibilityElement = false
+        inactiveObserver = NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.stop()
+        }
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    deinit {
+        if let inactiveObserver { NotificationCenter.default.removeObserver(inactiveObserver) }
+        if let request { PHImageManager.default().cancelImageRequest(request) }
+    }
+
+    func configure(asset: PHAsset, target: CGSize, enabled: Bool, fillsBounds: Bool) {
+        if self.asset?.localIdentifier != asset.localIdentifier || !enabled { stop() }
+        self.asset = asset
+        self.target = target
+        self.fillsBounds = fillsBounds
+        playbackEnabled = enabled
+        isUserInteractionEnabled = enabled
+        hold.isEnabled = enabled
+        liveView?.contentMode = fillsBounds ? .scaleAspectFill : .scaleAspectFit
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        liveView?.frame = bounds
+        indicator.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        message.frame = CGRect(x: 8, y: max(0, bounds.midY - 22), width: max(0, bounds.width - 16), height: 44)
+    }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { stop() }
+    }
+
+    @objc private func handleHold(_ gesture: UILongPressGestureRecognizer) {
+        switch gesture.state {
+        case .began: begin()
+        case .ended, .cancelled, .failed: stop()
+        default: break
+        }
+    }
+
+    private func begin() {
+        guard playbackEnabled, let asset, window != nil else { return }
+        stop()
+        holding = true
+        let token = generation
+        let player = PHLivePhotoView(frame: bounds)
+        player.contentMode = fillsBounds ? .scaleAspectFill : .scaleAspectFit
+        player.isUserInteractionEnabled = false
+        player.isMuted = false
+        player.alpha = 0
+        insertSubview(player, at: 0)
+        liveView = player
+        indicator.startAnimating()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let options = PHLivePhotoRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.isNetworkAccessAllowed = true // Only after an intentional hold.
+        let size = CGSize(width: max(1, target.width), height: max(1, target.height))
+        request = PHImageManager.default().requestLivePhoto(for: asset, targetSize: size,
+            contentMode: fillsBounds ? .aspectFill : .aspectFit, options: options) { [weak self] photo, info in
+            let degraded = (info?[PHLivePhotoInfoIsDegradedKey] as? Bool) == true
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.holding, self.generation == token, self.window != nil, self.request != nil else { return }
+                guard !degraded else { return }
+                self.request = nil
+                self.indicator.stopAnimating()
+                if let photo {
+                    self.liveView?.livePhoto = photo
+                    self.liveView?.alpha = 1
+                    self.liveView?.startPlayback(with: .full)
+                } else {
+                    self.message.text = "Live Photo unavailable"
+                    self.message.isHidden = false
+                }
+            }
+        }
+    }
+
+    func stop() {
+        holding = false
+        generation = UUID()
+        if let request { PHImageManager.default().cancelImageRequest(request) }
+        request = nil
+        liveView?.stopPlayback()
+        liveView?.livePhoto = nil
+        liveView?.removeFromSuperview()
+        liveView = nil
+        indicator.stopAnimating()
+        message.isHidden = true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        // Preserve the existing two-finger zoom/pan gestures.
+        if other is UIPinchGestureRecognizer { return true }
+        if let pan = other as? UIPanGestureRecognizer { return pan.minimumNumberOfTouches >= 2 }
+        return false
+    }
+}
+
 private struct AssetThumbnail: View {
     let asset: PHAsset
     let target: CGSize
+    let livePlaybackEnabled: Bool
     @StateObject private var loader: ThumbnailLoader
 
-    init(asset: PHAsset, target: CGSize) {
+    init(asset: PHAsset, target: CGSize, livePlaybackEnabled: Bool = true) {
         self.asset = asset
         self.target = target
+        self.livePlaybackEnabled = livePlaybackEnabled
         _loader = StateObject(wrappedValue: ThumbnailLoader(asset: asset))
     }
 
@@ -2925,6 +3087,20 @@ private struct AssetThumbnail: View {
                     .font(.caption).foregroundStyle(.secondary).padding()
             } else { ProgressView().tint(.white) }
         }
+        .overlay {
+            if asset.mediaSubtypes.contains(.photoLive) {
+                LivePhotoPlaybackSurface(asset: asset, target: target, enabled: livePlaybackEnabled)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if asset.mediaSubtypes.contains(.photoLive) {
+                Image(systemName: "livephoto").font(.caption.weight(.semibold))
+                    .foregroundStyle(.white).padding(6)
+                    .background(.black.opacity(0.45), in: Circle()).padding(8)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+        .accessibilityHint(asset.mediaSubtypes.contains(.photoLive) ? "Touch and hold to play Live Photo" : "")
         .onAppear { loader.load(asset: asset, target: target) }
         .onChange(of: PhotoPreviewCache.shared.key(asset)) { _, _ in loader.load(asset: asset, target: target) }
         .onChange(of: target) { _, size in loader.load(asset: asset, target: size) }
@@ -3108,7 +3284,7 @@ private struct CollectionDetail: View {
             GeometryReader { geometry in
                 if let returningAsset {
                     let origin = geometry.frame(in: .global).origin
-                    AssetThumbnail(asset: returningAsset, target: CGSize(width: 1200, height: 1600))
+                    AssetThumbnail(asset: returningAsset, target: CGSize(width: 1200, height: 1600), livePlaybackEnabled: false)
                         .frame(width: max(1, returnFrame.width), height: max(1, returnFrame.height))
                         .clipShape(RoundedRectangle(cornerRadius: 16))
                         .position(x: returnFrame.midX - origin.x, y: returnFrame.midY - origin.y)
@@ -3449,7 +3625,7 @@ private struct CollectionDetail: View {
 
     private func detailPage(_ asset: PHAsset, size: CGSize) -> some View {
         ZStack {
-            AssetThumbnail(asset: asset, target: CGSize(width: 1200, height: 1600))
+            AssetThumbnail(asset: asset, target: CGSize(width: 1200, height: 1600), livePlaybackEnabled: asset.localIdentifier == currentID && returningAsset == nil && !pinching && !isDeleting && !isRestoring && !isUpdatingMedia && !sharing.isPreparing && infoTarget == nil && albumSelection == nil && confirmation == nil && playing == nil)
                 .frame(width: max(0, size.width - 32), height: size.height)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .scaleEffect(asset.localIdentifier == currentID && !reduceMotion ? max(0.75, 1 - returnDrag.height / 1800) : 1)

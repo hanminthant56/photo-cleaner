@@ -17,25 +17,23 @@ enum SwipeReviewMode: String, CaseIterable, Identifiable {
         switch self {
         case .all: return "Review the photos and videos waiting in your queue."
         case .onThisDay: return "Revisit this date across the years, with a fresh review each year."
-        case .weekAgo: return "Review photos and videos taken exactly one week ago."
+        case .weekAgo: return "Review the previous seven days, excluding today."
         }
     }
 
-    func displayScope(for today: OnThisDayScope) -> OnThisDayScope {
-        self == .weekAgo ? today.weekAgo : today
-    }
-
-    func reviewKey(for today: OnThisDayScope) -> String? {
+    func reviewKey(for today: OnThisDayScope, captureDate: Date? = nil) -> String? {
         switch self {
         case .all: return nil
         case .onThisDay: return today.key // Existing saved progress remains valid.
-        case .weekAgo: return today.key + "/week"
+        case .weekAgo:
+            guard let captureDate, today.matchesPreviousWeek(captureDate) else { return nil }
+            return OnThisDayScope(now: captureDate, timeZone: today.timeZone).key + "/week"
         }
     }
 
     func needsReview(id: String, captureDate: Date?, today: OnThisDayScope, history: [String: Set<String>]) -> Bool {
-        guard let key = reviewKey(for: today) else { return false }
-        let matches = self == .weekAgo ? today.weekAgo.matchesExactDay(captureDate) : today.matches(captureDate)
+        guard let key = reviewKey(for: today, captureDate: captureDate) else { return false }
+        let matches = self == .weekAgo ? today.matchesPreviousWeek(captureDate) : today.matches(captureDate)
         return matches && !(history[key]?.contains(id) ?? false)
     }
 }
@@ -64,15 +62,33 @@ struct OnThisDayScope: Equatable {
     var startOfDay: Date {
         calendar.date(from: DateComponents(year: year, month: month, day: day))!
     }
-    var interval: DateInterval {
-        DateInterval(start: startOfDay, end: calendar.date(byAdding: .day, value: 1, to: startOfDay)!)
+    /// The previous seven complete local calendar days; today is excluded.
+    var previousWeek: DateInterval {
+        DateInterval(start: calendar.date(byAdding: .day, value: -7, to: startOfDay)!, end: startOfDay)
     }
-    var weekAgo: OnThisDayScope {
-        OnThisDayScope(now: calendar.date(byAdding: .day, value: -7, to: startOfDay)!, timeZone: timeZone)
-    }
-    func matchesExactDay(_ date: Date?) -> Bool {
+    func matchesPreviousWeek(_ date: Date?) -> Bool {
         guard let date else { return false }
-        return date >= interval.start && date < interval.end
+        let range = previousWeek
+        return date >= range.start && date < range.end
+    }
+    var previousWeekLabel: String {
+        let formatter = DateIntervalFormatter()
+        formatter.calendar = calendar; formatter.timeZone = timeZone
+        formatter.dateStyle = .medium; formatter.timeStyle = .none
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: startOfDay)!
+        return formatter.string(from: previousWeek.start, to: yesterday)
+    }
+
+    /// Capture-day keys preserve progress as the rolling window advances.
+    /// Retain week marks across January's boundary but discard expired days.
+    func retainedHistory<Value>(_ history: [String: Value]) -> [String: Value] {
+        let weekKeys = Set((1...7).map { offset in
+            let date = calendar.date(byAdding: .day, value: -offset, to: startOfDay)!
+            return OnThisDayScope(now: date, timeZone: timeZone).key + "/week"
+        })
+        return history.filter { key, _ in
+            key.hasSuffix("/week") ? weekKeys.contains(key) : key.hasPrefix(yearPrefix)
+        }
     }
 
     var key: String { String(format: "%04d-%02d-%02d", year, month, day) }

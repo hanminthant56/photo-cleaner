@@ -451,6 +451,8 @@ private struct BrowsableAlbum: Identifiable {
 
 @MainActor
 private final class AlbumManagementController: ObservableObject {
+    @Published var addTarget: BrowsableAlbum?
+    @Published var notice: String?
     @Published var renameTarget: BrowsableAlbum?
     @Published var deleteTarget: BrowsableAlbum?
     @Published var deleting = false
@@ -472,6 +474,9 @@ private struct AlbumContextActions: View {
     @ObservedObject var manager: AlbumManagementController
     var body: some View {
         if album.collection.assetCollectionType == .album {
+            if album.collection.canPerform(.addContent) {
+                Button("Add Photos", systemImage: "photo.badge.plus") { manager.addTarget = album }
+            }
             if album.collection.canPerform(.rename) {
                 Button("Rename Album", systemImage: "pencil") { manager.renameTarget = album }
             }
@@ -491,6 +496,24 @@ private struct AlbumManagementDialogs: ViewModifier {
             .overlay {
                 if manager.deleting { ProgressView("Deleting album…").padding().background(.regularMaterial, in: Capsule()) }
             }
+            .sheet(item: $manager.addTarget) { target in
+                AlbumAddPhotosSheet(library: library, album: target) { added, skipped in
+                    manager.notice = added == 0 ? "Already in this album" : "\(added) added" + (skipped > 0 ? " · \(skipped) already there" : "")
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let notice = manager.notice {
+                    Label(notice, systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold)).padding(12)
+                        .background(.regularMaterial, in: Capsule()).padding()
+                        .allowsHitTesting(false)
+                }
+            }
+            .task(id: manager.notice) {
+                guard manager.notice != nil else { return }
+                do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
+                manager.notice = nil
+            }
             .sheet(item: $manager.renameTarget) { AlbumRenameSheet(library: library, album: $0) }
             .confirmationDialog("Delete Album?", isPresented: Binding(get: { manager.deleteTarget != nil }, set: { if !$0 { manager.deleteTarget = nil } }), titleVisibility: .visible) {
                 if let album = manager.deleteTarget {
@@ -503,6 +526,165 @@ private struct AlbumManagementDialogs: ViewModifier {
             .alert("Couldn’t Delete Album", isPresented: Binding(get: { manager.error != nil }, set: { if !$0 { manager.error = nil } })) {
                 Button("OK", role: .cancel) { manager.error = nil }
             } message: { Text(manager.error ?? "") }
+    }
+}
+
+/// A Photos-backed picker can enforce the cleaner's staged-removal exclusion;
+/// PHPicker cannot filter out an arbitrary set of the app's local asset IDs.
+private struct AlbumAddPhotosSheet: View {
+    @ObservedObject var library: PhotoLibrary
+    let album: BrowsableAlbum
+    let saved: (Int, Int) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.displayScale) private var displayScale
+    @State private var pager = AlbumContentsPager()
+    @State private var assets: [PHAsset] = []
+    @State private var checked: Set<String> = []
+    @State private var excluded: Set<String> = []
+    @State private var ready = false
+    @State private var loading = false
+    @State private var hasMore = true
+    @State private var saving = false
+    @State private var closed = false
+    @State private var error: String?
+    private var chosen: [PHAsset] { assets.filter { checked.contains($0.localIdentifier) } }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Select photos and videos for “\(album.title)”.")
+                        .font(.subheadline).foregroundStyle(.secondary).padding(.horizontal, 16)
+                    Text("Items in Recently Removed are hidden.")
+                        .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
+                    if library.authorization == .limited {
+                        Text("Limited Photos access: only the items you allow are shown.")
+                            .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
+                    }
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
+                        ForEach(assets, id: \.localIdentifier) { asset in cell(asset) }
+                    }
+                    if !ready || hasMore {
+                        ProgressView("Loading photos…").frame(maxWidth: .infinity).padding()
+                            .task { if ready { await loadMore() } }
+                    } else if assets.isEmpty {
+                        ContentUnavailableView("No Photos Available", systemImage: "photo.on.rectangle",
+                            description: Text("No accessible photos or videos are available outside Recently Removed."))
+                    }
+                }
+                .padding(.vertical, 12)
+            }
+            .navigationTitle("Add Photos").navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Add") { add() }.disabled(checked.isEmpty || saving || !ready)
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                Text("\(checked.count) selected").font(.subheadline).monospacedDigit()
+                    .frame(maxWidth: .infinity).padding(14).background(.regularMaterial)
+            }
+            .overlay { if saving { ProgressView("Adding to album…").padding().background(.regularMaterial, in: Capsule()) } }
+        }
+        .presentationDetents([.large])
+        .interactiveDismissDisabled(saving)
+        .task {
+            while !library.hasLoadedSnapshot {
+                guard library.hasAccess else {
+                    ready = true; hasMore = false
+                    error = "Allow Photos access before adding items to an album."
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+            let decisions = library.decisions
+            let ids = await Task.detached(priority: .userInitiated) {
+                Set(decisions.compactMap { $0.value == LibrarySection.removed.rawValue ? $0.key : nil })
+            }.value
+            guard !Task.isCancelled, !closed else { return }
+            excluded = ids
+            ready = true
+            await loadMore()
+        }
+        .onChange(of: library.reviewRevision) { _, _ in
+            let staged = Set(assets.filter { library.decisions[$0.localIdentifier] == LibrarySection.removed.rawValue }.map(\.localIdentifier))
+            hide(staged)
+        }
+        .onChange(of: library.deletionRevision) { old, _ in hide(library.deletedIDs(since: old)) }
+        .onDisappear { closed = true }
+        .alert("Couldn’t Add Photos", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK", role: .cancel) { error = nil }
+        } message: { Text(error ?? "") }
+    }
+
+    private func cell(_ asset: PHAsset) -> some View {
+        Button {
+            if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
+        } label: {
+            GeometryReader { geometry in
+                AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale), livePlaybackEnabled: !saving)
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .background(.white.opacity(0.05))
+                    .overlay(alignment: .bottomLeading) {
+                        if asset.mediaType == .video {
+                            Image(systemName: "play.fill").font(.caption).padding(8).shadow(radius: 3)
+                        }
+                    }
+            }
+            .aspectRatio(1, contentMode: .fit)
+            .modifier(MediaSelectionBadge(selecting: true, checked: checked.contains(asset.localIdentifier)))
+        }
+        .buttonStyle(.plain).disabled(saving)
+        .accessibilityLabel(asset.mediaType == .video ? "Video" : "Photo")
+        .accessibilityValue(checked.contains(asset.localIdentifier) ? "Selected" : "Not selected")
+        .onAppear { if asset.localIdentifier == assets.last?.localIdentifier { Task { await loadMore() } } }
+    }
+
+    private func hide(_ ids: Set<String>) {
+        excluded.formUnion(ids)
+        assets.removeAll { ids.contains($0.localIdentifier) }
+        checked.subtract(ids)
+    }
+
+    @MainActor private func loadMore() async {
+        guard ready, !loading, hasMore, !closed, !saving else { return }
+        loading = true
+        defer { loading = false }
+        while hasMore && !closed && !Task.isCancelled {
+            let page = await pager.next(excluding: excluded)
+            guard !closed else { return }
+            let known = Set(assets.map(\.localIdentifier))
+            let available = page.assets.filter {
+                !known.contains($0.localIdentifier) && !excluded.contains($0.localIdentifier) &&
+                library.decisions[$0.localIdentifier] != LibrarySection.removed.rawValue
+            }
+            // Keep a consumed page even if the footer scrolled offscreen and its
+            // task was cancelled; otherwise the actor cursor could skip items.
+            assets.append(contentsOf: available)
+            hasMore = page.hasMore
+            if !available.isEmpty { break }
+            await Task.yield()
+        }
+    }
+
+    private func add() {
+        guard !saving, !chosen.isEmpty else { return }
+        let items = chosen
+        guard items.allSatisfy({ library.decisions[$0.localIdentifier] != LibrarySection.removed.rawValue }) else {
+            error = "Items in Recently Removed can’t be added here. Update your selection and try again."
+            return
+        }
+        saving = true
+        Task { @MainActor in
+            defer { saving = false }
+            do {
+                let count = try await library.add(items, to: album.collection)
+                saved(count, items.count - count)
+                dismiss()
+            } catch { self.error = error.localizedDescription }
+        }
     }
 }
 
@@ -578,18 +760,22 @@ private actor AlbumContentsPager {
     private var result: PHFetchResult<PHAsset>?
     private var cursor = 0
 
-    func next(in album: PHAssetCollection) -> (assets: [PHAsset], hasMore: Bool) {
+    func next(in album: PHAssetCollection? = nil, excluding excludedIDs: Set<String> = []) -> (assets: [PHAsset], hasMore: Bool) {
         if result == nil {
             let options = PHFetchOptions()
             options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             options.wantsIncrementalChangeDetails = false
-            result = PHAsset.fetchAssets(in: album, options: options)
+            if let album { result = PHAsset.fetchAssets(in: album, options: options) }
+            else { result = PHAsset.fetchAssets(with: options) }
         }
         guard let result else { return ([], false) }
         let end = min(cursor + 64, result.count)
         var assets: [PHAsset] = []
-        for index in cursor..<end { assets.append(result.object(at: index)) }
+        for index in cursor..<end {
+            let asset = result.object(at: index)
+            if !excludedIDs.contains(asset.localIdentifier) { assets.append(asset) }
+        }
         cursor = end
         return (assets, cursor < result.count)
     }
@@ -1650,22 +1836,27 @@ private final class PhotoLibrary: ObservableObject {
     }
 
     func add(_ assets: [PHAsset], to album: PHAssetCollection, recordReviewUndo: Bool = false) async throws -> Int {
-        guard album.canPerform(.addContent) else {
-            throw NSError(domain: "PhotoCleaner", code: 3, userInfo: [NSLocalizedDescriptionKey: "This album can’t be edited. Choose another album."])
-        }
-        let existing = PHAsset.fetchAssets(in: album, options: nil)
-        var ids: Set<String> = []
-        existing.enumerateObjects { asset, _, _ in ids.insert(asset.localIdentifier) }
-        let missing = assets.filter { ids.insert($0.localIdentifier).inserted }
+        let id = album.localIdentifier
+        let resolved = try await Task.detached(priority: .userInitiated) { () throws -> (PHAssetCollection, [PHAsset]) in
+            guard let current = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject,
+                  current.assetCollectionType == .album, current.canPerform(.addContent) else {
+                throw NSError(domain: "PhotoCleaner", code: 3, userInfo: [NSLocalizedDescriptionKey: "This album can’t be edited. Choose another album."])
+            }
+            let existing = PHAsset.fetchAssets(in: current, options: nil)
+            var seen: Set<String> = []
+            let missing = assets.filter { seen.insert($0.localIdentifier).inserted && existing.index(of: $0) == NSNotFound }
+            return (current, missing)
+        }.value
+        let missing = resolved.1
         if !missing.isEmpty {
             try await PHPhotoLibrary.shared().performChanges {
-                PHAssetCollectionChangeRequest(for: album)?.addAssets(missing as NSArray)
+                PHAssetCollectionChangeRequest(for: resolved.0)?.addAssets(missing as NSArray)
             }
         }
         if recordReviewUndo {
-            for asset in missing { addedAlbumForReview[asset.localIdentifier] = album.localIdentifier }
+            for asset in missing { addedAlbumForReview[asset.localIdentifier] = id }
         } else { lastAction = nil }
-        await rememberAlbum(album.localIdentifier)
+        await rememberAlbum(id)
         reviewRevision += 1
         if !missing.isEmpty { albumRevision += 1 }
         return missing.count

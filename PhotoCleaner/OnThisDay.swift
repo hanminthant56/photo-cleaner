@@ -151,3 +151,26 @@ struct OnThisDayScope: Equatable {
         matches(captureDate) && !(history[key]?.contains(id) ?? false)
     }
 }
+
+/// Applies only the changed edge of a range. Reversal restores the original
+/// selection, supporting both selecting and deselecting without full-grid scans.
+enum GridSelectionPolicy {
+    static func paint(current: Set<String>, baseline: Set<String>, ids: [String], anchor: Int,
+                      previous: Int?, end: Int, adding: Bool) -> Set<String> {
+        guard ids.indices.contains(anchor), ids.indices.contains(end) else { return current }
+        let range = min(anchor, end)...max(anchor, end)
+        let old = previous.map { min(anchor, $0)...max(anchor, $0) }
+        let lower = min(previous ?? anchor, end), upper = max(previous ?? anchor, end)
+        var result = current
+        for index in lower...upper where ids.indices.contains(index) {
+            let id = ids[index]
+            let now = range.contains(index), before = old?.contains(index) ?? false
+            if now && !before {
+                if adding { result.insert(id) } else { result.remove(id) }
+            } else if before && !now {
+                if baseline.contains(id) { result.insert(id) } else { result.remove(id) }
+            }
+        }
+        return result
+    }
+}

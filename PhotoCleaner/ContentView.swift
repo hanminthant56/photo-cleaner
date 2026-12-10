@@ -328,6 +328,83 @@ private struct MediaSelectionBadge: ViewModifier {
     }
 }
 
+/// One range-paint gesture for all gallery grids. A sideways start selects;
+/// ordinary vertical movement continues scrolling until a range is anchored.
+private struct GridDragSelection: ViewModifier {
+    let ids: [String]
+    let enabled: Bool
+    @Binding var checked: Set<String>
+    @State private var frames: [String: CGRect] = [:]
+    @State private var positions: [String: Int] = [:]
+    @State private var anchor: Int?
+    @State private var previous: Int?
+    @State private var baseline: Set<String> = []
+    @State private var adding = true
+    @State private var location: CGPoint?
+    @GestureState private var touching = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(SelectionAutoScroller(location: location, active: anchor != nil && touching))
+            .onPreferenceChange(CollectionFrames.self) { values in
+                frames = values
+                if let location { paint(at: location) }
+            }
+            .scrollDisabled(anchor != nil)
+            .simultaneousGesture(DragGesture(minimumDistance: 12, coordinateSpace: .global)
+                .updating($touching) { _, active, _ in active = true }
+                .onChanged { value in
+                    guard enabled else { return }
+                    if anchor == nil {
+                        guard abs(value.translation.width) > abs(value.translation.height),
+                              let id = frames.first(where: { $0.value.contains(value.startLocation) })?.key,
+                              let start = positions[id] else { return }
+                        anchor = start; baseline = checked; adding = !checked.contains(id)
+                    }
+                    location = value.location
+                    paint(at: value.location)
+                }
+                .onEnded { _ in reset() })
+            .onAppear { indexItems() }
+            .onChange(of: ids) { old, new in
+                // Keep a drag alive when edge scrolling loads another page.
+                if new.count < old.count || Array(new.prefix(old.count)) != old { reset() }
+                indexItems()
+            }
+            .onChange(of: enabled) { _, value in if !value { reset() } }
+            .onChange(of: touching) { _, value in if !value { reset() } }
+            .onDisappear { reset() }
+    }
+
+    private func indexItems() {
+        positions = Dictionary(ids.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+    }
+    private func paint(at point: CGPoint) {
+        guard enabled, let anchor else { return }
+        let id = frames.first(where: { $0.value.contains(point) })?.key
+            ?? frames.min(by: { distance(to: $0.value, from: point) < distance(to: $1.value, from: point) })?.key
+        guard let id, let end = positions[id], end != previous else { return }
+        checked = GridSelectionPolicy.paint(current: checked, baseline: baseline, ids: ids,
+            anchor: anchor, previous: previous, end: end, adding: adding)
+        previous = end
+    }
+    private func distance(to frame: CGRect, from point: CGPoint) -> CGFloat {
+        let dx = max(max(frame.minX - point.x, 0), point.x - frame.maxX)
+        let dy = max(max(frame.minY - point.y, 0), point.y - frame.maxY)
+        return dx * dx + dy * dy
+    }
+    private func reset() { anchor = nil; previous = nil; location = nil; baseline = [] }
+}
+
+private struct GridCellFrame: ViewModifier {
+    let id: String
+    func body(content: Content) -> some View {
+        content.background(GeometryReader { geometry in
+            Color.clear.preference(key: CollectionFrames.self, value: [id: geometry.frame(in: .global)])
+        })
+    }
+}
+
 private struct DuplicatePhotosPage: View {
     @ObservedObject var library: PhotoLibrary
     @Environment(\.scenePhase) private var scenePhase
@@ -371,6 +448,7 @@ private struct DuplicatePhotosPage: View {
                                     DuplicatePhotoThumbnail(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy)
                                         .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
                                 }
+                                .modifier(GridCellFrame(id: asset.localIdentifier))
                                 .buttonStyle(.plain).disabled(busy)
                                 .accessibilityLabel("Duplicate photo")
                                 .accessibilityValue((selecting ? (checked.contains(asset.localIdentifier) ? "Selected" : "Not selected") : "") + (library.isFavorite(asset) ? ", Favorite" : ""))
@@ -381,15 +459,16 @@ private struct DuplicatePhotosPage: View {
             }
             .padding(20)
         }
+        .modifier(GridDragSelection(ids: scan.groups.flatMap(\.assets).map(\.localIdentifier), enabled: selecting && !busy && !scan.running, checked: $checked))
         .safeAreaInset(edge: .bottom) {
-            if selecting {
+            if selecting && !chosen.isEmpty {
                 VStack(spacing: 6) {
                     Text("\(chosen.count) selected").font(.caption).foregroundStyle(.secondary)
                     LibraryMediaActionBar(library: library, assets: chosen, busyChanged: { busy = $0 }, deleted: removeDeleted)
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, 10)
                 .background(Color(red: 0.035, green: 0.055, blue: 0.09))
-            }
+            } else if selecting { Color.clear.frame(height: 86) }
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -451,12 +530,31 @@ private struct BrowsableAlbum: Identifiable {
 
 @MainActor
 private final class AlbumManagementController: ObservableObject {
+    enum Option { case add(BrowsableAlbum), rename(BrowsableAlbum), delete(BrowsableAlbum) }
+    @Published var optionsTarget: BrowsableAlbum?
+    private var pendingOption: Option?
     @Published var addTarget: BrowsableAlbum?
     @Published var notice: String?
     @Published var renameTarget: BrowsableAlbum?
     @Published var deleteTarget: BrowsableAlbum?
     @Published var deleting = false
     @Published var error: String?
+
+    func showOptions(_ album: BrowsableAlbum) {
+        pendingOption = nil
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        optionsTarget = album
+    }
+    func choose(_ option: Option) { pendingOption = option; optionsTarget = nil }
+    func presentQueuedOption() {
+        guard let option = pendingOption else { return }
+        pendingOption = nil
+        switch option {
+        case let .add(album): addTarget = album
+        case let .rename(album): renameTarget = album
+        case let .delete(album): deleteTarget = album
+        }
+    }
 
     func delete(_ album: BrowsableAlbum, library: PhotoLibrary) {
         deleteTarget = nil
@@ -472,18 +570,37 @@ private final class AlbumManagementController: ObservableObject {
 private struct AlbumContextActions: View {
     let album: BrowsableAlbum
     @ObservedObject var manager: AlbumManagementController
+    private var editable: Bool { album.collection.assetCollectionType == .album }
     var body: some View {
-        if album.collection.assetCollectionType == .album {
-            if album.collection.canPerform(.addContent) {
-                Button("Add Photos", systemImage: "photo.badge.plus") { manager.addTarget = album }
+        Button("Add Photos", systemImage: "photo.badge.plus") { manager.choose(.add(album)) }
+            .disabled(!editable || !album.collection.canPerform(.addContent))
+        Button("Rename Album", systemImage: "pencil") { manager.choose(.rename(album)) }
+            .disabled(!editable || !album.collection.canPerform(.rename))
+        Button("Delete Album", systemImage: "trash", role: .destructive) { manager.choose(.delete(album)) }
+            .disabled(!editable || !album.collection.canPerform(.delete))
+    }
+}
+
+private struct AlbumOptionsSheet: View {
+    let album: BrowsableAlbum
+    @ObservedObject var manager: AlbumManagementController
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    AlbumContextActions(album: album, manager: manager)
+                } footer: {
+                    if album.collection.assetCollectionType != .album {
+                        Text("This collection is managed by Apple Photos.")
+                    }
+                }
             }
-            if album.collection.canPerform(.rename) {
-                Button("Rename Album", systemImage: "pencil") { manager.renameTarget = album }
-            }
-            if album.collection.canPerform(.delete) {
-                Button("Delete Album", systemImage: "trash", role: .destructive) { manager.deleteTarget = album }
-            }
+            .navigationTitle(album.title).navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { manager.optionsTarget = nil } } }
         }
+        .presentationDetents([.height(300), .medium])
+        .presentationDragIndicator(.visible)
     }
 }
 
@@ -495,6 +612,9 @@ private struct AlbumManagementDialogs: ViewModifier {
             .allowsHitTesting(!manager.deleting)
             .overlay {
                 if manager.deleting { ProgressView("Deleting album…").padding().background(.regularMaterial, in: Capsule()) }
+            }
+            .sheet(item: $manager.optionsTarget, onDismiss: { manager.presentQueuedOption() }) {
+                AlbumOptionsSheet(album: $0, manager: manager)
             }
             .sheet(item: $manager.addTarget) { target in
                 AlbumAddPhotosSheet(library: library, album: target) { added, skipped in
@@ -574,6 +694,7 @@ private struct AlbumAddPhotosSheet: View {
                 }
                 .padding(.vertical, 12)
             }
+            .modifier(GridDragSelection(ids: assets.map(\.localIdentifier), enabled: ready && !saving, checked: $checked))
             .navigationTitle("Add Photos").navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
             .toolbar {
@@ -624,7 +745,7 @@ private struct AlbumAddPhotosSheet: View {
             if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
         } label: {
             GeometryReader { geometry in
-                AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale), livePlaybackEnabled: !saving)
+                AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale), livePlaybackEnabled: false)
                     .frame(width: geometry.size.width, height: geometry.size.height)
                     .background(.white.opacity(0.05))
                     .overlay(alignment: .bottomLeading) {
@@ -636,6 +757,7 @@ private struct AlbumAddPhotosSheet: View {
             .aspectRatio(1, contentMode: .fit)
             .modifier(MediaSelectionBadge(selecting: true, checked: checked.contains(asset.localIdentifier)))
         }
+        .modifier(GridCellFrame(id: asset.localIdentifier))
         .buttonStyle(.plain).disabled(saving)
         .accessibilityLabel(asset.mediaType == .video ? "Video" : "Photo")
         .accessibilityValue(checked.contains(asset.localIdentifier) ? "Selected" : "Not selected")
@@ -874,6 +996,10 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Utilities").font(.title2.bold())
             VStack(spacing: 0) {
+                NavigationLink { AlbumContentsPage(library: library, album: nil) } label: {
+                    utilityLabel("All Photos", symbol: "photo.on.rectangle", color: .mint)
+                }
+                Divider().padding(.leading, 48)
                 if let favorites = groups.system.first(where: { $0.collection.assetCollectionSubtype == .smartAlbumFavorites }) {
                     NavigationLink { AlbumContentsPage(library: library, album: favorites) } label: {
                         utilityLabel("Favorites", symbol: "heart.fill", color: .pink)
@@ -953,6 +1079,7 @@ private struct AlbumCarouselSection: View {
     let coverRevision: UUID
     var sourceType: PHAssetCollectionType = .album
     @StateObject private var manager = AlbumManagementController()
+    @State private var openedAlbum: BrowsableAlbum?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -974,9 +1101,7 @@ private struct AlbumCarouselSection: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 12) {
                         ForEach(albums) { album in
-                            NavigationLink {
-                                AlbumContentsPage(library: library, album: album)
-                            } label: {
+                            Button { openedAlbum = album } label: {
                                 AlbumCover(album: album, revision: coverRevision)
                                     .frame(width: 156, height: 184)
                                     .overlay(alignment: .bottom) {
@@ -990,7 +1115,8 @@ private struct AlbumCarouselSection: View {
                                     .clipShape(RoundedRectangle(cornerRadius: 22))
                             }
                             .buttonStyle(.plain)
-                            .contextMenu { AlbumContextActions(album: album, manager: manager) }
+                            .highPriorityGesture(LongPressGesture(minimumDuration: 0.45, maximumDistance: 12).onEnded { _ in manager.showOptions(album) })
+                            .accessibilityAction(named: Text("Album options")) { manager.showOptions(album) }
                             .accessibilityLabel(album.title)
                             .accessibilityHint("Open album photos and videos")
                         }
@@ -1002,6 +1128,9 @@ private struct AlbumCarouselSection: View {
             }
         }
         .modifier(AlbumManagementDialogs(library: library, manager: manager))
+        .navigationDestination(isPresented: Binding(get: { openedAlbum != nil }, set: { if !$0 { openedAlbum = nil } })) {
+            if let openedAlbum { AlbumContentsPage(library: library, album: openedAlbum) }
+        }
     }
 }
 
@@ -1012,23 +1141,27 @@ private struct AlbumCategoryList: View {
     let coverRevision: UUID
     var sourceType: PHAssetCollectionType = .album
     @StateObject private var manager = AlbumManagementController()
+    @State private var openedAlbum: BrowsableAlbum?
     @State private var refreshedAlbums: [BrowsableAlbum]?
     private var displayedAlbums: [BrowsableAlbum] { refreshedAlbums ?? albums }
 
     var body: some View {
         List {
             ForEach(displayedAlbums) { album in
-                NavigationLink {
-                    AlbumContentsPage(library: library, album: album)
-                } label: {
+                Button { openedAlbum = album } label: {
                     HStack(spacing: 14) {
                         AlbumCover(album: album, revision: coverRevision)
                             .frame(width: 64, height: 64)
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                         Text(album.title).font(.body).padding(.vertical, 8)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     }
+                    .contentShape(Rectangle())
                 }
-                .contextMenu { AlbumContextActions(album: album, manager: manager) }
+                .buttonStyle(.plain)
+                .highPriorityGesture(LongPressGesture(minimumDuration: 0.45, maximumDistance: 12).onEnded { _ in manager.showOptions(album) })
+                .accessibilityAction(named: Text("Album options")) { manager.showOptions(album) }
             }
         }
         .overlay {
@@ -1037,6 +1170,9 @@ private struct AlbumCategoryList: View {
             }
         }
         .modifier(AlbumManagementDialogs(library: library, manager: manager))
+        .navigationDestination(isPresented: Binding(get: { openedAlbum != nil }, set: { if !$0 { openedAlbum = nil } })) {
+            if let openedAlbum { AlbumContentsPage(library: library, album: openedAlbum) }
+        }
         .task(id: "\(library.albumRevision)-\(library.libraryChangeRevision)") {
             let fetched = await Task.detached(priority: .userInitiated) { AlbumGroups.fetch() }.value
             guard !Task.isCancelled else { return }
@@ -1100,7 +1236,7 @@ private struct AlbumCoverImage: View {
 
 private struct AlbumContentsPage: View {
     @ObservedObject var library: PhotoLibrary
-    let album: BrowsableAlbum
+    let album: BrowsableAlbum?
     @Environment(\.displayScale) private var displayScale
     @State private var pager = AlbumContentsPager()
     @State private var assets: [PHAsset] = []
@@ -1110,7 +1246,9 @@ private struct AlbumContentsPage: View {
     @State private var selecting = false
     @State private var checked: Set<String> = []
     @State private var busy = false
+    @State private var visible = true
     @State private var excludedFromPager: Set<String> = []
+    private var title: String { album?.title ?? "All Photos" }
     private var chosen: [PHAsset] { assets.filter { checked.contains($0.localIdentifier) } }
 
     var body: some View {
@@ -1126,19 +1264,22 @@ private struct AlbumContentsPage: View {
                     .onAppear { Task { await loadMore() } }
             } else if assets.isEmpty {
                 ContentUnavailableView("No Photos or Videos", systemImage: "photo.on.rectangle",
-                    description: Text("This album is empty or its items aren’t included in your Photos access."))
+                    description: Text(album == nil ? "No accessible items are available outside Recently Removed." : "This album is empty or its items aren’t included in your Photos access."))
                     .padding(.top, 48)
             }
         }
+        .modifier(GridDragSelection(ids: assets.map(\.localIdentifier), enabled: selecting && !busy, checked: $checked))
         .safeAreaInset(edge: .bottom) {
             if selecting {
-                VStack(spacing: 6) {
-                    Text("\(chosen.count) selected").font(.caption).foregroundStyle(.secondary)
-                    LibraryMediaActionBar(library: library, assets: chosen, sourceAlbum: album.collection, busyChanged: { busy = $0 }, deleted: removeItemsFromGrid,
-                        albumsChanged: { Task { await reconcileMembership() } }, removedFromAlbum: removeItemsFromGrid)
-                }
-                .frame(maxWidth: .infinity).padding(.vertical, 10)
-                .background(Color(red: 0.035, green: 0.055, blue: 0.09))
+                if !chosen.isEmpty {
+                    VStack(spacing: 6) {
+                        Text("\(chosen.count) selected").font(.caption).foregroundStyle(.secondary)
+                        LibraryMediaActionBar(library: library, assets: chosen, sourceAlbum: album?.collection, busyChanged: { busy = $0 }, deleted: removeItemsFromGrid,
+                            albumsChanged: { Task { await reconcileMembership() } }, removedFromAlbum: removeItemsFromGrid)
+                    }
+                    .frame(maxWidth: .infinity).padding(.vertical, 10)
+                    .background(Color(red: 0.035, green: 0.055, blue: 0.09))
+                } else { Color.clear.frame(height: 86) }
             }
         }
         .toolbar {
@@ -1148,9 +1289,20 @@ private struct AlbumContentsPage: View {
             }
         }
         .navigationBarBackButtonHidden(busy)
+        .onChange(of: library.reviewRevision) { _, _ in
+            if album == nil {
+                let removed = Set(assets.filter { library.decisions[$0.localIdentifier] == LibrarySection.removed.rawValue }.map(\.localIdentifier))
+                removeItemsFromGrid(removed)
+            }
+        }
         .onChange(of: library.deletionRevision) { old, _ in removeItemsFromGrid(library.deletedIDs(since: old)) }
+        .onAppear {
+            visible = true
+            if assets.isEmpty && hasMore { Task { await loadMore() } }
+        }
+        .onDisappear { visible = false }
         .toolbar(.visible, for: .navigationBar)
-        .navigationTitle(album.title).navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .refreshable {
             guard !loading else { return }
@@ -1158,7 +1310,7 @@ private struct AlbumContentsPage: View {
             await loadMore()
         }
         .sheet(item: $selected, onDismiss: { Task { await reconcileMembership() } }) { selection in
-            AlbumPhotoPreview(library: library, asset: selection.asset, sourceAlbum: album.collection, sourceRemoved: removeItemsFromGrid)
+            AlbumPhotoPreview(library: library, asset: selection.asset, sourceAlbum: album?.collection, sourceRemoved: removeItemsFromGrid)
         }
     }
 
@@ -1190,6 +1342,7 @@ private struct AlbumContentsPage: View {
             .aspectRatio(1, contentMode: .fit)
             .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
         }
+        .modifier(GridCellFrame(id: asset.localIdentifier))
         .buttonStyle(.plain).disabled(busy)
         .accessibilityLabel(asset.mediaType == .video ? "Video" : "Photo")
         .accessibilityValue((selecting ? (checked.contains(asset.localIdentifier) ? "Selected" : "Not selected") : "") + (library.isFavorite(asset) ? ", Favorite" : ""))
@@ -1207,6 +1360,7 @@ private struct AlbumContentsPage: View {
     }
 
     @MainActor private func reconcileMembership() async {
+        guard let album else { return }
         let snapshot = assets
         let members = await pager.currentMembers(snapshot, in: album.collection)
         let missing = Set(snapshot.map(\.localIdentifier)).subtracting(members)
@@ -1214,13 +1368,23 @@ private struct AlbumContentsPage: View {
     }
 
     @MainActor private func loadMore() async {
-        guard !loading, hasMore else { return }
+        guard !loading, hasMore, visible else { return }
         loading = true
         defer { loading = false }
-        while hasMore {
-            let page = await pager.next(in: album.collection)
+        if album == nil {
+            while !library.hasLoadedSnapshot {
+                guard visible, library.hasAccess, !Task.isCancelled else { return }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+        }
+        while hasMore && visible {
+
+            let page = await pager.next(in: album?.collection)
+            // Keep an already-consumed page if a preview temporarily covers the
+            // grid; dropping it would leave a hole in the actor's cursor.
             let known = Set(assets.map(\.localIdentifier))
-            let available = page.assets.filter { !known.contains($0.localIdentifier) && !excludedFromPager.contains($0.localIdentifier) }
+            let available = page.assets.filter { !known.contains($0.localIdentifier) && !excludedFromPager.contains($0.localIdentifier) &&
+                (album != nil || library.decisions[$0.localIdentifier] != LibrarySection.removed.rawValue) }
             assets.append(contentsOf: available)
             hasMore = page.hasMore
             if !available.isEmpty { break }
@@ -3263,6 +3427,7 @@ private struct SelectionAutoScroller: UIViewRepresentable {
         private var link: CADisplayLink?
         private var velocity: CGFloat = 0
         private var lastTimestamp: CFTimeInterval?
+        private weak var resolvedScroll: UIScrollView?
 
         func setActive(_ active: Bool) {
             if active && link == nil {
@@ -3274,14 +3439,36 @@ private struct SelectionAutoScroller: UIViewRepresentable {
                 link = nil
                 velocity = 0
                 lastTimestamp = nil
+                resolvedScroll = nil
             }
+        }
+
+        private func findScroll(from marker: UIView, near point: CGPoint) -> UIScrollView? {
+            var ancestor = marker.superview
+            while let view = ancestor {
+                if let scroll = view as? UIScrollView { return scroll }
+                ancestor = view.superview
+            }
+            func descendant(in view: UIView) -> UIScrollView? {
+                guard !view.isHidden, view.alpha > 0.01, view.window != nil else { return nil }
+                if let scroll = view as? UIScrollView,
+                   scroll.contentSize.height > scroll.bounds.height + 1,
+                   scroll.convert(scroll.bounds, to: nil).insetBy(dx: -1, dy: -80).contains(point) { return scroll }
+                for child in view.subviews { if let found = descendant(in: child) { return found } }
+                return nil
+            }
+            ancestor = marker.superview
+            while let view = ancestor {
+                if let scroll = descendant(in: view) { return scroll }
+                ancestor = view.superview
+            }
+            return nil
         }
 
         @objc private func tick(_ displayLink: CADisplayLink) {
             guard let location, let marker, marker.window != nil else { return }
-            var ancestor = marker.superview
-            while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
-            guard let scroll = ancestor as? UIScrollView else { return }
+            if resolvedScroll?.window == nil { resolvedScroll = findScroll(from: marker, near: location) }
+            guard let scroll = resolvedScroll else { return }
             let point = scroll.convert(location, from: nil)
             let y = point.y - scroll.bounds.minY
             let top = scroll.adjustedContentInset.top

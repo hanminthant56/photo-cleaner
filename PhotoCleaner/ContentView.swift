@@ -750,10 +750,14 @@ private actor PhotoLibraryPager {
     private var cursor = 0
     private var fetchLimit = 128
     private var generation = UUID()
+    private var datePredicate: NSPredicate?
 
     private func fetchPrefix() -> PHFetchResult<PHAsset> {
         let options = PHFetchOptions()
         options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+        if let datePredicate {
+            options.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [options.predicate!, datePredicate])
+        }
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         options.wantsIncrementalChangeDetails = false
         options.fetchLimit = fetchLimit
@@ -765,7 +769,22 @@ private actor PhotoLibraryPager {
         return -Int((date * 1000).rounded())
     }
 
-    func reset(generation: UUID) {
+    func reset(generation: UUID, mode: SwipeReviewMode, scope: OnThisDayScope) {
+        datePredicate = nil
+        if mode == .onThisDay {
+            let bounds = PHFetchOptions()
+            bounds.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+            bounds.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [bounds.predicate!, NSPredicate(format: "creationDate != nil")])
+            bounds.fetchLimit = 1
+            bounds.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+            let earliest = PHAsset.fetchAssets(with: bounds).firstObject?.creationDate
+            bounds.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            let latest = PHAsset.fetchAssets(with: bounds).firstObject?.creationDate
+            let ranges = earliest.flatMap { first in latest.map { scope.intervals(earliest: first, latest: $0) } } ?? []
+            datePredicate = NSCompoundPredicate(orPredicateWithSubpredicates: ranges.map {
+                NSPredicate(format: "creationDate >= %@ AND creationDate < %@", $0.start as NSDate, $0.end as NSDate)
+            })
+        }
         fetchLimit = 128
         LaunchDiagnostics.mark("Initial Photos query started (worker)")
         result = fetchPrefix()
@@ -828,6 +847,16 @@ private enum PhotoLibraryIndex {
     }
 }
 
+private final class PhotoLibraryChangeRelay: NSObject, PHPhotoLibraryChangeObserver {
+    let changed: @MainActor @Sendable () -> Void
+    init(changed: @escaping @MainActor @Sendable () -> Void) { self.changed = changed }
+    func photoLibraryDidChange(_ changeInstance: PHChange) {
+        let changed = changed
+        Task { @MainActor in changed() }
+    }
+    deinit { PHPhotoLibrary.shared().unregisterChangeObserver(self) }
+}
+
 @MainActor
 private final class PhotoLibrary: ObservableObject {
     @Published var assets: [PHAsset] = []
@@ -838,6 +867,12 @@ private final class PhotoLibrary: ObservableObject {
     private var refreshTask: Task<Void, Never>?
     private var refreshGeneration = UUID()
     private var preferencesLoaded = false
+    @Published private(set) var swipeMode: SwipeReviewMode = .all
+    @Published private(set) var dayScope = OnThisDayScope()
+    @Published private(set) var libraryChangeRevision = 0
+    private var changeRelay: PhotoLibraryChangeRelay?
+    private var dayReviews: [String: Set<String>] = [:]
+    private let dayReviewsKey = "PhotoCleaner.dayReviews.v1"
     private var pager = PhotoLibraryPager()
     private var pageTask: Task<Void, Never>?
     private var collectionTasks: [LibrarySection: Task<Void, Never>] = [:]
@@ -857,8 +892,9 @@ private final class PhotoLibrary: ObservableObject {
     @Published private(set) var kept: [PHAsset] = []
     @Published private(set) var removed: [PHAsset] = []
     @Published private(set) var recentAlbum: PHAssetCollection?
+    private struct DayReviewUndo { let key: String; let wasReviewed: Bool }
     private enum LastAction {
-        case review(id: String, decision: String?, date: Double?, addedAlbum: String?)
+        case review(id: String, decision: String?, date: Double?, addedAlbum: String?, day: DayReviewUndo?)
         case favorite(id: String, wasFavorite: Bool)
     }
     @Published private var lastAction: LastAction?
@@ -890,39 +926,73 @@ private final class PhotoLibrary: ObservableObject {
         favoriteStates[asset.localIdentifier] ?? asset.isFavorite
     }
 
+    func chooseSwipeMode(_ mode: SwipeReviewMode) {
+        guard preferencesLoaded else { return }
+        swipeMode = mode
+        refresh()
+    }
+
+    private func needsReview(_ asset: PHAsset) -> Bool {
+        if swipeMode == .onThisDay {
+            return dayScope.needsReview(id: asset.localIdentifier, captureDate: asset.creationDate, history: dayReviews)
+        }
+        return decisions[asset.localIdentifier] == nil
+    }
+
     func refresh(synchronizeEdits: Bool = false) {
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        if synchronizeEdits && status == authorization && refreshTask != nil { return }
-        refreshTask?.cancel(); pageTask?.cancel(); pageTask = nil
+        if synchronizeEdits && status == authorization && refreshTask != nil && dayScope == OnThisDayScope() { return }
+        refreshTask?.cancel(); refreshTask = nil
+        pageTask?.cancel(); pageTask = nil
         for task in collectionTasks.values { task.cancel() }
         collectionTasks.removeAll(); readyCollections.removeAll()
         refreshGeneration = UUID()
         let generation = refreshGeneration
         let metadataAtStart = metadataRevision
+        let mode = swipeMode
+        dayScope = OnThisDayScope()
+        let scope = dayScope
+        dayReviews = dayReviews.filter { $0.key.hasPrefix(scope.yearPrefix) }
         authorization = status
         guard hasAccess else {
+            changeRelay = nil
             assets = []; pending = []; kept = []; removed = []; assetPositions = [:]
             favoriteStates.removeAll(); locationStates.removeAll()
             isLoading = false; hasLoadedSnapshot = false; libraryHasMedia = false; reviewRevision += 1
             return
         }
-        isLoading = pending.isEmpty
+        if changeRelay == nil {
+            let relay = PhotoLibraryChangeRelay { [weak self] in self?.libraryChangeRevision += 1 }
+            changeRelay = relay
+            PHPhotoLibrary.shared().register(relay)
+        }
+        isLoading = true
+        pending = []
         let worker = PhotoLibraryPager()
         pager = worker
         refreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             if !preferencesLoaded {
                 LaunchDiagnostics.mark("Review history load started (worker)")
-                let keys = (storageKey, datesKey)
+                let keys = (storageKey, datesKey, dayReviewsKey)
+                let prefix = scope.yearPrefix
                 let stored = await Task.detached(priority: .userInitiated) {
-                    (UserDefaults.standard.dictionary(forKey: keys.0) as? [String: String] ?? [:],
-                     UserDefaults.standard.dictionary(forKey: keys.1) as? [String: Double] ?? [:])
+                    let annual = UserDefaults.standard.dictionary(forKey: keys.2) as? [String: [String]] ?? [:]
+                    return (UserDefaults.standard.dictionary(forKey: keys.0) as? [String: String] ?? [:],
+                            UserDefaults.standard.dictionary(forKey: keys.1) as? [String: Double] ?? [:],
+                            annual.filter { $0.key.hasPrefix(prefix) }.mapValues { Set($0) })
                 }.value
                 guard !Task.isCancelled, generation == refreshGeneration else { return }
                 LaunchDiagnostics.mark("Review history load returned")
-                decisions = stored.0; decisionDates = stored.1; preferencesLoaded = true
+                decisions = stored.0; decisionDates = stored.1
+                dayReviews = stored.2
+                preferencesLoaded = true
             }
-            await worker.reset(generation: generation)
+            // Resolve the saved destination before rendering any swipe cards so
+            // the upward-drag hint never advertises a picker for a valid album.
+            await refreshRecentAlbum()
+            guard !Task.isCancelled, generation == refreshGeneration else { return }
+            await worker.reset(generation: generation, mode: mode, scope: scope)
             guard !Task.isCancelled, generation == refreshGeneration else { return }
             // Publish only one bounded page. Do not start an unrestricted scan.
             guard let first = await worker.next(generation: generation), !Task.isCancelled,
@@ -949,7 +1019,7 @@ private final class PhotoLibrary: ObservableObject {
         var queueIDs = Set(pending.map(\.localIdentifier))
         for entry in entries where !excludedAssetIDs.contains(entry.id) {
             // Skipped reviewed records are not retained by the swipe queue.
-            if intoQueue && decisions[entry.id] != nil { continue }
+            if intoQueue && !needsReview(entry.asset) { continue }
             if assetPositions[entry.id] == nil { assets.append(entry.asset) }
             assetPositions[entry.id] = entry.position
             if intoQueue && queueIDs.insert(entry.id).inserted { pending.append(entry.asset) }
@@ -1020,8 +1090,10 @@ private final class PhotoLibrary: ObservableObject {
 
     func decide(_ asset: PHAsset, section: LibrarySection) {
         let id = asset.localIdentifier
+        let day = swipeMode == .onThisDay ? DayReviewUndo(key: dayScope.key, wasReviewed: dayReviews[dayScope.key]?.contains(id) ?? false) : nil
         lastAction = .review(id: id, decision: decisions[id], date: decisionDates[id],
-                             addedAlbum: addedAlbumForReview.removeValue(forKey: id))
+                             addedAlbum: addedAlbumForReview.removeValue(forKey: id), day: day)
+        if let day { dayReviews[day.key, default: []].insert(id) }
         decisions[asset.localIdentifier] = section.rawValue
         decisionDates[asset.localIdentifier] = Date().timeIntervalSince1970
         save(changed: [asset])
@@ -1031,6 +1103,7 @@ private final class PhotoLibrary: ObservableObject {
         lastAction = nil
         decisions.removeValue(forKey: asset.localIdentifier)
         decisionDates.removeValue(forKey: asset.localIdentifier)
+        if swipeMode == .onThisDay { dayReviews[dayScope.key]?.remove(asset.localIdentifier) }
         save(changed: [asset])
     }
 
@@ -1039,6 +1112,7 @@ private final class PhotoLibrary: ObservableObject {
         for asset in items {
             decisions.removeValue(forKey: asset.localIdentifier)
             decisionDates.removeValue(forKey: asset.localIdentifier)
+            if swipeMode == .onThisDay { dayReviews[dayScope.key]?.remove(asset.localIdentifier) }
         }
         save(changed: items)
     }
@@ -1153,7 +1227,7 @@ private final class PhotoLibrary: ObservableObject {
         if recordReviewUndo {
             for asset in missing { addedAlbumForReview[asset.localIdentifier] = album.localIdentifier }
         } else { lastAction = nil }
-        rememberAlbum(album.localIdentifier)
+        await rememberAlbum(album.localIdentifier)
         reviewRevision += 1
         return missing.count
     }
@@ -1188,7 +1262,7 @@ private final class PhotoLibrary: ObservableObject {
             if recordReviewUndo {
                 for asset in unique { addedAlbumForReview[asset.localIdentifier] = createdID }
             } else { lastAction = nil }
-            rememberAlbum(createdID)
+            await rememberAlbum(createdID)
         }
         reviewRevision += 1
     }
@@ -1218,7 +1292,7 @@ private final class PhotoLibrary: ObservableObject {
     func undoPreviousAction() async throws -> Bool {
         guard let action = lastAction else { return false }
         switch action {
-        case let .review(id, decision, date, albumID):
+        case let .review(id, decision, date, albumID, day):
             guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
                 throw NSError(domain: "PhotoCleaner", code: 5, userInfo: [NSLocalizedDescriptionKey: "This item is no longer available in your photo library."])
             }
@@ -1232,6 +1306,10 @@ private final class PhotoLibrary: ObservableObject {
             }
             decisions[id] = decision
             decisionDates[id] = date
+            if let day {
+                if day.wasReviewed { dayReviews[day.key, default: []].insert(id) }
+                else { dayReviews[day.key]?.remove(id) }
+            }
             lastAction = nil
             save(changed: [asset])
         case let .favorite(id, wasFavorite):
@@ -1249,16 +1327,21 @@ private final class PhotoLibrary: ObservableObject {
         return true
     }
 
-    func refreshRecentAlbum() {
+    func refreshRecentAlbum() async {
         guard hasAccess else { recentAlbum = nil; return }
-        guard let id = UserDefaults.standard.string(forKey: recentAlbumKey) else { recentAlbum = nil; return }
-        let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject
-        recentAlbum = album?.canPerform(.addContent) == true ? album : nil
+        let key = recentAlbumKey
+        let resolved = await Task.detached(priority: .userInitiated) { () -> (String?, PHAssetCollection?) in
+            let id = UserDefaults.standard.string(forKey: key)
+            let album = id.flatMap { PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [$0], options: nil).firstObject }
+            return (id, album?.canPerform(.addContent) == true ? album : nil)
+        }.value
+        guard hasAccess, UserDefaults.standard.string(forKey: key) == resolved.0 else { return }
+        recentAlbum = resolved.1
     }
 
-    private func rememberAlbum(_ id: String) {
+    private func rememberAlbum(_ id: String) async {
         UserDefaults.standard.set(id, forKey: recentAlbumKey)
-        refreshRecentAlbum()
+        await refreshRecentAlbum()
     }
 
     private func comesBefore(_ lhs: PHAsset, _ rhs: PHAsset) -> Bool {
@@ -1294,26 +1377,27 @@ private final class PhotoLibrary: ObservableObject {
             switch decisions[asset.localIdentifier] {
             case LibrarySection.kept.rawValue: inserting(asset, into: &updatedKept)
             case LibrarySection.removed.rawValue: inserting(asset, into: &updatedRemoved)
-            case nil:
-                if let position = assetPositions[asset.localIdentifier] {
-                    var lower = 0, upper = updatedPending.count
-                    while lower < upper {
-                        let middle = (lower + upper) / 2
-                        if position < (assetPositions[updatedPending[middle].localIdentifier] ?? Int.max) { upper = middle }
-                        else { lower = middle + 1 }
-                    }
-                    updatedPending.insert(asset, at: lower)
-                }
             default: break
+            }
+            if needsReview(asset), let position = assetPositions[asset.localIdentifier] {
+                var lower = 0, upper = updatedPending.count
+                while lower < upper {
+                    let middle = (lower + upper) / 2
+                    if position < (assetPositions[updatedPending[middle].localIdentifier] ?? Int.max) { upper = middle }
+                    else { lower = middle + 1 }
+                }
+                updatedPending.insert(asset, at: lower)
             }
         }
         pending = updatedPending
         kept = updatedKept; removed = updatedRemoved
         let savedDecisions = decisions, savedDates = decisionDates
-        let decisionKey = storageKey, dateKey = datesKey
+        let decisionKey = storageKey, dateKey = datesKey, annualKey = dayReviewsKey
+        let savedDays = dayReviews
         persistenceQueue.async {
             UserDefaults.standard.set(savedDecisions, forKey: decisionKey)
             UserDefaults.standard.set(savedDates, forKey: dateKey)
+            UserDefaults.standard.set(savedDays.mapValues { Array($0) }, forKey: annualKey)
         }
         reviewRevision += 1
         ensureQueueBuffer()
@@ -1349,6 +1433,7 @@ struct ContentView: View {
     @State private var cardPinchEnded = Date.distantPast
     @State private var photoActionError: String?
     @State private var wasBackgrounded = false
+    @State private var dayChangeRevision = 0
 
     private var progress: CGFloat { min(abs(offset.width) / 180, 1) }
     private var removing: Bool { offset.width < 0 }
@@ -1385,8 +1470,30 @@ struct ContentView: View {
             LaunchDiagnostics.mark("Content task started")
             library.refresh(synchronizeEdits: true)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            dayChangeRevision += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            dayChangeRevision += 1
+        }
+        .task(id: "\(library.libraryChangeRevision)-\(dayChangeRevision)") {
+            guard library.swipeMode == .onThisDay, appTab == .swipe, scenePhase == .active,
+                  library.libraryChangeRevision > 0 || dayChangeRevision > 0 else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(750))
+                while isDismissing || isSavingAlbum || isUpdatingFavorite || isUndoing || cardPinching || offset != .zero ||
+                      albumTarget != nil || mainInfoTarget != nil || playing != nil {
+                    try await Task.sleep(for: .milliseconds(200))
+                }
+            } catch { return }
+            guard library.swipeMode == .onThisDay, appTab == .swipe, scenePhase == .active else { return }
+            library.refresh()
+        }
         .onChange(of: appTab) { _, tab in
-            if tab == .swipe { switchSection(.all) }
+            if tab == .swipe {
+                switchSection(.all)
+                if library.swipeMode == .onThisDay { dayChangeRevision += 1 }
+            }
             else if tab == .settings { library.prepareCollection(.all) }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -1408,7 +1515,10 @@ struct ContentView: View {
             header
             if library.hasAccess {
                 if library.authorization == .limited { limitedAccessNotice }
-                if section == .all { swipeArea }
+                if section == .all {
+                    swipeModeControl
+                    swipeArea
+                }
                 else if !library.collectionReady(section) {
                     ProgressView("Loading your collection…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else { collection(for: section) }
@@ -1519,6 +1629,24 @@ struct ContentView: View {
         .padding(24)
     }
 
+    private var swipeModeControl: some View {
+        VStack(spacing: 8) {
+            Picker("Swipe photos", selection: Binding(get: { library.swipeMode }, set: { mode in
+                offset = .zero; cardZoom = PhotoZoom(); heartFeedback = nil
+                library.chooseSwipeMode(mode)
+            })) {
+                ForEach(SwipeReviewMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+            }
+            .pickerStyle(.segmented)
+            .disabled(!library.hasLoadedSnapshot || isDismissing || isSavingAlbum || isUpdatingFavorite || isUndoing || cardPinching || offset != .zero)
+            if library.swipeMode == .onThisDay {
+                Text("\(library.dayScope.displayDate) · Every year")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 8)
+    }
+
     private var swipeArea: some View {
         GeometryReader { geometry in
             let width = min(geometry.size.width, 520)
@@ -1547,6 +1675,15 @@ struct ContentView: View {
                     .accessibilityElement(children: .combine)
                 } else if library.isLoading {
                     ProgressView("Loading photos…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if library.swipeMode == .onThisDay {
+                    ContentUnavailableView {
+                        Label(library.libraryHasMedia ? "All done for today" : "No memories today",
+                              systemImage: library.libraryHasMedia ? "checkmark.circle" : "calendar")
+                    } description: {
+                        Text("Photos and videos taken on \(library.dayScope.displayDate) across all years appear here. New matching items will appear when added, and you can review them again next year.")
+                    } actions: {
+                        Button("Check Again") { library.chooseSwipeMode(.onThisDay) }
+                    }
                 } else {
                     ContentUnavailableView(library.libraryHasMedia ? "All caught up" : "No photos yet", systemImage: "checkmark.circle", description: Text("Your kept and removed items are in Collection → Utilities. New photos will appear here."))
                 }
@@ -1710,13 +1847,14 @@ struct ContentView: View {
 
     private func reuseAlbum(for asset: PHAsset, size: CGSize) {
         guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing else { return }
-        library.refreshRecentAlbum()
-        guard let album = library.recentAlbum else {
-            openAlbums(for: asset)
-            return
-        }
         isSavingAlbum = true
         Task { @MainActor in
+            await library.refreshRecentAlbum()
+            guard let album = library.recentAlbum else {
+                isSavingAlbum = false
+                openAlbums(for: asset)
+                return
+            }
             do {
                 try await library.add(asset, to: album)
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25), completionCriteria: .removed) {
@@ -1737,7 +1875,7 @@ struct ContentView: View {
                 isSavingAlbum = false
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { offset = .zero }
                 photoActionError = error.localizedDescription
-                library.refreshRecentAlbum()
+                await library.refreshRecentAlbum()
             }
         }
     }

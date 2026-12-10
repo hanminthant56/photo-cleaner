@@ -1,0 +1,15 @@
+// swift-tools-version: 5.9
+import PackageDescription
+
+// Foundation-only policies can be tested without an iOS SDK or code signing.
+let package = Package(
+    name: "PhotoCleanerPolicies",
+    products: [.library(name: "PhotoCleanerPolicies", targets: ["PhotoCleanerPolicies"])],
+    targets: [
+        .target(name: "PhotoCleanerPolicies", path: "PhotoCleaner",
+                exclude: ["ContentView.swift", "PhotoCleanerApp.swift", "Assets.xcassets"],
+                sources: ["OnThisDay.swift"]),
+        .testTarget(name: "PhotoCleanerPolicyTests", dependencies: ["PhotoCleanerPolicies"],
+                    path: "Tests/PhotoCleanerPolicyTests")
+    ]
+)

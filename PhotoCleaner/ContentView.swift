@@ -2799,7 +2799,11 @@ struct ContentView: View {
         return MediaCard(asset: asset, size: size, zoom: front ? cardZoom : PhotoZoom(), favorite: library.isFavorite(asset), livePlaybackEnabled: front && !cardPinching && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && !showingSettings && albumTarget == nil && mainInfoTarget == nil && playing == nil && !swipeSharing.isPreparing && swipeSharing.payload == nil) { playing = MediaSelection(asset: asset) }
             .overlay(alignment: removing ? .topTrailing : .topLeading) {
                 if front && abs(offset.width) >= abs(offset.height) {
-                    decisionBadge.opacity(Double(progress)).padding(20).allowsHitTesting(false)
+                    decisionBadge.opacity(Double(progress))
+                        .padding(20)
+                        // Leave room for the favorite marker at the top edge.
+                        .padding(.trailing, removing && library.isFavorite(asset) ? 48 : 0)
+                        .allowsHitTesting(false)
                 }
             }
             .overlay(alignment: .bottomLeading) {
@@ -3816,14 +3820,15 @@ private struct MediaCard: View {
         .frame(width: size.width, height: size.height)
         .clipShape(RoundedRectangle(cornerRadius: 28))
         .overlay(RoundedRectangle(cornerRadius: 28).strokeBorder(.white.opacity(0.12)))
-        .overlay(alignment: .bottomTrailing) {
+        .overlay(alignment: .topTrailing) {
             if favorite {
                 Image(systemName: "heart.fill")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.pink)
-                    .padding(12)
+                    .frame(width: 34, height: 34)
                     .background(.ultraThinMaterial, in: Circle())
-                    .padding(16)
+                    .padding(14)
+                    .allowsHitTesting(false)
                     .accessibilityLabel(L10n.text("Favorite in Apple Photos"))
             }
         }

@@ -219,7 +219,6 @@ private struct LibraryMediaActionBar: View {
     let assets: [PHAsset]
     var manageMemberships = false
     var sourceAlbum: PHAssetCollection?
-    var readOnly = false
     var busyChanged: (Bool) -> Void = { _ in }
     var deleted: (Set<String>) -> Void = { _ in }
     var albumsChanged: () -> Void = {}
@@ -240,14 +239,12 @@ private struct LibraryMediaActionBar: View {
             Button { sharing.prepare(assets) } label: {
                 Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
             }.accessibilityLabel(L10n.text("Share")).disabled(assets.isEmpty || busy)
-            if !readOnly {
-                Button { album = AlbumSelection(assets: assets) } label: {
-                    Image(systemName: "rectangle.stack").frame(width: 44, height: 44)
-                }.accessibilityLabel(L10n.text("Albums")).disabled(assets.isEmpty || busy)
-                Button(role: .destructive) { deletion = DeletionRequest(assets: assets) } label: {
-                    Image(systemName: "trash").foregroundStyle(.red).frame(width: 44, height: 44)
-                }.accessibilityLabel(canRemoveFromAlbum ? L10n.text("Remove from album or delete from Apple Photos") : L10n.text("Delete from Apple Photos")).disabled(assets.isEmpty || busy)
-            }
+            Button { album = AlbumSelection(assets: assets) } label: {
+                Image(systemName: "rectangle.stack").frame(width: 44, height: 44)
+            }.accessibilityLabel(L10n.text("Albums")).disabled(assets.isEmpty || busy)
+            Button(role: .destructive) { deletion = DeletionRequest(assets: assets) } label: {
+                Image(systemName: "trash").foregroundStyle(.red).frame(width: 44, height: 44)
+            }.accessibilityLabel(canRemoveFromAlbum ? L10n.text("Remove from album or delete from Apple Photos") : L10n.text("Delete from Apple Photos")).disabled(assets.isEmpty || busy)
         }
         .font(.title3).buttonStyle(.plain).padding(6).modifier(FloatingTabGlass())
         .overlay {
@@ -279,7 +276,6 @@ private struct LibraryMediaActionBar: View {
     }
 
     private func removeFromSource(_ items: [PHAsset], album: PHAssetCollection) {
-        guard !readOnly else { return }
         deletion = nil
         deleting = true
         busyChanged(true)
@@ -298,7 +294,6 @@ private struct LibraryMediaActionBar: View {
     }
 
     private func remove(_ items: [PHAsset]) {
-        guard !readOnly else { return }
         deletion = nil
         deleting = true
         busyChanged(true)
@@ -1186,7 +1181,7 @@ private struct AlbumCarouselSection: View {
         }
         .modifier(AlbumManagementDialogs(library: library, manager: manager))
         .navigationDestination(isPresented: Binding(get: { openedAlbum != nil }, set: { if !$0 { openedAlbum = nil } })) {
-            if let openedAlbum { AlbumContentsPage(library: library, album: openedAlbum, readOnly: sourceType != .album) }
+            if let openedAlbum { AlbumContentsPage(library: library, album: openedAlbum) }
         }
     }
 }
@@ -1229,7 +1224,7 @@ private struct AlbumCategoryList: View {
         }
         .modifier(AlbumManagementDialogs(library: library, manager: manager))
         .navigationDestination(isPresented: Binding(get: { openedAlbum != nil }, set: { if !$0 { openedAlbum = nil } })) {
-            if let openedAlbum { AlbumContentsPage(library: library, album: openedAlbum, readOnly: sourceType != .album) }
+            if let openedAlbum { AlbumContentsPage(library: library, album: openedAlbum) }
         }
         .task(id: "\(library.albumRevision)-\(library.libraryChangeRevision)") {
             let fetched = await Task.detached(priority: .userInitiated) { AlbumGroups.fetch() }.value
@@ -1300,7 +1295,6 @@ private struct AlbumContentsPage: View {
     @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let album: BrowsableAlbum?
-    var readOnly = false
     @Environment(\.displayScale) private var displayScale
     @State private var pager = AlbumContentsPager()
     @State private var assets: [PHAsset] = []
@@ -1339,7 +1333,7 @@ private struct AlbumContentsPage: View {
                 if !chosen.isEmpty {
                     VStack(spacing: 6) {
                         Text(L10n.text("\(chosen.count) selected")).font(.caption).foregroundStyle(.secondary)
-                        LibraryMediaActionBar(library: library, assets: chosen, sourceAlbum: album?.collection, readOnly: readOnly, busyChanged: { busy = $0 }, deleted: removeItemsFromGrid,
+                        LibraryMediaActionBar(library: library, assets: chosen, sourceAlbum: album?.collection, busyChanged: { busy = $0 }, deleted: removeItemsFromGrid,
                             albumsChanged: { Task { await reconcileMembership() } }, removedFromAlbum: removeItemsFromGrid)
                     }
                     .frame(maxWidth: .infinity).padding(.vertical, 10)
@@ -1348,12 +1342,6 @@ private struct AlbumContentsPage: View {
             }
         }
         .toolbar {
-            if readOnly {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Image(systemName: "lock").foregroundStyle(.secondary)
-                        .accessibilityLabel(L10n.text("Read Only"))
-                }
-            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button(selecting ? L10n.text("Cancel") : L10n.text("Select")) { selecting.toggle(); checked.removeAll() }
                     .disabled(busy || (!selecting && assets.isEmpty))
@@ -1381,7 +1369,7 @@ private struct AlbumContentsPage: View {
             await loadMore()
         }
         .sheet(item: $selected, onDismiss: { Task { await reconcileMembership() } }) { selection in
-            AlbumPhotoPreview(library: library, asset: selection.asset, sourceAlbum: album?.collection, readOnly: readOnly, sourceRemoved: removeItemsFromGrid)
+            AlbumPhotoPreview(library: library, asset: selection.asset, sourceAlbum: album?.collection, sourceRemoved: removeItemsFromGrid)
         }
     }
 
@@ -1469,7 +1457,6 @@ private struct AlbumPhotoPreview: View {
     @ObservedObject var library: PhotoLibrary
     let asset: PHAsset
     var sourceAlbum: PHAssetCollection?
-    var readOnly = false
     var sourceRemoved: (Set<String>) -> Void = { _ in }
     @Environment(\.dismiss) private var dismiss
     @State private var info = false
@@ -1489,16 +1476,14 @@ private struct AlbumPhotoPreview: View {
                         .allowsHitTesting(!busy)
                 }
                 HStack(spacing: 12) {
-                    if !readOnly {
-                        Button(action: toggleFavorite) {
-                            Image(systemName: library.isFavorite(asset) ? "heart.fill" : "heart")
-                                .font(.title2).foregroundStyle(library.isFavorite(asset) ? Color.pink : Color.primary)
-                                .frame(width: 48, height: 48).modifier(FloatingTabGlass())
-                        }
-                        .disabled(updating || busy)
-                        .accessibilityLabel(library.isFavorite(asset) ? L10n.text("Remove from Favorites") : L10n.text("Add to Favorites"))
+                    Button(action: toggleFavorite) {
+                        Image(systemName: library.isFavorite(asset) ? "heart.fill" : "heart")
+                            .font(.title2).foregroundStyle(library.isFavorite(asset) ? Color.pink : Color.primary)
+                            .frame(width: 48, height: 48).modifier(FloatingTabGlass())
                     }
-                    LibraryMediaActionBar(library: library, assets: [asset], manageMemberships: true, sourceAlbum: sourceAlbum, readOnly: readOnly,
+                    .disabled(updating || busy)
+                    .accessibilityLabel(library.isFavorite(asset) ? L10n.text("Remove from Favorites") : L10n.text("Add to Favorites"))
+                    LibraryMediaActionBar(library: library, assets: [asset], manageMemberships: true, sourceAlbum: sourceAlbum,
                         busyChanged: { busy = $0 }, deleted: { _ in dismiss() },
                         removedFromAlbum: { ids in sourceRemoved(ids); dismiss() })
                         .disabled(updating)
@@ -1508,7 +1493,7 @@ private struct AlbumPhotoPreview: View {
             .background(Color.black.ignoresSafeArea())
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() }.disabled(busy || updating) } }
         }
-        .sheet(isPresented: $info) { PhotoInformation(library: library, asset: asset, readOnly: readOnly) }
+        .sheet(isPresented: $info) { PhotoInformation(library: library, asset: asset) }
         .fullScreenCover(isPresented: $playing) { VideoPlayback(asset: asset) }
         .presentationDetents([.large])
         .interactiveDismissDisabled(busy || updating)
@@ -1518,7 +1503,7 @@ private struct AlbumPhotoPreview: View {
     }
 
     private func toggleFavorite() {
-        guard !readOnly, !updating, !busy else { return }
+        guard !updating, !busy else { return }
         updating = true
         Task { @MainActor in
             defer { updating = false }
@@ -4984,7 +4969,6 @@ private struct PhotoInformation: View {
     @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let asset: PHAsset
-    var readOnly = false
     @Environment(\.dismiss) private var dismiss
     @State private var metadata: PhotoMetadata?
     @State private var showLocationEditor = false
@@ -5026,16 +5010,11 @@ private struct PhotoInformation: View {
                         Text(String(format: "%.5f, %.5f", location.coordinate.latitude, location.coordinate.longitude))
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
-                    if !readOnly {
-                        Button(location == nil ? L10n.text("Add a Location") : L10n.text("Change Location"), systemImage: "mappin.and.ellipse") {
-                            showLocationEditor = true
-                        }
+                    Button(location == nil ? L10n.text("Add a Location") : L10n.text("Change Location"), systemImage: "mappin.and.ellipse") {
+                        showLocationEditor = true
                     }
                 } header: { Text(L10n.text("Location")) }
-                  footer: {
-                      if readOnly { Text(L10n.text("Read Only")) }
-                      else { Text(L10n.text("Saving changes the location of this item in Apple Photos, including its synced library. It does not use your current device location.")) }
-                  }
+                  footer: { Text(L10n.text("Saving changes the location of this item in Apple Photos, including its synced library. It does not use your current device location.")) }
                 if let warning = metadata?.loadWarning {
                     Section { Text(warning).font(.caption).foregroundStyle(.secondary) }
                 }

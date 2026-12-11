@@ -7,7 +7,7 @@ import CoreLocation
 import MapKit
 import ImageIO
 import UniformTypeIdentifiers
-import CryptoKit
+import Vision
 
 private enum LibrarySection: String, CaseIterable, Hashable {
     case all = "All Photos"
@@ -38,176 +38,288 @@ private enum AppPreferences {
     static let confirmAlbumAdd = "PhotoCleaner.confirmAlbumAdd.v1"
 }
 
-private struct DuplicatePhotoGroup: Identifiable {
+private struct SimilarShotGroup: Identifiable {
     let id: String
     let assets: [PHAsset]
 }
 
-/// Streams one original resource through SHA-256 without retaining its bytes.
-/// PhotoKit callbacks and cancellation may arrive on different queues.
-private final class PhotoResourceDigest: @unchecked Sendable {
+/// One local-only thumbnail request. Cancellation resumes the continuation once.
+private final class SimilarShotThumbnail: @unchecked Sendable {
     private let lock = NSLock()
-    private var hasher = SHA256()
-    private var byteCount = 0
-    private var continuation: CheckedContinuation<String, Error>?
-    private var request: PHAssetResourceDataRequestID?
+    private var continuation: CheckedContinuation<CGImage?, Error>?
+    private var request: PHImageRequestID?
     private var cancelled = false
 
-    func read(_ resource: PHAssetResource) async throws -> String {
+    func read(_ asset: PHAsset) async throws -> CGImage? {
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+            try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if cancelled {
-                    lock.unlock()
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
+                if cancelled { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
                 self.continuation = continuation
                 lock.unlock()
-                let options = PHAssetResourceRequestOptions()
+                let options = PHImageRequestOptions()
                 options.isNetworkAccessAllowed = false
-                let id = PHAssetResourceManager.default().requestData(for: resource, options: options, dataReceivedHandler: { [self] data in
-                    self.receive(data)
-                }, completionHandler: { [self] error in
-                    self.finish(error)
-                })
-                lock.lock()
-                request = id
-                let shouldCancel = cancelled
-                lock.unlock()
-                if shouldCancel { PHAssetResourceManager.default().cancelDataRequest(id) }
+                options.deliveryMode = .highQualityFormat
+                options.resizeMode = .fast
+                let id = PHImageManager.default().requestImage(for: asset,
+                    targetSize: CGSize(width: 224, height: 224), contentMode: .aspectFit, options: options) { [self] image, info in
+                    guard (info?[PHImageResultIsDegradedKey] as? Bool) != true else { return }
+                    self.finish(image?.cgImage)
+                }
+                lock.lock(); request = id; let shouldCancel = cancelled; lock.unlock()
+                if shouldCancel { PHImageManager.default().cancelImageRequest(id) }
             }
         } onCancel: { [self] in self.cancel() }
     }
 
-    private func receive(_ data: Data) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard continuation != nil, !cancelled else { return }
-        hasher.update(data: data)
-        byteCount += data.count
+    private func finish(_ image: CGImage?) {
+        lock.lock(); let continuation = self.continuation; self.continuation = nil; lock.unlock()
+        continuation?.resume(returning: image)
     }
-
-    private func finish(_ error: Error?) {
-        lock.lock()
-        guard let continuation else { lock.unlock(); return }
-        self.continuation = nil
-        let result: Result<String, Error>
-        if let error { result = .failure(error) }
-        else if byteCount == 0 {
-            result = .failure(NSError(domain: "PhotoCleaner", code: 30,
-                userInfo: [NSLocalizedDescriptionKey: L10n.text("Original photo data is unavailable.")]))
-        } else {
-            result = .success(hasher.finalize().map { String(format: "%02x", $0) }.joined())
-        }
-        lock.unlock()
-        continuation.resume(with: result)
-    }
-
     private func cancel() {
-        lock.lock()
-        cancelled = true
-        let request = self.request
-        let continuation = self.continuation
-        self.continuation = nil
-        lock.unlock()
-        if let request { PHAssetResourceManager.default().cancelDataRequest(request) }
+        lock.lock(); cancelled = true
+        let request = self.request, continuation = self.continuation
+        self.continuation = nil; lock.unlock()
+        if let request { PHImageManager.default().cancelImageRequest(request) }
         continuation?.resume(throwing: CancellationError())
     }
 }
 
-private actor DuplicatePhotoScanner {
-    func scan(progress: @escaping @Sendable (Int, Int, Int) -> Void) async throws -> (groups: [DuplicatePhotoGroup], checked: Int, skipped: Int) {
-        try Task.checkCancellation()
+/// All Photos enumeration, thumbnail decoding, Vision work and disk I/O stay on
+/// this worker. No scanner is created or awaited by the app's launch refresh.
+private actor SimilarShotScanner {
+    struct Record: Codable {
+        let id: String
+        let modified: Double
+        let hash: UInt64
+        let ratio: Double
+        let screenshot: Bool
+        let feature: Data
+    }
+    private struct SavedMember: Codable { let id: String; let modified: Double }
+    private struct SavedGroup: Codable { let members: [SavedMember] }
+    private var records: [String: Record] = [:]
+    private var order: [String] = []
+    private var loaded = false
+    private let recordLimit = 2048
+    private static func cacheURL(_ name: String) -> URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("PhotoCleaner-similar-v1-" + name + ".json")
+    }
+    private func modified(_ asset: PHAsset) -> Double { asset.modificationDate?.timeIntervalSince1970 ?? 0 }
+
+    func restore() -> [SimilarShotGroup] {
+        let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard authorization == .authorized || authorization == .limited else { return [] }
+        guard let url = Self.cacheURL("groups"), let data = try? Data(contentsOf: url),
+              let saved = try? JSONDecoder().decode([SavedGroup].self, from: data) else { return [] }
+        return saved.compactMap { group in
+            let expected = Dictionary(group.members.map { ($0.id, $0.modified) }, uniquingKeysWith: { first, _ in first })
+            let result = PHAsset.fetchAssets(withLocalIdentifiers: Array(expected.keys), options: nil)
+            var assets: [PHAsset] = []
+            result.enumerateObjects { asset, _, _ in
+                if !asset.isHidden, expected[asset.localIdentifier] == (asset.modificationDate?.timeIntervalSince1970 ?? 0) { assets.append(asset) }
+            }
+            assets.sort { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+            return assets.count > 1 ? SimilarShotGroup(id: assets.map(\.localIdentifier).min()!, assets: assets) : nil
+        }
+    }
+
+    private func loadRecords() {
+        guard !loaded else { return }; loaded = true
+        guard let url = Self.cacheURL("features"), let data = try? Data(contentsOf: url),
+              let saved = try? JSONDecoder().decode([Record].self, from: data) else { return }
+        for record in saved.suffix(recordLimit) { records[record.id] = record; order.append(record.id) }
+    }
+    func resetCache() {
+        records.removeAll(); order.removeAll(); loaded = false
+        for name in ["groups", "features"] {
+            if let url = Self.cacheURL(name) { try? FileManager.default.removeItem(at: url) }
+        }
+    }
+    private func save(_ groups: [SimilarShotGroup]) {
+        let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard authorization == .authorized || authorization == .limited else { resetCache(); return }
+        let saved = groups.map { SavedGroup(members: $0.assets.map { SavedMember(id: $0.localIdentifier, modified: modified($0)) }) }
+        if let url = Self.cacheURL("groups"), let data = try? JSONEncoder().encode(saved) { try? data.write(to: url, options: .atomic) }
+        if let url = Self.cacheURL("features"), let data = try? JSONEncoder().encode(order.compactMap { records[$0] }) { try? data.write(to: url, options: .atomic) }
+    }
+
+    private func fingerprint(_ image: CGImage) -> UInt64? {
+        var pixels = [UInt8](repeating: 0, count: 72)
+        return pixels.withUnsafeMutableBytes { bytes in
+            guard let context = CGContext(data: bytes.baseAddress, width: 9, height: 8, bitsPerComponent: 8,
+                bytesPerRow: 9, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 9, height: 8))
+            var hash: UInt64 = 0
+            for row in 0..<8 { for column in 0..<8 {
+                if bytes[row * 9 + column] > bytes[row * 9 + column + 1] { hash |= UInt64(1) << (row * 8 + column) }
+            } }
+            return hash
+        }
+    }
+
+    func scan(seed: [SimilarShotGroup], update: @escaping @Sendable ([SimilarShotGroup], Int, Int) -> Void) async throws -> [SimilarShotGroup] {
+        loadRecords()
         let options = PHFetchOptions()
         options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         options.wantsIncrementalChangeDetails = false
-        // Hidden assets are excluded by PhotoKit's default fetch options.
         let result = PHAsset.fetchAssets(with: options)
         let total = result.count
-        var skipped = 0
-        var matches: [String: [PHAsset]] = [:]
-        progress(0, total, 0)
+        var members: [String: PHAsset] = [:]
+        var clusters = SimilarShotClusters(seed.map { $0.assets.map(\.localIdentifier) })
+        for group in seed { for asset in group.assets { members[asset.localIdentifier] = asset } }
+        func groups() -> [SimilarShotGroup] {
+            clusters.groups.compactMap { ids in
+                let assets = ids.compactMap { members[$0] }.sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+                return assets.count > 1 ? SimilarShotGroup(id: ids.min()!, assets: assets) : nil
+            }.sorted { ($0.assets.first?.creationDate ?? .distantPast) > ($1.assets.first?.creationDate ?? .distantPast) }
+        }
+        var current = seed
+        // Persist partial progress too, so leaving the app never loses found matches.
+        defer { save(current) }
+        update(current, 0, total)
+        var observations: [String: VNFeaturePrintObservation] = [:]
+        var bands: [UInt64: Set<String>] = [:]
+        for record in records.values { for key in SimilarShotCandidatePolicy.bandKeys(record.hash) { bands[key, default: []].insert(record.id) } }
+        var changed = false
         for index in 0..<total {
             try Task.checkCancellation()
-            let asset = result.object(at: index)
-            let resources = PHAssetResource.assetResources(for: asset)
-            // A matching still alone does not establish duplicate Live Photos;
-            // matching originals also do not establish identical visible edits.
-            let editedOrMultipleOriginals = resources.contains {
-                $0.type == .adjustmentData || $0.type == .adjustmentBasePhoto || $0.type == .alternatePhoto
+            // Throttle even unavailable/cloud-only previews, not just matches.
+            try await Task.sleep(for: .milliseconds(20))
+            if ProcessInfo.processInfo.isLowPowerModeEnabled || ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical {
+                throw CancellationError()
             }
-            if !asset.mediaSubtypes.contains(.photoLive), !editedOrMultipleOriginals,
-               let original = resources.first(where: { $0.type == .photo }) {
-                do {
-                    let digest = try await PhotoResourceDigest().read(original)
+            let asset = result.object(at: index), id = asset.localIdentifier
+            let record: Record
+            if let cached = records[id], cached.modified == modified(asset) { record = cached }
+            else {
+                guard let image = try await SimilarShotThumbnail().read(asset), let hash = fingerprint(image) else { continue }
+                try Task.checkCancellation()
+                let request = VNGenerateImageFeaturePrintRequest()
+                request.revision = VNGenerateImageFeaturePrintRequestRevision2
+                request.preferBackgroundProcessing = true
+                try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+                guard let observation = request.results?.first,
+                      let data = try? NSKeyedArchiver.archivedData(withRootObject: observation, requiringSecureCoding: true) else { continue }
+                record = Record(id: id, modified: modified(asset), hash: hash,
+                    ratio: Double(asset.pixelWidth) / Double(max(1, asset.pixelHeight)),
+                    screenshot: asset.mediaSubtypes.contains(.photoScreenshot), feature: data)
+                observations[id] = observation
+            }
+            // Bound comparison cost and memory: coarse visual fingerprints find
+            // candidates, then Vision verifies the closest few. No all-pairs scan.
+            var candidateIDs = Set(order.suffix(24))
+            for key in SimilarShotCandidatePolicy.bandKeys(record.hash) { candidateIDs.formUnion(bands[key] ?? []) }
+            let candidates = candidateIDs.compactMap { records[$0] }.filter {
+                $0.id != id && SimilarShotCandidatePolicy.accepts(hash: record.hash, ratio: record.ratio, screenshot: record.screenshot,
+                    otherHash: $0.hash, otherRatio: $0.ratio, otherScreenshot: $0.screenshot)
+            }.sorted { ($0.hash ^ record.hash).nonzeroBitCount < ($1.hash ^ record.hash).nonzeroBitCount }.prefix(8)
+            let observation = observations[id] ?? (try? NSKeyedUnarchiver.unarchivedObject(ofClass: VNFeaturePrintObservation.self, from: record.feature))
+            if let observation {
+                for candidate in candidates {
                     try Task.checkCancellation()
-                    matches[digest, default: []].append(asset)
-                } catch {
-                    try Task.checkCancellation()
-                    skipped += 1
+                    guard let other = observations[candidate.id] ?? (try? NSKeyedUnarchiver.unarchivedObject(ofClass: VNFeaturePrintObservation.self, from: candidate.feature)) else { continue }
+                    var distance: Float = 1
+                    guard (try? observation.computeDistance(&distance, to: other)) != nil, distance <= 0.22 else { continue }
+                    guard let previous = PHAsset.fetchAssets(withLocalIdentifiers: [candidate.id], options: nil).firstObject,
+                          !previous.isHidden, modified(previous) == candidate.modified else { continue }
+                    members[id] = asset; members[candidate.id] = previous
+                    if clusters.link(id, candidate.id) { changed = true }
+                    break
                 }
-            } else { skipped += 1 }
-            if (index + 1) % 16 == 0 || index + 1 == total { progress(index + 1, total, skipped) }
-            await Task.yield()
+            }
+            if let previous = records[id] {
+                for key in SimilarShotCandidatePolicy.bandKeys(previous.hash) { bands[key]?.remove(id) }
+                order.removeAll { $0 == id }
+            }
+            records[id] = record; order.append(id)
+            for key in SimilarShotCandidatePolicy.bandKeys(record.hash) { bands[key, default: []].insert(id) }
+            while order.count > recordLimit {
+                let evicted = order.removeFirst()
+                if let previous = records.removeValue(forKey: evicted) {
+                    for key in SimilarShotCandidatePolicy.bandKeys(previous.hash) { bands[key]?.remove(evicted) }
+                }
+            }
+            if observations.count > 128 { observations.removeAll(keepingCapacity: true) }
+            if changed && (index % 24 == 0 || index + 1 == total) {
+                current = groups(); update(current, index + 1, total); changed = false
+            }
         }
-        try Task.checkCancellation()
-        let groups: [DuplicatePhotoGroup] = matches.compactMap { digest, assets in
-            assets.count > 1 ? DuplicatePhotoGroup(id: digest, assets: assets) : nil
-        }.sorted {
-            ($0.assets.first?.creationDate ?? .distantPast) > ($1.assets.first?.creationDate ?? .distantPast)
-        }
-        return (groups, total, skipped)
+        current = groups()
+        return current
     }
 }
 
 @MainActor
-private final class DuplicateScanModel: ObservableObject {
-    @Published var groups: [DuplicatePhotoGroup] = []
-    @Published var running = false
-    @Published var checked = 0
-    @Published var total = 0
-    @Published var skipped = 0
-    @Published var status = ""
+private final class SimilarShotsModel: ObservableObject {
+    @Published var groups: [SimilarShotGroup] = []
+    @Published private(set) var running = false
+    @Published private(set) var finished = false
+    private let worker = SimilarShotScanner()
     private var task: Task<Void, Never>?
-    private var scanID = UUID()
+    private var restoreTask: Task<[SimilarShotGroup], Never>?
+    private var restored = false
+    private var token = UUID()
+    private var excludedIDs: Set<String> = []
 
-    func start() {
-        guard !running else { return }
-        let id = UUID()
-        scanID = id
-        running = true
-        checked = 0; total = 0; skipped = 0; groups = []; status = ""
+    func restore() async {
+        guard !restored else { return }
+        let pending: Task<[SimilarShotGroup], Never>
+        if let restoreTask { pending = restoreTask }
+        else {
+            let worker = worker
+            pending = Task(priority: .utility) { await worker.restore() }
+            restoreTask = pending
+        }
+        let restoreToken = token
+        let cached = await pending.value
+        guard token == restoreToken, !restored else { return }
+        restored = true; restoreTask = nil
+        groups = filtered(cached)
+    }
+    private func filtered(_ groups: [SimilarShotGroup]) -> [SimilarShotGroup] {
+        groups.compactMap { group in
+            let assets = group.assets.filter { !excludedIDs.contains($0.localIdentifier) }
+            return assets.count > 1 ? SimilarShotGroup(id: group.id, assets: assets) : nil
+        }
+    }
+    func prepare() {
+        guard task == nil, !finished else { return }
+        let id = UUID(); token = id; running = true
+        let seed = groups, worker = worker
         task = Task(priority: .utility) { [weak self] in
             do {
-                let result = try await DuplicatePhotoScanner().scan { [weak self] checked, total, skipped in
+                let result = try await worker.scan(seed: seed) { [weak self] groups, _, _ in
                     Task { @MainActor [weak self] in
-                        guard let self, self.scanID == id, self.running else { return }
-                        self.checked = checked; self.total = total; self.skipped = skipped
+                        guard let self, self.token == id else { return }
+                        self.groups = self.filtered(groups)
                     }
                 }
-                guard let self, self.scanID == id else { return }
-                self.groups = result.groups
-                self.checked = result.checked; self.total = result.checked; self.skipped = result.skipped
-                self.running = false
-                self.status = result.groups.isEmpty ? L10n.text("No exact copies found among the photos checked.") : L10n.text("Scan complete.")
-                self.task = nil
+                guard let self, self.token == id else { return }
+                self.groups = self.filtered(result); self.running = false; self.finished = true; self.task = nil
             } catch {
-                guard let self, self.scanID == id else { return }
-                self.running = false
-                self.status = error is CancellationError ? L10n.text("Scan stopped.") : L10n.text("The scan couldn’t finish. Try again.")
-                self.task = nil
+                guard let self, self.token == id else { return }
+                self.running = false; self.task = nil
             }
         }
     }
-
-    func cancel() {
-        guard running else { return }
-        scanID = UUID()
-        task?.cancel(); task = nil
-        running = false
-        status = L10n.text("Scan stopped. Run it again to see complete results.")
+    func pause(invalidate: Bool = false) {
+        token = UUID(); task?.cancel(); task = nil; running = false
+        if invalidate { finished = false; restored = false; restoreTask = nil }
+    }
+    func remove(_ ids: Set<String>) {
+        excludedIDs.formUnion(ids); groups = filtered(groups)
+    }
+    func clear() {
+        let previous = task, worker = worker
+        pause(invalidate: true); excludedIDs.removeAll(); groups = []; restored = false
+        restoreTask?.cancel(); restoreTask = nil
+        Task(priority: .utility) {
+            await previous?.value
+            await worker.resetCache()
+        }
     }
 }
 
@@ -416,41 +528,40 @@ private struct GridCellFrame: ViewModifier {
     }
 }
 
-private struct DuplicatePhotosPage: View {
+private struct SimilarShotsPage: View {
     @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var scan = DuplicateScanModel()
+    @ObservedObject var scan: SimilarShotsModel
+    @State private var displayedGroups: [SimilarShotGroup] = []
     @State private var selected: MediaSelection?
     @State private var selecting = false
     @State private var checked: Set<String> = []
     @State private var busy = false
-    private var chosen: [PHAsset] { scan.groups.flatMap(\.assets).filter { checked.contains($0.localIdentifier) } }
+    private var chosen: [PHAsset] { displayedGroups.flatMap(\.assets).filter { checked.contains($0.localIdentifier) } }
 
     var body: some View {
         let _ = appLanguageLocale
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
-                Text(L10n.text("Find exact copies of locally available photo files. This is separate from Apple Photos’ Duplicates collection."))
+                Text(L10n.text("Similar photos on this device. Nothing is deleted automatically."))
                     .font(.subheadline).foregroundStyle(.secondary)
-                Text(L10n.text("Cloud-only, edited, Live Photos, and multi-format items are skipped. Similar-looking photos may not match. Nothing is deleted automatically."))
-                    .font(.caption).foregroundStyle(.secondary)
                 if scan.running {
-                    ProgressView(value: Double(scan.checked), total: Double(max(scan.total, 1)))
-                    Text(L10n.text("Checked \(scan.checked) of \(scan.total) photos")).font(.caption).monospacedDigit()
-                    Button(L10n.text("Stop Scan"), role: .cancel) { scan.cancel() }
-                } else {
-                    Button(scan.status.isEmpty ? L10n.text("Scan for Exact Copies") : L10n.text("Scan Again")) { scan.start() }
-                        .buttonStyle(.borderedProminent).disabled(selecting || busy)
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(L10n.text("Updating quietly…")).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
-                if !scan.status.isEmpty { Text(scan.status).font(.subheadline) }
-                if scan.skipped > 0 {
-                    Text(L10n.text("\(scan.skipped) items skipped (unavailable originals or unsupported photo types)."))
-                        .font(.caption).foregroundStyle(.secondary)
+                if displayedGroups.isEmpty {
+                    ContentUnavailableView {
+                        Label(scan.finished ? L10n.text("No similar shots yet") : L10n.text("Finding your first matches"), systemImage: "square.on.square")
+                    } description: {
+                        Text(scan.finished ? L10n.text("New matches will appear here automatically.") : L10n.text("You can keep using the app. Matches will be saved here as they’re found."))
+                    }
                 }
-                ForEach(scan.groups) { group in
+                ForEach(displayedGroups) { group in
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(L10n.text("\(group.assets.count) exact copies")).font(.headline)
+                        Text(L10n.text("\(group.assets.count) similar shots")).font(.headline)
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 8)], spacing: 8) {
                             ForEach(group.assets, id: \.localIdentifier) { asset in
                                 Button {
@@ -458,12 +569,12 @@ private struct DuplicatePhotosPage: View {
                                         if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
                                     } else { selected = MediaSelection(asset: asset) }
                                 } label: {
-                                    DuplicatePhotoThumbnail(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy)
+                                    SimilarShotThumbnailView(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy)
                                         .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
                                 }
                                 .modifier(GridCellFrame(id: asset.localIdentifier))
                                 .buttonStyle(.plain).disabled(busy)
-                                .accessibilityLabel(L10n.text("Duplicate photo"))
+                                .accessibilityLabel(L10n.text("Similar shot"))
                                 .accessibilityValue((selecting ? (checked.contains(asset.localIdentifier) ? L10n.text("Selected") : L10n.text("Not selected")) : "") + (library.isFavorite(asset) ? L10n.text(", Favorite") : ""))
                             }
                         }
@@ -472,7 +583,7 @@ private struct DuplicatePhotosPage: View {
             }
             .padding(20)
         }
-        .modifier(GridDragSelection(ids: scan.groups.flatMap(\.assets).map(\.localIdentifier), enabled: selecting && !busy && !scan.running, checked: $checked))
+        .modifier(GridDragSelection(ids: displayedGroups.flatMap(\.assets).map(\.localIdentifier), enabled: selecting && !busy, checked: $checked))
         .safeAreaInset(edge: .bottom) {
             if selecting && !chosen.isEmpty {
                 VStack(spacing: 6) {
@@ -486,32 +597,42 @@ private struct DuplicatePhotosPage: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button(selecting ? L10n.text("Cancel") : L10n.text("Select")) { selecting.toggle(); checked.removeAll() }
-                    .disabled(busy || scan.running || (!selecting && scan.groups.isEmpty))
+                    .disabled(busy || (!selecting && displayedGroups.isEmpty))
             }
         }
         .navigationBarBackButtonHidden(busy)
         .onChange(of: library.deletionRevision) { old, _ in removeDeleted(library.deletedIDs(since: old)) }
-        .navigationTitle(L10n.text("Duplicate Photos")).navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(L10n.text("Similar Shots")).navigationBarTitleDisplayMode(.inline)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .sheet(item: $selected) { AlbumPhotoPreview(library: library, asset: $0.asset) }
-        .onDisappear { scan.cancel() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase != .active { scan.cancel() }
+        .task {
+            await scan.restore()
+            syncGroups()
         }
+        .onReceive(scan.$groups) { groups in
+            // Keep the grid still while the user selects or inspects a photo.
+            if !selecting && !busy && selected == nil { displayedGroups = groups }
+        }
+        .onChange(of: selecting) { _, value in if !value { syncGroups() } }
+        .onChange(of: busy) { _, value in if !value { syncGroups() } }
+        .onChange(of: selected?.id) { _, value in if value == nil { syncGroups() } }
+    }
+    private func syncGroups() {
+        guard !selecting, !busy, selected == nil else { return }
+        displayedGroups = scan.groups
     }
     private func removeDeleted(_ ids: Set<String>) {
-        scan.groups = scan.groups.compactMap { group in
+        scan.remove(ids)
+        displayedGroups = displayedGroups.compactMap { group in
             let remaining = group.assets.filter { !ids.contains($0.localIdentifier) }
-            return remaining.count > 1 ? DuplicatePhotoGroup(id: group.id, assets: remaining) : nil
+            return remaining.count > 1 ? SimilarShotGroup(id: group.id, assets: remaining) : nil
         }
-        checked.formIntersection(Set(scan.groups.flatMap(\.assets).map(\.localIdentifier)))
-        if !scan.running && !scan.status.isEmpty {
-            scan.status = scan.groups.isEmpty ? L10n.text("No duplicate groups remain in these results.") : L10n.text("Scan complete.")
-        }
+        checked.formIntersection(Set(displayedGroups.flatMap(\.assets).map(\.localIdentifier)))
     }
+
 }
 
-private struct DuplicatePhotoThumbnail: View {
+private struct SimilarShotThumbnailView: View {
     @Environment(\.locale) private var appLanguageLocale
     let asset: PHAsset
     let favorite: Bool
@@ -1048,8 +1169,8 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
                     utilityLabel(L10n.text("Recently Removed"), symbol: "trash", color: .red)
                 }
                 Divider().padding(.leading, 48)
-                NavigationLink { DuplicatePhotosPage(library: library) } label: {
-                    utilityLabel(L10n.text("Duplicate Photos"), symbol: "square.on.square", color: .orange)
+                NavigationLink { SimilarShotsPage(library: library, scan: library.similarShots) } label: {
+                    utilityLabel(L10n.text("Similar Shots"), symbol: "square.on.square", color: .orange)
                 }
             }
             .padding(.horizontal, 14)
@@ -1672,6 +1793,7 @@ private final class PhotoLibraryChangeRelay: NSObject, PHPhotoLibraryChangeObser
 
 @MainActor
 private final class PhotoLibrary: ObservableObject {
+    let similarShots = SimilarShotsModel()
     @Published var assets: [PHAsset] = []
     @Published private(set) var reviewRevision = 0
     @Published private(set) var isLoading = true
@@ -2469,6 +2591,7 @@ struct ContentView: View {
     @State private var photoActionError: String?
     @State private var wasBackgrounded = false
     @State private var dayChangeRevision = 0
+    @State private var similarEnvironmentRevision = 0
     @State private var showingSwipeModes = false
     @State private var showingSettings = false
 
@@ -2509,6 +2632,29 @@ struct ContentView: View {
             LaunchDiagnostics.mark("Content task started")
             library.refresh(synchronizeEdits: true)
         }
+        .task(id: "similar-\(scenePhase)-\(library.hasLoadedSnapshot)-\(library.authorization.rawValue)-\(library.libraryChangeRevision)-\(similarEnvironmentRevision)") {
+            guard scenePhase == .active, library.hasAccess, library.hasLoadedSnapshot else { return }
+            await library.similarShots.restore()
+            do {
+                try await Task.sleep(for: .seconds(8))
+                while isDismissing || isSavingAlbum || isUpdatingFavorite || cardPinching || offset != .zero || playing != nil || inspected != nil {
+                    try await Task.sleep(for: .seconds(1))
+                }
+                try Task.checkCancellation()
+            } catch { return }
+            library.similarShots.prepare()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
+            library.similarShots.pause(); similarEnvironmentRevision += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification).receive(on: DispatchQueue.main)) { _ in
+            library.similarShots.pause(); similarEnvironmentRevision += 1
+        }
+        .onChange(of: library.libraryChangeRevision) { _, _ in library.similarShots.pause(invalidate: true) }
+        .onChange(of: library.deletionRevision) { old, _ in library.similarShots.remove(library.deletedIDs(since: old)) }
+        .onChange(of: library.authorization) { _, _ in
+            library.similarShots.clear()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             dayChangeRevision += 1
         }
@@ -2535,6 +2681,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
+            if phase != .active { library.similarShots.pause() }
             if phase == .background {
                 wasBackgrounded = true
                 library.flushPendingWrites()

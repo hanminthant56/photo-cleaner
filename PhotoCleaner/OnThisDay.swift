@@ -176,3 +176,46 @@ enum GridSelectionPolicy {
         return result
     }
 }
+
+/// Coarse local-preview matching only proposes candidates; Vision must verify
+/// each proposed pair before it can enter a visible Similar Shots group.
+enum SimilarShotCandidatePolicy {
+    static func bandKeys(_ hash: UInt64) -> [UInt64] {
+        (0..<8).map { UInt64($0 * 256) | ((hash >> ($0 * 8)) & 255) }
+    }
+    static func accepts(hash: UInt64, ratio: Double, screenshot: Bool,
+                        otherHash: UInt64, otherRatio: Double, otherScreenshot: Bool) -> Bool {
+        screenshot == otherScreenshot && ratio.isFinite && otherRatio.isFinite &&
+        abs(ratio - otherRatio) < 0.15 && (hash ^ otherHash).nonzeroBitCount <= 16
+    }
+}
+
+/// A photo has one group even when two previously separate groups connect.
+struct SimilarShotClusters {
+    private(set) var groups: [Set<String>] = []
+    private var membership: [String: Int] = [:]
+    init(_ seed: [[String]] = []) {
+        for ids in seed {
+            guard let first = ids.first else { continue }
+            for id in ids.dropFirst() { _ = link(first, id) }
+        }
+    }
+    @discardableResult
+    mutating func link(_ leftID: String, _ rightID: String) -> Bool {
+        guard leftID != rightID else { return false }
+        let left = membership[leftID], right = membership[rightID]
+        if let left, let right {
+            guard left != right else { return false }
+            let moved = groups[right]
+            groups[left].formUnion(moved); groups[right].removeAll()
+            for id in moved { membership[id] = left }
+        } else if let index = left ?? right {
+            groups[index].formUnion([leftID, rightID])
+            membership[leftID] = index; membership[rightID] = index
+        } else {
+            membership[leftID] = groups.count; membership[rightID] = groups.count
+            groups.append([leftID, rightID])
+        }
+        return true
+    }
+}

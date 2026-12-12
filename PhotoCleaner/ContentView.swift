@@ -1819,6 +1819,9 @@ private final class PhotoLibrary: ObservableObject {
     private var hasMorePages = true
     private var excludedAssetIDs: Set<String> = []
     private var metadataRevision = 0
+    private var displayedQueueMode: SwipeReviewMode?
+    private var displayedQueueScope: OnThisDayScope?
+    private var displayedQueueAuthorization: PHAuthorizationStatus?
     private var assetPositions: [String: Int] = [:]
     private let persistenceQueue = DispatchQueue(label: "PhotoCleaner.review.persistence", qos: .utility)
     @Published var decisions: [String: String] = [:]
@@ -1889,9 +1892,12 @@ private final class PhotoLibrary: ObservableObject {
         refreshGeneration = UUID()
         let generation = refreshGeneration
         let metadataAtStart = metadataRevision
+        let deletionsAtStart = deletionRevision
         let mode = swipeMode
         dayScope = OnThisDayScope()
         let scope = dayScope
+        let preserveVisibleQueue = hasLoadedSnapshot && displayedQueueMode == mode &&
+            displayedQueueAuthorization == status && (!mode.usesDateScope || displayedQueueScope == scope)
         dayReviews = scope.retainedHistory(dayReviews)
         authorization = status
         guard hasAccess else {
@@ -1906,8 +1912,10 @@ private final class PhotoLibrary: ObservableObject {
             changeRelay = relay
             PHPhotoLibrary.shared().register(relay)
         }
-        isLoading = true
-        pending = []
+        // A favorite/property write may notify Photos without changing pixels.
+        // Keep the mounted cards during same-context revalidation.
+        isLoading = !preserveVisibleQueue || pending.isEmpty
+        if !preserveVisibleQueue { pending = [] }
         let worker = PhotoLibraryPager()
         pager = worker
         refreshTask = Task { @MainActor [weak self] in
@@ -1933,17 +1941,38 @@ private final class PhotoLibrary: ObservableObject {
             guard !Task.isCancelled, generation == refreshGeneration else { return }
             await worker.reset(generation: generation, mode: mode, scope: scope)
             guard !Task.isCancelled, generation == refreshGeneration else { return }
-            // Publish only one bounded page. Do not start an unrestricted scan.
+            // Startup publishes one bounded page. An already-visible queue can
+            // stage further bounded pages below without blanking its cards.
             guard let first = await worker.next(generation: generation), !Task.isCancelled,
                   generation == refreshGeneration else { return }
-            excludedAssetIDs.removeAll()
-            assets = []; assetPositions = [:]; pending = []
-            hasMorePages = first.hasMore
+            var entries = first.entries.filter { needsReview($0.asset) }
+            var more = first.hasMore
+            if preserveVisibleQueue {
+                // Reviewed prefixes can span many bounded pages. Stage them on
+                // the worker without replacing a visible deck with a spinner.
+                while entries.filter({ needsReview($0.asset) }).count < 3 && more {
+                    do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+                    guard let page = await worker.next(generation: generation), !Task.isCancelled,
+                          generation == refreshGeneration else { return }
+                    more = page.hasMore
+                    entries.append(contentsOf: page.entries.filter { needsReview($0.asset) })
+                }
+            }
+            // Ignore deletions made while this async snapshot was being built.
+            excludedAssetIDs = deletedIDs(since: deletionsAtStart)
+            assets = []; assetPositions = [:]
+            // No suspension between clearing/replacing: observers see a single
+            // queue publication, with stable localIdentifier-based card identity.
+            let reviewedEntries = entries.filter { !excludedAssetIDs.contains($0.id) && needsReview($0.asset) }
+            for entry in reviewedEntries { assetPositions[entry.id] = entry.position }
+            assets = reviewedEntries.map(\.asset)
+            pending = assets
+            hasMorePages = more
             libraryHasMedia = !first.entries.isEmpty
-            mergePage(first.entries, intoQueue: true)
+            displayedQueueMode = mode; displayedQueueScope = scope; displayedQueueAuthorization = status
             LaunchDiagnostics.mark("First bounded Photos page published")
             hasLoadedSnapshot = true
-            isLoading = pending.isEmpty && first.hasMore
+            isLoading = pending.isEmpty && more
             if synchronizeEdits && metadataAtStart == metadataRevision {
                 favoriteStates.removeAll(); locationStates.removeAll()
             }
@@ -4071,6 +4100,7 @@ private final class ThumbnailLoader: ObservableObject {
     private var request: PHImageRequestID?
     private var generation = UUID()
     private var contentKey: String?
+    private var assetID: String?
     private var hasLoaded = false
     private var resizeTask: Task<Void, Never>?
 
@@ -4078,6 +4108,7 @@ private final class ThumbnailLoader: ObservableObject {
         let cache = PhotoPreviewCache.shared
         image = cache.preview(asset)
         contentKey = cache.key(asset)
+        assetID = asset.localIdentifier
     }
 
     func load(asset: PHAsset, target: CGSize) {
@@ -4086,9 +4117,13 @@ private final class ThumbnailLoader: ObservableObject {
         let cache = PhotoPreviewCache.shared
         let key = cache.key(asset)
         let sameContent = contentKey == key
+        let sameAsset = assetID == asset.localIdentifier
         let resizingVisibleImage = hasLoaded && sameContent && image != nil
         hasLoaded = true
-        if !sameContent || image == nil { image = cache.preview(asset) }
+        // Metadata writes (favorite/unfavorite/location) can change the content
+        // key. Keep the current frame while fetching; never reuse another photo.
+        if !sameAsset || image == nil { image = cache.preview(asset) }
+        assetID = asset.localIdentifier
         contentKey = key
         if let rendered = cache.rendered(asset, target: target) {
             image = rendered
@@ -4319,6 +4354,7 @@ private struct AssetThumbnail: View {
         ZStack {
             if let image = loader.image {
                 Image(uiImage: image).resizable().scaledToFit()
+                    .transaction { $0.animation = nil }
             } else if loader.failed {
                 Label(L10n.text("Unable to load from iCloud"), systemImage: "icloud.slash")
                     .font(.caption).foregroundStyle(.secondary).padding()

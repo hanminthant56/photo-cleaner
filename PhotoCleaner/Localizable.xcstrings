@@ -9164,6 +9164,151 @@
           }
         }
       }
+    },
+    "%@ items returned to Swipe Queue.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ items returned to Swipe Queue."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ပုံ %@ ပုံကို စစ်ရန်စာရင်းသို့ ပြန်ပို့ပြီးပါပြီ။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@件をスワイプ待ちに戻しました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已将 %@ 项返回滑动队列。"
+          }
+        }
+      }
+    },
+    "Reset review progress for %@? Staged photos in this collection return too. Originals, Favorites, and albums stay unchanged.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset review progress for %@? Staged photos in this collection return too. Originals, Favorites, and albums stay unchanged."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ အတွက် စစ်ပြီးမှုကို ပြန်စမလား။ ဤစုစည်းမှုမှ ဖယ်ထားသည့်ပုံများလည်း ပြန်ပါမည်။ မူရင်းပုံများ၊ အကြိုက်များနှင့် အယ်လ်ဘမ်များ မပြောင်းပါ။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@の確認状況をリセットしますか？このコレクション内の削除待ちの写真も戻ります。元の写真、お気に入り、アルバムは変わりません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要重置 %@ 的整理进度吗？此精选集中待删除的照片也会返回。原件、个人收藏和相簿保持不变。"
+          }
+        }
+      }
+    },
+    "New photos appear here. Use Return All to Swipe Queue to review this collection again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New photos appear here. Use Return All to Swipe Queue to review this collection again."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ပုံအသစ်များ ဤနေရာတွင် ပေါ်မည်။ ထပ်စစ်ရန် «အားလုံးကို စာရင်းသို့ ပြန်ပို့မည်» ကို သုံးပါ။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しい写真はここに表示されます。再度確認するには「すべてキューに戻す」を使ってください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新照片会显示在这里。使用“全部返回队列”可重新整理此精选集。"
+          }
+        }
+      }
+    },
+    "Returning photos…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Returning photos…"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ပုံများ ပြန်ပို့နေသည်…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "写真を戻しています…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在返回照片…"
+          }
+        }
+      }
+    },
+    "Return all %@ items?": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Return all %@ items?"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ခုလုံးကို ပြန်ပို့မလား။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@件すべてを戻しますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将全部 %@ 项返回队列？"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

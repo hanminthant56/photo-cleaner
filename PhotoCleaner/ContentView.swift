@@ -55,6 +55,122 @@ private actor PhotoAnalysisGate {
     }
 }
 
+private enum CollectionQueueReturnScope {
+    case library
+    case album(BrowsableAlbum)
+    case utility(SwipeUtilitySource)
+    var title: String {
+        switch self {
+        case .library: return L10n.text("All Photos")
+        case .album(let album): return album.title
+        case .utility(let source): return L10n.key(source.title)
+        }
+    }
+}
+
+/// Only the explicit Return All action enumerates this collection. It retains
+/// identifiers, not full-resolution images, and yields between bounded reads.
+private actor CollectionQueueReturnWorker {
+    func members(albumID: String?, assetIDs: [String]?) async throws -> Set<String> {
+        try checkAccess()
+        var ids: Set<String> = []
+        if let assetIDs {
+            for start in stride(from: 0, to: assetIDs.count, by: 128) {
+                try Task.checkCancellation()
+                let page = Array(assetIDs[start..<min(start + 128, assetIDs.count)])
+                let fetched = PHAsset.fetchAssets(withLocalIdentifiers: page, options: nil)
+                fetched.enumerateObjects { asset, _, _ in
+                    if !asset.isHidden && (asset.mediaType == .image || asset.mediaType == .video) { ids.insert(asset.localIdentifier) }
+                }
+                await Task.yield()
+            }
+        } else {
+            let options = PHFetchOptions()
+            options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+            options.wantsIncrementalChangeDetails = false
+            let fetched: PHFetchResult<PHAsset>
+            if let albumID {
+                guard let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [albumID], options: nil).firstObject,
+                      album.assetCollectionSubtype != .smartAlbumAllHidden else {
+                    throw NSError(domain: "PhotoCleaner", code: 42, userInfo: [NSLocalizedDescriptionKey: L10n.text("Album unavailable")])
+                }
+                fetched = PHAsset.fetchAssets(in: album, options: options)
+            } else { fetched = PHAsset.fetchAssets(with: options) }
+            for start in stride(from: 0, to: fetched.count, by: 128) {
+                try Task.checkCancellation()
+                for index in start..<min(start + 128, fetched.count) {
+                    let asset = fetched.object(at: index)
+                    if !asset.isHidden { ids.insert(asset.localIdentifier) }
+                }
+                await Task.yield()
+            }
+        }
+        try Task.checkCancellation()
+        try checkAccess()
+        return ids
+    }
+    private func checkAccess() throws {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            throw NSError(domain: "PhotoCleaner", code: 43, userInfo: [NSLocalizedDescriptionKey: L10n.text("Photo Access")])
+        }
+    }
+}
+
+/// A visible, consistent action on every collection. Return All always asks.
+private struct CollectionReturnAllButton: View {
+    @Environment(\.locale) private var appLanguageLocale
+    @ObservedObject var library: PhotoLibrary
+    let scope: CollectionQueueReturnScope
+    var busyChanged: (Bool) -> Void = { _ in }
+    @State private var confirm = false
+    @State private var target: CollectionQueueReturnScope?
+    @State private var working = false
+    @State private var returned: Int?
+    @State private var error: String?
+
+    var body: some View {
+        let _ = appLanguageLocale
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                target = scope; confirm = true
+            } label: {
+                HStack(spacing: 8) {
+                    if working { ProgressView().controlSize(.small) }
+                    else { Image(systemName: "arrow.uturn.backward") }
+                    Text(L10n.text("Return All to Swipe Queue"))
+                        .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            }
+            .buttonStyle(.bordered).tint(.mint)
+            .disabled(working || !library.hasAccess || !library.hasLoadedSnapshot)
+            if let returned {
+                Text(L10n.text("\(returned) items returned to Swipe Queue."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .confirmationDialog(L10n.text("Return All to Swipe Queue"), isPresented: $confirm, titleVisibility: .visible) {
+            Button(L10n.text("Return All to Swipe Queue")) {
+                guard let target else { return }
+                working = true; returned = nil; busyChanged(true)
+                Task { @MainActor in
+                    defer { working = false; busyChanged(false) }
+                    do { returned = try await library.returnAllToQueue(in: target) }
+                    catch is CancellationError { }
+                    catch { self.error = error.localizedDescription }
+                }
+            }
+            Button(L10n.text("Cancel"), role: .cancel) { target = nil }
+        } message: {
+            Text(L10n.text("Reset review progress for \(target?.title ?? scope.title)? Staged photos in this collection return too. Originals, Favorites, and albums stay unchanged."))
+        }
+        .alert(L10n.text("Couldn’t Complete Action"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button(L10n.text("OK"), role: .cancel) { error = nil }
+        } message: { Text(error ?? L10n.text("Please try again.")) }
+    }
+}
+
 private enum UtilityActivity {
     static let viewed = Notification.Name("Keepora.viewedAsset")
     static let shared = Notification.Name("Keepora.sharedAssets")
@@ -346,6 +462,8 @@ private struct PhotoUtilityPage: View {
     var body: some View {
         let _ = appLanguageLocale
         ScrollView {
+            CollectionReturnAllButton(library: library, scope: .utility(.category(kind)), busyChanged: { busy = $0 })
+                .padding(.horizontal, 16).padding(.top, 12).disabled(busy || selecting)
             Text(detail).font(.subheadline).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(16)
             if kind.analyzesPhotos && index.running {
@@ -1048,6 +1166,8 @@ private struct SimilarShotsPage: View {
         let _ = appLanguageLocale
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
+                CollectionReturnAllButton(library: library, scope: .utility(.similarShots), busyChanged: { busy = $0 })
+                    .disabled(busy || selecting)
                 Text(L10n.text("Similar photos on this device. Nothing is deleted automatically."))
                     .font(.subheadline).foregroundStyle(.secondary)
                 if scan.running {
@@ -2037,6 +2157,8 @@ private struct AlbumContentsPage: View {
     var body: some View {
         let _ = appLanguageLocale
         ScrollView {
+            CollectionReturnAllButton(library: library, scope: album.map { .album($0) } ?? .library, busyChanged: { busy = $0 })
+                .padding(.horizontal, 16).padding(.vertical, 12).disabled(busy || selecting)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 104, maximum: 180), spacing: 4)], spacing: 4) {
                 ForEach(assets, id: \.localIdentifier) { asset in
                     albumCell(asset)
@@ -2433,6 +2555,7 @@ private final class PhotoLibrary: ObservableObject {
     let utilities = PhotoUtilitiesModel()
     @Published var assets: [PHAsset] = []
     @Published private(set) var reviewRevision = 0
+    @Published private(set) var isReturningCollection = false
     @Published private(set) var isLoading = true
     @Published private(set) var hasLoadedSnapshot = false
     @Published private(set) var libraryHasMedia = false
@@ -2798,6 +2921,50 @@ private final class PhotoLibrary: ObservableObject {
         }
         AlbumSwipeReviewPolicy.restore(Set(items.map(\.localIdentifier)), in: &albumReviews)
         save(changed: items)
+    }
+
+    var swipeQueueReturnScope: CollectionQueueReturnScope? {
+        if let source = swipeUtility { return .utility(source) }
+        return swipeAlbum.map { .album($0) }
+    }
+
+    func returnAllToQueue(in scope: CollectionQueueReturnScope) async throws -> Int {
+        guard preferencesLoaded, hasAccess, !isReturningCollection else { throw CancellationError() }
+        isReturningCollection = true
+        defer { isReturningCollection = false }
+        let albumID: String?
+        let explicitIDs: [String]?
+        switch scope {
+        case .library: albumID = nil; explicitIDs = nil
+        case .album(let album): albumID = album.id; explicitIDs = nil
+        case .utility(let source):
+            switch source {
+            case .similarShots: await similarShots.restore()
+            case .category: await utilities.restore()
+            }
+            albumID = nil; explicitIDs = utilitySwipeIDs(source)
+        }
+        let ids = try await CollectionQueueReturnWorker().members(albumID: albumID, assetIDs: explicitIDs)
+        try Task.checkCancellation()
+        guard hasAccess else { throw CancellationError() }
+        guard !ids.isEmpty else { return 0 }
+        let previous = (decisions, decisionDates, albumReviews, dayReviews)
+        let reset = await Task.detached(priority: .userInitiated) {
+            var decisions = previous.0, dates = previous.1
+            var albums = previous.2, days = previous.3
+            CollectionQueueReturnPolicy.restore(ids, decisions: &decisions, dates: &dates,
+                albumReviews: &albums, dayReviews: &days)
+            return (decisions, dates, albums, days)
+        }.value
+        try Task.checkCancellation()
+        guard hasAccess else { throw CancellationError() }
+        decisions = reset.0; decisionDates = reset.1; albumReviews = reset.2; dayReviews = reset.3
+        lastAction = nil
+        kept.removeAll { ids.contains($0.localIdentifier) }
+        removed.removeAll { ids.contains($0.localIdentifier) }
+        save(changed: [])
+        refresh()
+        return ids.count
     }
 
     func deleteReviewed(_ items: [PHAsset], from section: LibrarySection) async throws {
@@ -3470,8 +3637,18 @@ struct ContentView: View {
         let _ = appLanguageLocale
         GeometryReader { window in
             appTabs
-                .disabled(swipeSharing.isPreparing)
+                .disabled(swipeSharing.isPreparing || library.isReturningCollection)
+                .allowsHitTesting(!library.isReturningCollection)
                 .frame(width: window.size.width, height: window.size.height)
+                .overlay {
+                    if library.isReturningCollection {
+                        ZStack {
+                            Color.black.opacity(0.18).ignoresSafeArea()
+                            ProgressView(L10n.text("Returning photos…"))
+                                .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+                        }
+                    }
+                }
                 .accessibilityHidden(inspected != nil)
                 .overlay(alignment: .topLeading) {
                     if let selection = inspected {
@@ -3586,7 +3763,7 @@ struct ContentView: View {
                 library.refresh(synchronizeEdits: true)
             }
         }
-        .background(ShakeUndoReceiver(enabled: appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && mainInfoTarget == nil && playing == nil && !showingSwipeModes && !showingSettings && !swipeSharing.isPreparing && swipeSharing.payload == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
+        .background(ShakeUndoReceiver(enabled: !library.isReturningCollection && appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && mainInfoTarget == nil && playing == nil && !showingSwipeModes && !showingSettings && !swipeSharing.isPreparing && swipeSharing.payload == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
             undoPreviousAction()
         })
         .sheet(isPresented: $showingSettings) {
@@ -3807,10 +3984,13 @@ struct ContentView: View {
                             systemImage: library.swipeAlbumUnavailable ? "rectangle.stack.badge.minus" : "checkmark.circle")
                     } description: {
                         Text(library.swipeAlbumUnavailable ? L10n.text("Choose another album or check Photos access.") :
-                            (library.libraryHasMedia ? L10n.text("New photos appear here. To review these photos again, use Return to Swipe Queue in Library.") :
+                            (library.libraryHasMedia ? L10n.text("New photos appear here. Use Return All to Swipe Queue to review this collection again.") :
                                 (library.swipeUtility == nil ? L10n.text("New photos in this album will appear here. Originals stay in Apple Photos.") :
                                     library.swipeUtilityEmptyMessage)))
                     } actions: {
+                        if !library.swipeAlbumUnavailable, let scope = library.swipeQueueReturnScope {
+                            CollectionReturnAllButton(library: library, scope: scope)
+                        }
                         Button(L10n.text("Choose Album")) { showingSwipeModes = true }
                         if !library.swipeAlbumUnavailable {
                             Button(L10n.text("Check Again")) { library.refresh() }
@@ -4415,7 +4595,7 @@ private struct CollectionBrowser: View {
                     .font(.caption.weight(.semibold)).disabled(items.isEmpty)
                 }
                 Spacer()
-                if section == .kept && selected.isEmpty && !items.isEmpty {
+                if (section == .kept || section == .removed) && selected.isEmpty && !items.isEmpty {
                     Button { requestQueueReturn(items, returnAll: true) } label: {
                         Label(L10n.text("Return All to Swipe Queue"), systemImage: "arrow.uturn.backward")
                     }
@@ -6246,7 +6426,7 @@ private struct QueueReturnConfirmation: View {
             VStack(spacing: 20) {
                 Image(systemName: "arrow.uturn.backward")
                     .font(.system(size: 28, weight: .medium)).foregroundStyle(.mint)
-                Text(isReturnAll ? L10n.text("Return all \(count) kept items?") : (count == 1 ? L10n.text("Return to Swipe Queue?") : L10n.text("Return \(count) items to Swipe Queue?")))
+                Text(isReturnAll ? L10n.text("Return all \(count) items?") : (count == 1 ? L10n.text("Return to Swipe Queue?") : L10n.text("Return \(count) items to Swipe Queue?")))
                     .font(.title3.weight(.semibold)).multilineTextAlignment(.center)
                 Text(L10n.text("You can review \(count == 1 ? L10n.text("this item") : L10n.text("these items")) again. Albums, Favorites, and originals in Apple Photos stay unchanged."))
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)

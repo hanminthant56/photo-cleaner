@@ -347,3 +347,14 @@ enum SwipeUtilitySource: Hashable, Identifiable {
         return ids.filter { seen.insert($0).inserted }
     }
 }
+
+
+/// Only explicit Return All clears all review modes for the scoped IDs.
+enum CollectionQueueReturnPolicy {
+    static func restore(_ ids: Set<String>, decisions: inout [String: String], dates: inout [String: Double],
+                        albumReviews: inout [String: Set<String>], dayReviews: inout [String: Set<String>]) {
+        for id in ids { decisions.removeValue(forKey: id); dates.removeValue(forKey: id) }
+        AlbumSwipeReviewPolicy.restore(ids, in: &albumReviews)
+        AlbumSwipeReviewPolicy.restore(ids, in: &dayReviews)
+    }
+}

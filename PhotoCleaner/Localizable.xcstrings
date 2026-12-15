@@ -1509,35 +1509,6 @@
         }
       }
     },
-    "Choose when to ask before using a Return icon or adding to an existing album. Turn an option on to restore its prompt after choosing Don’t show next time. Return All always requires confirmation.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choose when to ask before using a Return icon or adding to an existing album. Turn an option on to restore its prompt after choosing Don’t show next time. Return All always requires confirmation."
-          }
-        },
-        "my": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ပြန်ပို့ခြင်း သို့မဟုတ် ရှိပြီးသားအယ်လ်ဘမ်သို့ ထည့်ခြင်းအတွက် အတည်ပြုချက် ရွေးပါ။ နောက်တစ်ခါ မပြတော့ပါကို ရွေးပြီးပါက ပြန်ဖွင့်နိုင်သည်။ အားလုံးပြန်ပို့ခြင်းသည် အမြဲ အတည်ပြုရန်လိုသည်။"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "キューに戻す操作や既存のアルバムへの追加で、確認するかを選べます。「次回から表示しない」を選んだ後も、ここで確認を再開できます。「すべて戻す」は常に確認します。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "选择返回队列或添加到现有相簿前是否确认。选择“不再显示”后，可在此重新开启。“全部返回”始终需要确认。"
-          }
-        }
-      }
-    },
     "Close photo viewer": {
       "extractionState": "manual",
       "localizations": {
@@ -9306,6 +9277,93 @@
           "stringUnit": {
             "state": "translated",
             "value": "将全部 %@ 项返回队列？"
+          }
+        }
+      }
+    },
+    "Return All": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Return All"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အားလုံး ပြန်ပို့"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべて戻す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部返回"
+          }
+        }
+      }
+    },
+    "Review all photos in this collection again": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review all photos in this collection again"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ဤစုစည်းမှုရှိ ပုံအားလုံးကို ပြန်စစ်ရန်"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコレクションの写真をすべて再確認"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新整理此精选集中的所有照片"
+          }
+        }
+      }
+    },
+    "Choose when to ask before returning photos, including Return All, or adding to an album. Turn an option on to restore its prompt.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose when to ask before returning photos, including Return All, or adding to an album. Turn an option on to restore its prompt."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ပုံများ ပြန်ပို့ရာတွင် (အားလုံးပြန်ပို့ခြင်း အပါအဝင်) သို့မဟုတ် အယ်လ်ဘမ်သို့ ထည့်ရာတွင် အတည်ပြုရန် သတ်မှတ်ပါ။ ထပ်မေးစေရန် ဖွင့်ထားပါ။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "写真を戻すとき（すべて戻す場合も含む）やアルバムに追加するときの確認を設定します。再び確認するにはオンにしてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设置返回照片（包括全部返回）或添加到相簿前是否确认。开启选项即可恢复提示。"
           }
         }
       }

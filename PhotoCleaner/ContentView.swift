@@ -117,10 +117,28 @@ private actor CollectionQueueReturnWorker {
     }
 }
 
-/// A visible, consistent action on every collection. Return All always asks.
+/// A compact glass action with the same wording in every collection.
+private struct QueueReturnLabel: View {
+    @Environment(\.locale) private var appLanguageLocale
+    var working = false
+    var body: some View {
+        let _ = appLanguageLocale
+        HStack(spacing: 8) {
+            if working { ProgressView().controlSize(.small) }
+            else { Image(systemName: "arrow.uturn.backward") }
+            Text(L10n.text("Return All")).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.subheadline.weight(.semibold)).foregroundStyle(.mint)
+        .padding(.horizontal, 14).frame(minHeight: 44)
+        .modifier(FloatingTabGlass(interactive: true))
+        .contentShape(Capsule())
+    }
+}
+
 private struct CollectionReturnAllButton: View {
     @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
+    @AppStorage(AppPreferences.confirmQueueReturn) private var askBeforeQueueReturn = true
     let scope: CollectionQueueReturnScope
     var busyChanged: (Bool) -> Void = { _ in }
     @State private var confirm = false
@@ -131,35 +149,25 @@ private struct CollectionReturnAllButton: View {
 
     var body: some View {
         let _ = appLanguageLocale
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .trailing, spacing: 6) {
             Button {
-                target = scope; confirm = true
-            } label: {
-                HStack(spacing: 8) {
-                    if working { ProgressView().controlSize(.small) }
-                    else { Image(systemName: "arrow.uturn.backward") }
-                    Text(L10n.text("Return All to Swipe Queue"))
-                        .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
-            }
-            .buttonStyle(.bordered).tint(.mint)
+                if askBeforeQueueReturn { target = scope; confirm = true }
+                else { performReturn(scope) }
+            } label: { QueueReturnLabel(working: working) }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.text("Return All to Swipe Queue"))
+            .accessibilityHint(L10n.text("Review all photos in this collection again"))
             .disabled(working || !library.hasAccess || !library.hasLoadedSnapshot)
             if let returned {
                 Text(L10n.text("\(returned) items returned to Swipe Queue."))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .trailing)
         .confirmationDialog(L10n.text("Return All to Swipe Queue"), isPresented: $confirm, titleVisibility: .visible) {
             Button(L10n.text("Return All to Swipe Queue")) {
                 guard let target else { return }
-                working = true; returned = nil; busyChanged(true)
-                Task { @MainActor in
-                    defer { working = false; busyChanged(false) }
-                    do { returned = try await library.returnAllToQueue(in: target) }
-                    catch is CancellationError { }
-                    catch { self.error = error.localizedDescription }
-                }
+                performReturn(target)
             }
             Button(L10n.text("Cancel"), role: .cancel) { target = nil }
         } message: {
@@ -168,6 +176,17 @@ private struct CollectionReturnAllButton: View {
         .alert(L10n.text("Couldn’t Complete Action"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button(L10n.text("OK"), role: .cancel) { error = nil }
         } message: { Text(error ?? L10n.text("Please try again.")) }
+    }
+
+    private func performReturn(_ target: CollectionQueueReturnScope) {
+        guard !working else { return }
+        working = true; returned = nil; busyChanged(true)
+        Task { @MainActor in
+            defer { working = false; busyChanged(false) }
+            do { returned = try await library.returnAllToQueue(in: target) }
+            catch is CancellationError { }
+            catch { self.error = error.localizedDescription }
+        }
     }
 }
 
@@ -4321,7 +4340,7 @@ struct ContentView: View {
                 Toggle(L10n.text("Add to Album"), isOn: $askBeforeAlbumAdd)
             } header: { Text(L10n.text("Confirmations")) }
               footer: {
-                  Text(L10n.text("Choose when to ask before using a Return icon or adding to an existing album. Turn an option on to restore its prompt after choosing Don’t show next time. Return All always requires confirmation."))
+                  Text(L10n.text("Choose when to ask before returning photos, including Return All, or adding to an album. Turn an option on to restore its prompt."))
               }
         }
         .scrollContentBackground(.hidden)
@@ -4597,9 +4616,11 @@ private struct CollectionBrowser: View {
                 Spacer()
                 if (section == .kept || section == .removed) && selected.isEmpty && !items.isEmpty {
                     Button { requestQueueReturn(items, returnAll: true) } label: {
-                        Label(L10n.text("Return All to Swipe Queue"), systemImage: "arrow.uturn.backward")
+                        QueueReturnLabel()
                     }
-                    .font(.subheadline.weight(.semibold)).tint(.mint)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.text("Return All to Swipe Queue"))
+                    .accessibilityHint(L10n.text("Review all photos in this collection again"))
                 }
                 if section == .removed && selected.isEmpty && !items.isEmpty {
                     Button(L10n.text("Delete All"), role: .destructive) { deletion = DeletionRequest(assets: items) }
@@ -4759,7 +4780,7 @@ private struct CollectionBrowser: View {
 
     private func requestQueueReturn(_ assets: [PHAsset], returnAll: Bool = false) {
         guard !assets.isEmpty, !isDeleting, !sharing.isPreparing else { return }
-        if returnAll || askBeforeQueueReturn {
+        if askBeforeQueueReturn {
             queueReturn = QueueReturnRequest(assets: assets, isReturnAll: returnAll)
         }
         else { performQueueReturn(assets) }
@@ -6430,12 +6451,10 @@ private struct QueueReturnConfirmation: View {
                     .font(.title3.weight(.semibold)).multilineTextAlignment(.center)
                 Text(L10n.text("You can review \(count == 1 ? L10n.text("this item") : L10n.text("these items")) again. Albums, Favorites, and originals in Apple Photos stay unchanged."))
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                if !isReturnAll {
-                    Toggle(L10n.text("Don’t show next time"), isOn: $dontShowNextTime)
-                        .font(.subheadline).tint(.mint)
-                }
+                Toggle(L10n.text("Don’t show next time"), isOn: $dontShowNextTime)
+                    .font(.subheadline).tint(.mint)
                 Button {
-                    if !isReturnAll && dontShowNextTime { askBeforeQueueReturn = false }
+                    if dontShowNextTime { askBeforeQueueReturn = false }
                     onConfirm()
                 } label: {
                     Text(isReturnAll ? L10n.text("Return All to Swipe Queue") : L10n.text("Return to Swipe Queue")).font(.subheadline.weight(.semibold))

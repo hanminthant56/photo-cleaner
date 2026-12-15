@@ -8961,6 +8961,35 @@
           }
         }
       }
+    },
+    "New photos appear here. To review these photos again, use Return to Swipe Queue in Library.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New photos appear here. To review these photos again, use Return to Swipe Queue in Library."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ပုံအသစ်များ ဤနေရာတွင် ပေါ်မည်။ ထပ်စစ်ရန် ပုံစုထဲမှ «စာရင်းသို့ ပြန်ပို့မည်» ကို သုံးပါ။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しい写真はここに表示されます。再度確認するには、ライブラリの「キューに戻す」を使ってください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新照片会显示在这里。如需重新整理，请在图库中使用“返回队列”。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -2727,7 +2727,7 @@ private final class PhotoLibrary: ObservableObject {
         decisions.removeValue(forKey: asset.localIdentifier)
         decisionDates.removeValue(forKey: asset.localIdentifier)
         if let key = swipeMode.reviewKey(for: dayScope, captureDate: asset.creationDate) { dayReviews[key]?.remove(asset.localIdentifier) }
-        if let album = swipeAlbum { albumReviews[album.id]?.remove(asset.localIdentifier) }
+        AlbumSwipeReviewPolicy.restore([asset.localIdentifier], in: &albumReviews)
         save(changed: [asset])
     }
 
@@ -2737,8 +2737,8 @@ private final class PhotoLibrary: ObservableObject {
             decisions.removeValue(forKey: asset.localIdentifier)
             decisionDates.removeValue(forKey: asset.localIdentifier)
             if let key = swipeMode.reviewKey(for: dayScope, captureDate: asset.creationDate) { dayReviews[key]?.remove(asset.localIdentifier) }
-            if let album = swipeAlbum { albumReviews[album.id]?.remove(asset.localIdentifier) }
         }
+        AlbumSwipeReviewPolicy.restore(Set(items.map(\.localIdentifier)), in: &albumReviews)
         save(changed: items)
     }
 
@@ -3708,7 +3708,8 @@ struct ContentView: View {
                             systemImage: library.swipeAlbumUnavailable ? "rectangle.stack.badge.minus" : "checkmark.circle")
                     } description: {
                         Text(library.swipeAlbumUnavailable ? L10n.text("Choose another album or check Photos access.") :
-                            L10n.text("New photos in this album will appear here. Originals stay in Apple Photos."))
+                            (library.libraryHasMedia ? L10n.text("New photos appear here. To review these photos again, use Return to Swipe Queue in Library.") :
+                                L10n.text("New photos in this album will appear here. Originals stay in Apple Photos.")))
                     } actions: {
                         Button(L10n.text("Choose Album")) { showingSwipeModes = true }
                         if !library.swipeAlbumUnavailable {

@@ -302,6 +302,16 @@ enum UtilityHistoryPolicy {
 /// Album progress is independent of whole-library decisions, except staged
 /// removals. Membership is checked before undo/restore may reinsert a card.
 enum AlbumSwipeReviewPolicy {
+    /// Explicit queue return makes these photos reviewable in every album,
+    /// regardless of which source is selected when the user restores them.
+    static func restore(_ ids: Set<String>, in history: inout [String: Set<String>]) {
+        guard !ids.isEmpty else { return }
+        for key in Array(history.keys) {
+            history[key]?.subtract(ids)
+            if history[key]?.isEmpty == true { history.removeValue(forKey: key) }
+        }
+    }
+
     static func needsReview(id: String, albumID: String, memberIDs: Set<String>, removed: Bool,
                             history: [String: Set<String>]) -> Bool {
         memberIDs.contains(id) && !removed && !(history[albumID]?.contains(id) ?? false)

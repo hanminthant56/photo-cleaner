@@ -29,4 +29,30 @@ final class AlbumSwipeReviewTests: XCTestCase {
         XCTAssertFalse(AlbumSwipeReviewPolicy.needsReview(id: "photo", albumID: "b",
             memberIDs: ["photo"], removed: false, history: history))
     }
+    func testCompletedAlbumStaysCompleteUntilNewPhotoOrExplicitReturn() {
+        var history: [String: Set<String>] = ["album": ["one", "two"]]
+        let members: Set<String> = ["one", "two", "new"]
+        for _ in 0..<3 {
+            for id in ["one", "two"] {
+                XCTAssertFalse(AlbumSwipeReviewPolicy.needsReview(id: id, albumID: "album",
+                    memberIDs: members, removed: false, history: history))
+            }
+        }
+        XCTAssertTrue(AlbumSwipeReviewPolicy.needsReview(id: "new", albumID: "album",
+            memberIDs: members, removed: false, history: history))
+        AlbumSwipeReviewPolicy.restore(["one", "two"], in: &history)
+        for id in ["one", "two"] {
+            XCTAssertTrue(AlbumSwipeReviewPolicy.needsReview(id: id, albumID: "album",
+                memberIDs: members, removed: false, history: history))
+        }
+    }
+
+    func testQueueReturnResetsAllAlbumsForOnlyReturnedPhotos() {
+        var history: [String: Set<String>] = ["a": ["photo", "other"], "b": ["photo"], "c": ["untouched"]]
+        AlbumSwipeReviewPolicy.restore(["photo"], in: &history)
+        XCTAssertEqual(history, ["a": ["other"], "c": ["untouched"]])
+        AlbumSwipeReviewPolicy.restore([], in: &history)
+        XCTAssertEqual(history, ["a": ["other"], "c": ["untouched"]])
+    }
+
 }

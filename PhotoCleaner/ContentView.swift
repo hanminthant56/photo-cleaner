@@ -5010,15 +5010,32 @@ struct ContentView: View {
         }
     }
 
-    private func mediaCard(asset: PHAsset, depth: Int, size: CGSize) -> some View {
-        let front = depth == 0
-        let scale: CGFloat = front ? 1 : 1 - CGFloat(depth) * 0.035 + progress * 0.035
-        let lift: CGFloat = front ? 0 : CGFloat(depth) * 10 - progress * 10
-        return MediaCard(asset: asset, size: size, zoom: front ? cardZoom : PhotoZoom(), favorite: library.isFavorite(asset), livePlaybackEnabled: front && inspected == nil && !cardPinching && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && !showingSettings && albumTarget == nil && mainInfoTarget == nil && playing == nil && !swipeSharing.isPreparing && swipeSharing.payload == nil,
+    private var swipeCardInteractive: Bool {
+        !isDismissing && !isSavingAlbum && !swipeSharing.isPreparing && swipeSharing.payload == nil
+    }
+
+    private var swipeCardPinchEnabled: Bool {
+        swipeCardInteractive && inspected == nil && !isUpdatingFavorite &&
+        !showingSwipeModes && !showingSettings && albumTarget == nil &&
+        mainInfoTarget == nil && playing == nil
+    }
+
+    private func swipeCardContent(asset: PHAsset, front: Bool, size: CGSize) -> MediaCard {
+        MediaCard(
+            asset: asset,
+            size: size,
+            zoom: front ? cardZoom : PhotoZoom(),
+            favorite: library.isFavorite(asset),
+            livePlaybackEnabled: front && swipeCardPinchEnabled && !cardPinching,
             isPreviewing: inspectedSection == .all && inspected?.id == asset.localIdentifier,
-            preview: { inspectSwipeCard(asset) }, favoriteTap: { toggleFavorite(asset) }) {
-                playing = MediaSelection(asset: asset)
-            }
+            preview: { inspectSwipeCard(asset) },
+            favoriteTap: { toggleFavorite(asset) },
+            play: { playing = MediaSelection(asset: asset) }
+        )
+    }
+
+    private func swipeCardControls(asset: PHAsset, front: Bool, size: CGSize) -> some View {
+        swipeCardContent(asset: asset, front: front, size: size)
             .overlay(alignment: removing ? .topTrailing : .topLeading) {
                 if front && abs(offset.width) >= abs(offset.height) {
                     decisionBadge.opacity(Double(progress))
@@ -5052,6 +5069,16 @@ struct ContentView: View {
                         .disabled(isDismissing || isSavingAlbum || isUpdatingFavorite)
                 }
             }
+    }
+
+    private var swipeAlbumPrompt: String {
+        guard let album = library.recentAlbum else { return L10n.text("Choose Album") }
+        let name = album.localizedTitle ?? L10n.text("Album")
+        return L10n.text("Add to \(name)")
+    }
+
+    private func swipeCardFeedback(asset: PHAsset, front: Bool, size: CGSize) -> some View {
+        swipeCardControls(asset: asset, front: front, size: size)
             .overlay(alignment: .top) {
                 if front && offset.height > abs(offset.width) {
                     Label(L10n.text("Album"), systemImage: "rectangle.stack.badge.plus")
@@ -5064,7 +5091,7 @@ struct ContentView: View {
             }
             .overlay(alignment: .bottom) {
                 if front && -offset.height > abs(offset.width) {
-                    Label(library.recentAlbum.map { L10n.text("Add to \($0.localizedTitle ?? L10n.text("Album"))") } ?? L10n.text("Choose Album"), systemImage: "rectangle.stack.badge.plus")
+                    Label(swipeAlbumPrompt, systemImage: "rectangle.stack.badge.plus")
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1).truncationMode(.middle)
                         .padding(12).frame(maxWidth: min(size.width - 48, 280))
@@ -5088,25 +5115,42 @@ struct ContentView: View {
                         .accessibilityHidden(true)
                 }
             }
+    }
+
+    private func handleCardPinch(_ motion: PinchMotionSurface.Motion, size: CGSize) {
+        if motion.ended {
+            cardPinching = false
+            return
+        }
+        cardPinching = true
+        offset = .zero
+        cardZoom.magnify(motion.scale, anchor: motion.anchor, in: size, translation: motion.translation)
+    }
+
+    private func swipeCardGestures(asset: PHAsset, depth: Int, size: CGSize) -> some View {
+        let front = depth == 0
+        let scale: CGFloat = front ? 1 : 1 - CGFloat(depth) * 0.035 + progress * 0.035
+        let lift: CGFloat = front ? 0 : CGFloat(depth) * 10 - progress * 10
+        let angle: Double = front && !reduceMotion ? Double(offset.width / 45) : 0
+        return swipeCardFeedback(asset: asset, front: front, size: size)
             .scaleEffect(scale)
             .offset(y: lift)
             .offset(front ? offset : .zero)
-            .rotationEffect(.degrees(front && !reduceMotion ? Double(offset.width / 45) : 0))
+            .rotationEffect(.degrees(angle))
             .zIndex(Double(3 - depth))
-            .allowsHitTesting(front && !isDismissing && !isSavingAlbum && !swipeSharing.isPreparing && swipeSharing.payload == nil)
+            .allowsHitTesting(front && swipeCardInteractive)
             .accessibilityHidden(!front)
             .contentShape(RoundedRectangle(cornerRadius: 28))
             .highPriorityGesture(swipeGesture(for: asset, size: size))
             .overlay {
-                PinchMotionSurface(active: front && inspected == nil && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && !showingSettings && albumTarget == nil && mainInfoTarget == nil && playing == nil && !swipeSharing.isPreparing && swipeSharing.payload == nil) { motion in
-                    if motion.ended { cardPinching = false }
-                    else {
-                        cardPinching = true
-                        offset = .zero
-                        cardZoom.magnify(motion.scale, anchor: motion.anchor, in: size, translation: motion.translation)
-                    }
+                PinchMotionSurface(active: front && swipeCardPinchEnabled) { motion in
+                    handleCardPinch(motion, size: size)
                 }
             }
+    }
+
+    private func mediaCard(asset: PHAsset, depth: Int, size: CGSize) -> some View {
+        swipeCardGestures(asset: asset, depth: depth, size: size)
             .accessibilityAction(named: Text(L10n.text("Reset zoom"))) { withAnimation { cardZoom = PhotoZoom() } }
             .accessibilityAction(.default) { inspectSwipeCard(asset) }
             .accessibilityAction(named: Text(library.isFavorite(asset) ? L10n.text("Remove from Favorites") : L10n.text("Add to Favorites"))) { toggleFavorite(asset) }

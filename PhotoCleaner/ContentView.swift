@@ -638,6 +638,8 @@ private struct PhotoUtilityPage: View {
     @State private var selecting = false
     @State private var checked: Set<String> = []
     @State private var selected: MediaSelection?
+    @StateObject private var viewerSlots = PhotoSlotFrames()
+    @State private var viewedPhotoID: String?
     @State private var showingPicker = false
     @State private var clearingHistory = false
     @State private var busy = false
@@ -687,13 +689,16 @@ private struct PhotoUtilityPage: View {
                     Button {
                         if selecting {
                             if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
-                        } else { selected = MediaSelection(asset: asset) }
+                        } else {
+                            var transaction = Transaction(); transaction.disablesAnimations = true
+                            withTransaction(transaction) { selected = MediaSelection(asset: asset) }
+                        }
                     } label: {
                         SimilarShotThumbnailView(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy)
                             .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
                     }
                     .buttonStyle(.plain).disabled(busy)
-                    .modifier(GridCellFrame(id: asset.localIdentifier))
+                    .modifier(GridCellFrame(id: asset.localIdentifier)).id(asset.localIdentifier)
                     .accessibilityLabel(asset.mediaType == .video ? L10n.text("Video") : L10n.text("Photo"))
                 }
             }
@@ -702,6 +707,7 @@ private struct PhotoUtilityPage: View {
                 ProgressView().padding().task { await loadMore() }
             }
         }
+        .modifier(AlbumViewerGrid(slots: viewerSlots, viewedID: viewedPhotoID))
         .modifier(AnalysisInteractionYield())
         .modifier(GridDragSelection(ids: assets.map(\.localIdentifier), enabled: selecting && !busy, checked: $checked))
         .safeAreaInset(edge: .bottom) {
@@ -749,11 +755,11 @@ private struct PhotoUtilityPage: View {
             Button(L10n.text("Cancel"), role: .cancel) {}
         } message: { Text(L10n.text("Only Keepora’s history is cleared. Your photos stay in Apple Photos.")) }
         .fullScreenCover(item: $selected) { selection in
-            AlbumPhotoPreview(library: library, assets: assets, initialID: selection.id, hasMore: cursor < snapshot.count,
+            AlbumPhotoPreview(library: library, assets: assets, initialID: selection.id, slots: viewerSlots, hasMore: cursor < snapshot.count,
                 sourceRemoved: removeDeleted, loadMore: {
                     await loadMore()
                     return AlbumViewerPage(assets: assets, hasMore: cursor < snapshot.count)
-                })
+                }, onPage: { viewedPhotoID = $0 })
         }
         .sheet(isPresented: $showingPicker, onDismiss: { Task { await refresh() } }) {
             UtilityPhotoPicker(library: library, index: index, kind: kind)
@@ -1739,6 +1745,8 @@ private struct SimilarShotsPage: View {
     @ObservedObject var scan: SimilarShotsModel
     @State private var displayedGroups: [SimilarShotGroup] = []
     @State private var selected: MediaSelection?
+    @StateObject private var viewerSlots = PhotoSlotFrames()
+    @State private var viewedPhotoID: String?
     @State private var selecting = false
     @State private var checked: Set<String> = []
     @State private var busy = false
@@ -1780,12 +1788,15 @@ private struct SimilarShotsPage: View {
                                 Button {
                                     if selecting {
                                         if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
-                                    } else { selected = MediaSelection(asset: asset) }
+                                    } else {
+                                        var transaction = Transaction(); transaction.disablesAnimations = true
+                                        withTransaction(transaction) { selected = MediaSelection(asset: asset) }
+                                    }
                                 } label: {
                                     SimilarShotThumbnailView(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy && selected == nil)
                                         .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
                                 }
-                                .modifier(GridCellFrame(id: asset.localIdentifier))
+                                .modifier(GridCellFrame(id: asset.localIdentifier)).id(asset.localIdentifier)
                                 .buttonStyle(.plain).disabled(busy)
                                 .accessibilityLabel(L10n.text("Similar shot"))
                                 .accessibilityValue((selecting ? (checked.contains(asset.localIdentifier) ? L10n.text("Selected") : L10n.text("Not selected")) : "") + (library.isFavorite(asset) ? L10n.text(", Favorite") : ""))
@@ -1796,6 +1807,7 @@ private struct SimilarShotsPage: View {
             }
             .padding(20)
         }
+        .modifier(AlbumViewerGrid(slots: viewerSlots, viewedID: viewedPhotoID))
         .modifier(AnalysisInteractionYield())
         .modifier(GridDragSelection(ids: displayedGroups.flatMap(\.assets).map(\.localIdentifier), enabled: selecting && !busy, checked: $checked))
         .safeAreaInset(edge: .bottom) {
@@ -1820,7 +1832,8 @@ private struct SimilarShotsPage: View {
         .toolbar(.visible, for: .navigationBar)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .fullScreenCover(item: $selected) { selection in
-            AlbumPhotoPreview(library: library, assets: displayedGroups.flatMap(\.assets), initialID: selection.id, sourceRemoved: removeDeleted)
+            AlbumPhotoPreview(library: library, assets: displayedGroups.flatMap(\.assets), initialID: selection.id, slots: viewerSlots,
+                sourceRemoved: removeDeleted, onPage: { viewedPhotoID = $0 })
         }
         .task(id: "\(scenePhase)-\(library.libraryChangeRevision)") {
             guard scenePhase == .active, library.hasAccess else { return }
@@ -2961,6 +2974,8 @@ private struct AlbumContentsPage: View {
     @State private var loading = false
     @State private var hasMore = true
     @State private var selected: MediaSelection?
+    @StateObject private var viewerSlots = PhotoSlotFrames()
+    @State private var viewedPhotoID: String?
     @State private var selecting = false
     @State private var checked: Set<String> = []
     @State private var busy = false
@@ -2990,6 +3005,7 @@ private struct AlbumContentsPage: View {
                     .padding(.top, 48)
             }
         }
+        .modifier(AlbumViewerGrid(slots: viewerSlots, viewedID: viewedPhotoID))
         .modifier(AnalysisInteractionYield())
         .modifier(GridDragSelection(ids: assets.map(\.localIdentifier), enabled: selecting && !busy, checked: $checked))
         .safeAreaInset(edge: .bottom) {
@@ -3039,11 +3055,11 @@ private struct AlbumContentsPage: View {
             await loadMore()
         }
         .fullScreenCover(item: $selected, onDismiss: { Task { await reconcileMembership(); await reloadMonthIfNeeded() } }) { selection in
-            AlbumPhotoPreview(library: library, assets: assets, initialID: selection.id, hasMore: hasMore,
+            AlbumPhotoPreview(library: library, assets: assets, initialID: selection.id, slots: viewerSlots, hasMore: hasMore,
                 sourceAlbum: album?.collection, sourceRemoved: removeItemsFromGrid, loadMore: {
                     await loadMore()
                     return AlbumViewerPage(assets: assets, hasMore: hasMore)
-                })
+                }, onPage: { viewedPhotoID = $0 })
         }
     }
 
@@ -3058,7 +3074,10 @@ private struct AlbumContentsPage: View {
         Button {
             if selecting {
                 if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
-            } else { selected = MediaSelection(asset: asset) }
+            } else {
+                var transaction = Transaction(); transaction.disablesAnimations = true
+                withTransaction(transaction) { selected = MediaSelection(asset: asset) }
+            }
         } label: {
             GeometryReader { geometry in
                 AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale), livePlaybackEnabled: !selecting && !busy && selected == nil)
@@ -3082,7 +3101,7 @@ private struct AlbumContentsPage: View {
             .aspectRatio(1, contentMode: .fit)
             .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
         }
-        .modifier(GridCellFrame(id: asset.localIdentifier))
+        .modifier(GridCellFrame(id: asset.localIdentifier)).id(asset.localIdentifier)
         .buttonStyle(.plain).disabled(busy)
         .accessibilityLabel(asset.mediaType == .video ? L10n.text("Video") : L10n.text("Photo"))
         .accessibilityValue((selecting ? (checked.contains(asset.localIdentifier) ? L10n.text("Selected") : L10n.text("Not selected")) : "") + (library.isFavorite(asset) ? L10n.text(", Favorite") : ""))
@@ -3138,296 +3157,69 @@ private struct AlbumViewerPage {
     let hasMore: Bool
 }
 
-/// A stable viewing sequence shared by albums, smart albums, months and utilities.
-/// Only the current photo and its two neighbours load full-size previews.
-private struct AlbumPhotoPreview: View {
-    @Environment(\.locale) private var appLanguageLocale
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ObservedObject var library: PhotoLibrary
+private struct AlbumViewerContext {
+    let assets: [PHAsset]
+    let hasMore: Bool
     let sourceAlbum: PHAssetCollection?
     let sourceRemoved: (Set<String>) -> Void
     let loadMore: () async -> AlbumViewerPage
-    @State private var items: [PHAsset]
-    @State private var indices: [String: Int]
-    @State private var currentID: String
-    @State private var hasMore: Bool
-    @State private var fetching = false
-    @State private var visible = true
-    @State private var removedIDs: Set<String> = []
-    @State private var pendingRemovals: Set<String> = []
-    @State private var infoTarget: MediaSelection?
-    @State private var playing: MediaSelection?
-    @State private var updating = false
-    @State private var busy = false
-    @State private var reconciling = false
-    @State private var error: String?
-    private enum DragAxis: Equatable { case undecided, horizontal, downward }
-    @State private var dragAxis = DragAxis.undecided
-    @State private var closing = false
-    @State private var panelHeight: CGFloat = 600
-    @State private var panelOpacity: Double = 1
-    @State private var pageDrag: CGFloat = 0
-    @State private var returnDrag: CGSize = .zero
-    @State private var zoom = PhotoZoom()
-    @State private var pinching = false
-    @State private var pinchEnded = Date.distantPast
+}
 
-    init(library: PhotoLibrary, assets: [PHAsset], initialID: String, hasMore: Bool = false,
-         sourceAlbum: PHAssetCollection? = nil, sourceRemoved: @escaping (Set<String>) -> Void = { _ in },
-         loadMore: @escaping () async -> AlbumViewerPage = { AlbumViewerPage(assets: [], hasMore: false) }) {
-        self.library = library; self.sourceAlbum = sourceAlbum
-        self.sourceRemoved = sourceRemoved; self.loadMore = loadMore
-        var seen: Set<String> = []
-        let unique = assets.filter { seen.insert($0.localIdentifier).inserted }
-        _items = State(initialValue: unique)
-        _indices = State(initialValue: Dictionary(uniqueKeysWithValues: unique.enumerated().map { ($0.element.localIdentifier, $0.offset) }))
-        _currentID = State(initialValue: seen.contains(initialID) ? initialID : unique.first?.localIdentifier ?? initialID)
-        _hasMore = State(initialValue: hasMore)
+/// Keep the real grid cells laid out beneath the viewer, just as the Kept and
+/// Recently Removed grids do. Paging keeps the current return target visible.
+private struct AlbumViewerGrid: ViewModifier {
+    let slots: PhotoSlotFrames
+    let viewedID: String?
+    func body(content: Content) -> some View {
+        ScrollViewReader { proxy in
+            content
+                .background(GeometryReader { geometry in
+                    Color.clear.onAppear { slots.viewport = geometry.frame(in: .global) }
+                        .onChange(of: geometry.frame(in: .global)) { _, frame in slots.viewport = frame }
+                })
+                .onPreferenceChange(CollectionFrames.self) { slots.frames = $0 }
+                .onChange(of: viewedID) { _, id in
+                    guard let id else { return }
+                    if slots.frames[id].map({ slots.viewport.contains($0.insetBy(dx: 1, dy: 1)) }) != true {
+                        var transaction = Transaction(); transaction.disablesAnimations = true
+                        withTransaction(transaction) { proxy.scrollTo(id, anchor: .center) }
+                    }
+                }
+        }
     }
-    private var currentIndex: Int { indices[currentID] ?? 0 }
-    private var current: PHAsset? { items.indices.contains(currentIndex) ? items[currentIndex] : nil }
-    private var canInteract: Bool { !closing && !busy && !updating && !reconciling && infoTarget == nil && playing == nil }
-    private var nearby: [PHAsset] {
-        guard !items.isEmpty else { return [] }
-        return Array(items[max(0, currentIndex - 1)...min(items.count - 1, currentIndex + 1)])
-    }
-    private var panelScale: CGFloat {
-        reduceMotion ? 1 : 1 - min(max(0, returnDrag.height) / max(panelHeight, 1), 1) * 0.08
-    }
-    private var position: String {
-        guard current != nil else { return "" }
-        return L10n.text("\(currentIndex + 1) of \(items.count)") + (hasMore ? "+" : "")
-    }
+}
+
+/// A presentation adapter only: all rendering, gestures and thumbnail-return
+/// animation belong to the same CollectionDetail used by Kept/Recently Removed.
+private struct AlbumPhotoPreview: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var library: PhotoLibrary
+    let assets: [PHAsset]
+    let initialID: String
+    let slots: PhotoSlotFrames
+    var hasMore = false
+    var sourceAlbum: PHAssetCollection?
+    var sourceRemoved: (Set<String>) -> Void = { _ in }
+    var loadMore: () async -> AlbumViewerPage = { AlbumViewerPage(assets: [], hasMore: false) }
+    let onPage: (String) -> Void
 
     var body: some View {
-        let _ = appLanguageLocale
-        NavigationStack {
-            VStack(spacing: 12) {
-                if let current {
-                    PhotoDateHeader(library: library, asset: current) { infoTarget = MediaSelection(asset: current) }
-                        .id(current.localIdentifier).disabled(!canInteract || returnDrag.height > 0)
-                    pager
-                    HStack(spacing: 8) {
-                        Text(position).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        if fetching { ProgressView().controlSize(.small) }
-                    }
-                    HStack(spacing: 12) {
-                        Button(action: toggleFavorite) {
-                            Image(systemName: library.isFavorite(current) ? "heart.fill" : "heart")
-                                .font(.title2).foregroundStyle(library.isFavorite(current) ? Color.pink : Color.primary)
-                                .frame(width: 48, height: 48).modifier(FloatingTabGlass())
-                        }
-                        .disabled(!canInteract)
-                        .accessibilityLabel(library.isFavorite(current) ? L10n.text("Remove from Favorites") : L10n.text("Add to Favorites"))
-                        LibraryMediaActionBar(library: library, assets: [current], manageMemberships: true, sourceAlbum: sourceAlbum,
-                            busyChanged: { busy = $0 }, deleted: removeItems,
-                            albumsChanged: { Task { await reconcileSource() } }, removedFromAlbum: removeItems)
-                            .id(current.localIdentifier).disabled(updating || reconciling || closing)
-                    }
-                    .allowsHitTesting(returnDrag.height == 0)
-                } else {
-                    ProgressView(L10n.text("Loading photos…")).frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-            .padding()
-            .background(Color.black.ignoresSafeArea())
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { closeViewer() }.disabled(!canInteract || returnDrag.height > 0) } }
+        GeometryReader { window in
+            CollectionDetail(library: library, section: .kept, initialID: initialID,
+                slots: slots, screenInsets: window.safeAreaInsets,
+                album: AlbumViewerContext(assets: assets, hasMore: hasMore, sourceAlbum: sourceAlbum,
+                    sourceRemoved: sourceRemoved, loadMore: loadMore),
+                onPage: onPage, onClose: {
+                    var transaction = Transaction(); transaction.disablesAnimations = true
+                    withTransaction(transaction) { dismiss() }
+                })
+                .frame(width: window.size.width + window.safeAreaInsets.leading + window.safeAreaInsets.trailing,
+                       height: window.size.height + window.safeAreaInsets.top + window.safeAreaInsets.bottom)
+                .offset(x: -window.safeAreaInsets.leading, y: -window.safeAreaInsets.top)
         }
-        // Move the complete panel, including NavigationStack's toolbar and its
-        // safe-area background. The photo keeps its layout inside that panel.
-        .background(Color.black.ignoresSafeArea())
-        .background {
-            GeometryReader { geometry in
-                Color.clear.onAppear { panelHeight = geometry.size.height }
-                    .onChange(of: geometry.size.height) { _, height in panelHeight = height }
-            }
-        }
-        .scaleEffect(panelScale)
-        .offset(reduceMotion ? .zero : returnDrag)
-        .opacity(panelOpacity)
         .presentationBackground(.clear)
         .preferredColorScheme(.dark)
-        .onAppear {
-            visible = true
-            if let current { UtilityActivity.recordView(current) }
-            Task { await prefetch() }
-        }
-        .onDisappear { visible = false }
-        .onChange(of: currentID) { _, _ in
-            zoom = PhotoZoom(); pinching = false; returnDrag = .zero
-            if let current { UtilityActivity.recordView(current) }
-            Task { await prefetch() }
-        }
-        .onChange(of: canInteract) { _, ready in
-            if !ready && !closing { pageDrag = 0; returnDrag = .zero; dragAxis = .undecided }
-            if ready && !pendingRemovals.isEmpty {
-                let ids = pendingRemovals; pendingRemovals.removeAll(); removeItems(ids)
-            }
-        }
-        .onChange(of: library.deletionRevision) { old, _ in
-            let ids = library.deletedIDs(since: old)
-            if canInteract { removeItems(ids) } else { pendingRemovals.formUnion(ids) }
-        }
-        .onChange(of: library.authorization) { _, _ in dismiss() }
-        .sheet(item: $infoTarget) { PhotoInformation(library: library, asset: $0.asset) }
-        .fullScreenCover(item: $playing) { VideoPlayback(asset: $0.asset) }
         .interactiveDismissDisabled(true)
-        .alert(L10n.text("Couldn’t Update Favorite"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button(L10n.text("OK"), role: .cancel) { error = nil }
-        } message: { Text(error ?? "") }
-    }
-
-    private var pager: some View {
-        GeometryReader { geometry in
-            ZStack {
-                ForEach(nearby, id: \.localIdentifier) { asset in
-                    let active = asset.localIdentifier == currentID
-                    MediaCard(asset: asset, size: geometry.size, zoom: active ? zoom : PhotoZoom(), favorite: library.isFavorite(asset),
-                        livePlaybackEnabled: active && canInteract && !pinching) {
-                        if active && canInteract { playing = MediaSelection(asset: asset) }
-                    }
-                    .offset(x: CGFloat((indices[asset.localIdentifier] ?? 0) - currentIndex) * geometry.size.width + pageDrag)
-                    .allowsHitTesting(active && canInteract).accessibilityHidden(!active)
-                    .transition(.identity)
-                }
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-            .clipped()
-            .contentShape(Rectangle())
-            .simultaneousGesture(pageGesture(size: geometry.size))
-            .simultaneousGesture(TapGesture(count: 2).onEnded { toggleFavorite() })
-            .overlay {
-                PinchMotionSurface(active: canInteract) { motion in
-                    if motion.ended {
-                        pinching = false; pinchEnded = Date()
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)) { zoom = PhotoZoom() }
-                    } else {
-                        pinching = true; pageDrag = 0; returnDrag = .zero; dragAxis = .undecided
-                        zoom.magnify(motion.scale, anchor: motion.anchor, in: geometry.size, translation: motion.translation)
-                    }
-                }
-            }
-            .onChange(of: geometry.size) { old, new in zoom.resize(from: old, to: new); if !closing { pageDrag = 0; returnDrag = .zero; dragAxis = .undecided } }
-            .accessibilityAction(named: Text(L10n.text("Next item"))) { pageBy(1) }
-            .accessibilityAction(named: Text(L10n.text("Previous item"))) { pageBy(-1) }
-            .accessibilityAction(named: Text(L10n.text("Close photo viewer"))) { if canInteract { closeViewer() } }
-        }
-    }
-    private func pageGesture(size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 8, coordinateSpace: .global)
-            .onChanged { value in
-                guard canInteract, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
-                Task { await PhotoAnalysisGate.shared.yieldToInteraction() }
-                if zoom.scale > 1.01 { zoom.pan(value.translation, in: size); return }
-                let x = value.translation.width, y = value.translation.height
-                // Keep one direction for this gesture rather than switching
-                // between paging and dismissal during a slow diagonal drag.
-                if dragAxis == .undecided {
-                    if y > abs(x) * 1.1 { dragAxis = .downward }
-                    else if abs(x) > abs(y) * 1.1 { dragAxis = .horizontal }
-                }
-                if dragAxis == .downward {
-                    pageDrag = 0
-                    returnDrag = y > 0 ? CGSize(width: x * 0.25, height: y) : .zero
-                } else if dragAxis == .horizontal {
-                    let edge = (currentIndex == 0 && x > 0) || (currentIndex == items.count - 1 && x < 0)
-                    pageDrag = edge ? x * 0.2 : x
-                }
-            }
-            .onEnded { value in
-                guard canInteract, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
-                let axis = dragAxis; dragAxis = .undecided
-                if zoom.scale > 1.01 { zoom.finishPan(); return }
-                let x = value.translation.width
-                if axis == .downward {
-                    if PhotoViewerDismissalPolicy.shouldDismiss(horizontal: Double(x),
-                        vertical: Double(value.translation.height), predictedVertical: Double(value.predictedEndTranslation.height),
-                        viewportHeight: Double(panelHeight)) {
-                        closeViewer()
-                    } else { settleDrag() }
-                } else if axis == .horizontal, abs(x) > 45 || abs(value.predictedEndTranslation.width) > size.width * 0.3 {
-                    pageBy(x < 0 ? 1 : -1)
-                } else { settleDrag() }
-            }
-    }
-    private func settleDrag() {
-        withAnimation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.9)) {
-            pageDrag = 0; returnDrag = .zero
-        }
-    }
-    private func closeViewer() {
-        guard canInteract else { return }
-        closing = true
-        // Finish the panel's motion before removing the full-screen host. This
-        // avoids handing off mid-drag to an unrelated system cover transition.
-        withAnimation(.easeOut(duration: reduceMotion ? 0.15 : 0.28), completionCriteria: .removed) {
-            if reduceMotion { panelOpacity = 0 }
-            else { returnDrag = CGSize(width: returnDrag.width, height: max(panelHeight, 600) + 160) }
-        } completion: {
-            var transaction = Transaction(); transaction.disablesAnimations = true
-            withTransaction(transaction) { dismiss() }
-        }
-    }
-    private func pageBy(_ step: Int) {
-        guard canInteract, !pinching else { return }
-        let next = currentIndex + step
-        withAnimation(reduceMotion ? nil : .interactiveSpring(response: 0.28, dampingFraction: 0.92, blendDuration: 0.08)) {
-            if items.indices.contains(next) { currentID = items[next].localIdentifier }
-            pageDrag = 0; returnDrag = .zero
-        }
-        if step > 0 { Task { await prefetch() } }
-    }
-    @MainActor private func prefetch() async {
-        guard !fetching, visible, library.hasAccess else { return }
-        fetching = true
-        defer { fetching = false }
-        while hasMore && visible && (items.isEmpty || currentIndex >= items.count - 4) {
-            let page = await loadMore()
-            guard library.hasAccess else { dismiss(); return }
-            var known = Set(items.map(\.localIdentifier))
-            let additions = page.assets.filter { !removedIDs.contains($0.localIdentifier) && known.insert($0.localIdentifier).inserted }
-            items.append(contentsOf: additions)
-            indices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.localIdentifier, $0.offset) })
-            hasMore = page.hasMore
-            if indices[currentID] == nil, let first = items.first { currentID = first.localIdentifier }
-            if additions.isEmpty && hasMore {
-                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-            }
-        }
-        if items.isEmpty && !hasMore { dismiss() }
-    }
-    private func removeItems(_ ids: Set<String>) {
-        let fresh = ids.subtracting(removedIDs)
-        guard !fresh.isEmpty else { return }
-        let oldIndex = currentIndex
-        removedIDs.formUnion(fresh); sourceRemoved(fresh)
-        var transaction = Transaction(); transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            items.removeAll { fresh.contains($0.localIdentifier) }
-            indices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.localIdentifier, $0.offset) })
-            if indices[currentID] == nil, !items.isEmpty { currentID = items[min(oldIndex, items.count - 1)].localIdentifier }
-            pageDrag = 0; returnDrag = .zero; zoom = PhotoZoom()
-        }
-        if items.isEmpty && !hasMore { dismiss() }
-        else { Task { await prefetch() } }
-    }
-    @MainActor private func reconcileSource() async {
-        guard let sourceAlbum, !reconciling else { return }
-        reconciling = true
-        defer { reconciling = false }
-        let snapshot = items
-        let members = await AlbumContentsPager().currentMembers(snapshot, in: sourceAlbum)
-        removeItems(Set(snapshot.map(\.localIdentifier)).subtracting(members))
-    }
-    private func toggleFavorite() {
-        guard canInteract, let current else { return }
-        updating = true
-        Task { @MainActor in
-            defer { updating = false }
-            do { _ = try await library.toggleFavorite(current) }
-            catch { self.error = error.localizedDescription }
-        }
     }
 }
 
@@ -6716,11 +6508,19 @@ private struct CollectionDetail: View {
     @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let section: LibrarySection
+    let album: AlbumViewerContext?
     let slots: PhotoSlotFrames
     let screenInsets: EdgeInsets
     let onPage: (String) -> Void
     let onClose: () -> Void
     @State private var currentID: String
+    @State private var albumHasMore = false
+    @State private var albumFetching = false
+    @State private var albumBusy = false
+    @State private var albumReconciling = false
+    @State private var viewerVisible = true
+    @State private var albumRemovedIDs: Set<String> = []
+    @State private var albumPendingRemovals: Set<String> = []
     @State private var playing: MediaSelection?
     @State private var infoTarget: MediaSelection?
     @State private var confirmation: MediaSelection?
@@ -6750,15 +6550,21 @@ private struct CollectionDetail: View {
     @State private var itemIndices: [String: Int]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(library: PhotoLibrary, section: LibrarySection, initialID: String, slots: PhotoSlotFrames, screenInsets: EdgeInsets, onPage: @escaping (String) -> Void, onClose: @escaping () -> Void) {
+    init(library: PhotoLibrary, section: LibrarySection, initialID: String, slots: PhotoSlotFrames, screenInsets: EdgeInsets, album: AlbumViewerContext? = nil, onPage: @escaping (String) -> Void, onClose: @escaping () -> Void) {
         self.library = library
         self.section = section
+        self.album = album
+        _albumHasMore = State(initialValue: album?.hasMore ?? false)
         self.slots = slots
         self.screenInsets = screenInsets
         self.onPage = onPage
         self.onClose = onClose
         _currentID = State(initialValue: initialID)
-        let initialItems = library.items(in: section)
+        let initialItems: [PHAsset]
+        if let album {
+            var seen: Set<String> = []
+            initialItems = album.assets.filter { seen.insert($0.localIdentifier).inserted }
+        } else { initialItems = library.items(in: section) }
         _items = State(initialValue: initialItems)
         _itemIndices = State(initialValue: Dictionary(uniqueKeysWithValues: initialItems.enumerated().map { ($0.element.localIdentifier, $0.offset) }))
         if !UIAccessibility.isReduceMotionEnabled, slots.viewport.width > 0,
@@ -6778,7 +6584,7 @@ private struct CollectionDetail: View {
     private var chromeVisible: Bool { returnDrag.height < 1 && returningAsset == nil }
     private var position: String {
         guard let index = itemIndices[currentID] else { return "" }
-        return L10n.text("\(index + 1) of \(items.count)")
+        return L10n.text("\(index + 1) of \(items.count)") + (albumHasMore ? "+" : "")
     }
 
     private var detailContent: some View {
@@ -6789,9 +6595,10 @@ private struct CollectionDetail: View {
                     Button(L10n.text("Done")) { returnToSlot() }
                         .font(.subheadline.weight(.medium))
                         .frame(width: 48, height: 48)
-                        .disabled(isDeleting || isRestoring)
+                        .disabled(isDeleting || isRestoring || albumInteractionBusy)
                     if let current {
                         PhotoDateHeader(library: library, asset: current) { infoTarget = MediaSelection(asset: current) }
+                            .disabled(albumInteractionBusy)
                             .id(current.localIdentifier)
                             .frame(maxWidth: .infinity)
                     } else {
@@ -6809,13 +6616,16 @@ private struct CollectionDetail: View {
                 }.padding(.horizontal, 20)
                     .opacity(chromeVisible ? 1 : 0)
                     .allowsHitTesting(chromeVisible)
-                if items.isEmpty {
+                if items.isEmpty && album != nil {
+                    ProgressView(L10n.text("Loading photos…"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if items.isEmpty {
                     ContentUnavailableView(L10n.text("Returned to Swipe Queue"), systemImage: "checkmark.circle",
                         description: Text(L10n.text("No items remain in this collection. Tap Done to return.")))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .transition(.identity)
                 } else {
-                    pager
+                    pager.allowsHitTesting(!albumInteractionBusy)
                 }
                 viewerActions
                 .opacity(chromeVisible ? 1 : 0)
@@ -6850,6 +6660,7 @@ private struct CollectionDetail: View {
         }
         .onChange(of: currentID) { _, id in
             zoom = PhotoZoom(); returnDrag = .zero; favoriteFeedback = nil; onPage(id)
+            if album != nil { Task { await prefetchAlbum() } }
             if let current { UtilityActivity.recordView(current) }
         }
         .onChange(of: pinching) { _, active in
@@ -6860,7 +6671,7 @@ private struct CollectionDetail: View {
             }
         }
         .onChange(of: library.reviewRevision) { _, _ in
-            guard !isRestoring else { return }
+            guard album == nil, !isRestoring else { return }
             items = library.items(in: section)
             itemIndices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.localIdentifier, $0.offset) })
             if itemIndices[currentID] == nil, let first = items.first {
@@ -6872,7 +6683,23 @@ private struct CollectionDetail: View {
     var body: some View {
         let _ = appLanguageLocale
         detailContent
-        .onAppear { if let current { UtilityActivity.recordView(current) } }
+        .onAppear {
+            viewerVisible = true
+            if let current { UtilityActivity.recordView(current) }
+            if album != nil { Task { await prefetchAlbum() } }
+        }
+        .onDisappear { viewerVisible = false }
+        .onChange(of: library.deletionRevision) { old, _ in
+            guard album != nil else { return }
+            let ids = library.deletedIDs(since: old)
+            if albumCanUpdate { removeAlbumItems(ids) } else { albumPendingRemovals.formUnion(ids) }
+        }
+        .onChange(of: albumCanUpdate) { _, ready in
+            if ready && !albumPendingRemovals.isEmpty {
+                let ids = albumPendingRemovals; albumPendingRemovals.removeAll(); removeAlbumItems(ids)
+            }
+        }
+        .onChange(of: library.authorization) { _, _ in if album != nil { onClose() } }
         .sheet(item: $infoTarget) { PhotoInformation(library: library, asset: $0.asset) }
         .sheet(item: $queueReturn, onDismiss: {
             if let request = confirmedReturn {
@@ -6913,7 +6740,9 @@ private struct CollectionDetail: View {
     private var viewerActions: some View {
         VStack(spacing: 10) {
             Text(position).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            if let current {
+            if album != nil {
+                albumActions
+            } else if let current {
                 HStack(spacing: 4) {
                     Button {
                         requestCurrentReturn()
@@ -6992,7 +6821,7 @@ private struct CollectionDetail: View {
     }
 
     private func toggleViewerFavorite() {
-        guard section == .kept, let current, !isUpdatingMedia, !isDeleting, !isRestoring, !sharing.isPreparing, returningAsset == nil,
+        guard !albumInteractionBusy, section == .kept, let current, !isUpdatingMedia, !isDeleting, !isRestoring, !sharing.isPreparing, returningAsset == nil,
               returnDrag == .zero, abs(pageDrag) < 1, !pinching else { return }
         isUpdatingMedia = true
         Task { @MainActor in
@@ -7067,7 +6896,7 @@ private struct CollectionDetail: View {
                 }
             }
             .overlay {
-                PinchMotionSurface(active: !isDeleting && !isRestoring && !isUpdatingMedia && !sharing.isPreparing && returningAsset == nil && confirmation == nil && playing == nil) { motion in
+                PinchMotionSurface(active: !albumInteractionBusy && !isDeleting && !isRestoring && !isUpdatingMedia && !sharing.isPreparing && returningAsset == nil && confirmation == nil && playing == nil) { motion in
                     if motion.ended { pinching = false }
                     else {
                         pinching = true
@@ -7087,7 +6916,7 @@ private struct CollectionDetail: View {
     private func pageGesture(size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .named("detailViewport"))
             .onChanged { value in
-                guard !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
+                guard !albumInteractionBusy, !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
                 if zoom.scale > 1.01 { zoom.pan(value.translation, in: size); return }
                 if value.translation.height > abs(value.translation.width) {
                     pageDrag = 0
@@ -7101,7 +6930,7 @@ private struct CollectionDetail: View {
                 pageDrag = beyondEdge ? translation * 0.2 : translation
             }
             .onEnded { value in
-                guard !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
+                guard !albumInteractionBusy, !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
                 if zoom.scale > 1.01 { zoom.finishPan(); return }
                 let translation = value.translation
                 let predicted = value.predictedEndTranslation.width
@@ -7141,7 +6970,7 @@ private struct CollectionDetail: View {
     }
 
     private func returnToSlot() {
-        guard !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil else { return }
+        guard !albumInteractionBusy, !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil else { return }
         guard !reduceMotion, let asset = current,
               let target = slots.frames[asset.localIdentifier], target.width > 0,
               viewportFrame.width > 0, slots.viewport.width > 0 else { onClose(); return }
@@ -7171,7 +7000,7 @@ private struct CollectionDetail: View {
 
     private func animatePage(_ step: Int) {
         let next = currentIndex + step
-        guard items.indices.contains(next), !isDeleting, !isRestoring, returningAsset == nil, confirmation == nil else {
+        guard items.indices.contains(next), !albumInteractionBusy, !isDeleting, !isRestoring, returningAsset == nil, confirmation == nil else {
             withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.92)) { pageDrag = 0 }
             return
         }
@@ -7190,7 +7019,7 @@ private struct CollectionDetail: View {
 
     private func detailPage(_ asset: PHAsset, size: CGSize) -> some View {
         ZStack {
-            AssetThumbnail(asset: asset, target: CGSize(width: 1200, height: 1600), livePlaybackEnabled: asset.localIdentifier == currentID && returningAsset == nil && !pinching && !isDeleting && !isRestoring && !isUpdatingMedia && !sharing.isPreparing && infoTarget == nil && albumSelection == nil && confirmation == nil && playing == nil)
+            AssetThumbnail(asset: asset, target: CGSize(width: 1200, height: 1600), livePlaybackEnabled: asset.localIdentifier == currentID && returningAsset == nil && !pinching && !albumInteractionBusy && !isDeleting && !isRestoring && !isUpdatingMedia && !sharing.isPreparing && infoTarget == nil && albumSelection == nil && confirmation == nil && playing == nil)
                 .frame(width: max(0, size.width - 32), height: size.height)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .scaleEffect(asset.localIdentifier == currentID && !reduceMotion ? max(0.75, 1 - returnDrag.height / 1800) : 1)
@@ -7205,6 +7034,71 @@ private struct CollectionDetail: View {
                 .buttonStyle(.plain).accessibilityLabel(L10n.text("Play video"))
             }
         }
+    }
+
+    private var albumInteractionBusy: Bool { albumBusy || albumReconciling }
+    private var albumCanUpdate: Bool {
+        !albumInteractionBusy && !isUpdatingMedia && infoTarget == nil && playing == nil && returningAsset == nil
+    }
+    @ViewBuilder private var albumActions: some View {
+        if let album, let current {
+            HStack(spacing: 12) {
+                Button { toggleViewerFavorite() } label: {
+                    Image(systemName: library.isFavorite(current) ? "heart.fill" : "heart")
+                        .foregroundStyle(library.isFavorite(current) ? Color.pink : Color.primary)
+                        .frame(width: 48, height: 48).modifier(FloatingTabGlass())
+                }
+                .buttonStyle(.plain).disabled(isUpdatingMedia || albumInteractionBusy)
+                .accessibilityLabel(library.isFavorite(current) ? L10n.text("Remove from Favorites") : L10n.text("Add to Favorites"))
+                LibraryMediaActionBar(library: library, assets: [current], manageMemberships: true, sourceAlbum: album.sourceAlbum,
+                    busyChanged: { albumBusy = $0 }, deleted: removeAlbumItems,
+                    albumsChanged: { Task { await reconcileAlbumSource() } }, removedFromAlbum: removeAlbumItems)
+                    .id(current.localIdentifier).disabled(isUpdatingMedia || albumReconciling)
+            }
+        }
+    }
+    @MainActor private func prefetchAlbum() async {
+        guard let album, !albumFetching, viewerVisible, library.hasAccess else { return }
+        albumFetching = true
+        defer { albumFetching = false }
+        while albumHasMore && viewerVisible && (items.isEmpty || currentIndex >= items.count - 4) {
+            let page = await album.loadMore()
+            guard library.hasAccess else { onClose(); return }
+            var known = Set(items.map(\.localIdentifier))
+            let additions = page.assets.filter { !albumRemovedIDs.contains($0.localIdentifier) && known.insert($0.localIdentifier).inserted }
+            items.append(contentsOf: additions)
+            itemIndices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.localIdentifier, $0.offset) })
+            albumHasMore = page.hasMore
+            if itemIndices[currentID] == nil, let first = items.first { currentID = first.localIdentifier }
+            if additions.isEmpty && albumHasMore {
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            }
+        }
+        if items.isEmpty && !albumHasMore { onClose() }
+    }
+    private func removeAlbumItems(_ ids: Set<String>) {
+        guard let album else { return }
+        let fresh = ids.subtracting(albumRemovedIDs)
+        guard !fresh.isEmpty else { return }
+        let oldIndex = currentIndex
+        albumRemovedIDs.formUnion(fresh); album.sourceRemoved(fresh)
+        var transaction = Transaction(); transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            items.removeAll { fresh.contains($0.localIdentifier) }
+            itemIndices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.localIdentifier, $0.offset) })
+            if itemIndices[currentID] == nil, !items.isEmpty { currentID = items[min(oldIndex, items.count - 1)].localIdentifier }
+            pageDrag = 0; returnDrag = .zero; zoom = PhotoZoom()
+        }
+        if items.isEmpty && !albumHasMore { onClose() }
+        else { Task { await prefetchAlbum() } }
+    }
+    @MainActor private func reconcileAlbumSource() async {
+        guard let source = album?.sourceAlbum, !albumReconciling else { return }
+        albumReconciling = true
+        defer { albumReconciling = false }
+        let snapshot = items
+        let members = await AlbumContentsPager().currentMembers(snapshot, in: source)
+        removeAlbumItems(Set(snapshot.map(\.localIdentifier)).subtracting(members))
     }
 
     private func deleteItem(_ asset: PHAsset) {

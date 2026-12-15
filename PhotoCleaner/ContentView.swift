@@ -38,6 +38,505 @@ private enum AppPreferences {
     static let confirmAlbumAdd = "PhotoCleaner.confirmAlbumAdd.v1"
 }
 
+/// Serializes expensive per-photo analysis across all utilities and Similar Shots.
+private actor PhotoAnalysisGate {
+    static let shared = PhotoAnalysisGate()
+    private var occupied = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func perform<T>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        if occupied { await withCheckedContinuation { waiters.append($0) } }
+        else { occupied = true }
+        defer {
+            if waiters.isEmpty { occupied = false }
+            else { waiters.removeFirst().resume() }
+        }
+        try Task.checkCancellation()
+        return try await operation()
+    }
+}
+
+private enum UtilityActivity {
+    static let viewed = Notification.Name("Keepora.viewedAsset")
+    static let shared = Notification.Name("Keepora.sharedAssets")
+    static func recordView(_ asset: PHAsset) {
+        NotificationCenter.default.post(name: viewed, object: nil, userInfo: ["ids": [asset.localIdentifier]])
+    }
+}
+
+private actor PhotoUtilityIndex {
+    typealias Snapshot = [PhotoUtility: [String]]
+    private struct Record: Codable {
+        let modified: Double
+        let captured: Double
+        let labels: [String]
+    }
+    private struct State: Codable {
+        var records: [String: Record] = [:]
+        var viewed: [String: Double] = [:]
+        var shared: [String: Double] = [:]
+        var included: [String: [String: Double]] = [:]
+        var excluded: [String: Set<String>] = [:]
+    }
+    private var state = State()
+    private var loaded = false
+    private var saveTask: Task<Void, Never>?
+    private var deleted: Set<String> = []
+    private var url: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Keepora-utilities-v1.json")
+    }
+    private func load() {
+        guard !loaded else { return }; loaded = true
+        if let url, let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode(State.self, from: data) { state = saved }
+    }
+    func snapshot() -> Snapshot {
+        load()
+        var maps: [PhotoUtility: [String: Double]] = [:]
+        for (id, record) in state.records where !deleted.contains(id) {
+            for key in record.labels {
+                guard let kind = PhotoUtility(rawValue: key), !(state.excluded[key]?.contains(id) ?? false) else { continue }
+                maps[kind, default: [:]][id] = record.captured
+            }
+        }
+        maps[.recentlyViewed] = state.viewed
+        maps[.recentlyShared] = state.shared
+        for kind in PhotoUtility.allCases {
+            for (id, date) in state.included[kind.rawValue] ?? [:] where !deleted.contains(id) {
+                maps[kind, default: [:]][id] = date
+            }
+        }
+        return maps.mapValues { values in
+            values.filter { !deleted.contains($0.key) }.sorted {
+                $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+            }.map(\.key)
+        }
+    }
+    private func saveSoon() {
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            await self?.flush()
+        }
+    }
+    func flush() {
+        guard loaded, let url, let data = try? JSONEncoder().encode(state) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+    func activity(_ kind: PhotoUtility, ids: [String], now: Double) -> [String] {
+        load()
+        guard kind == .recentlyViewed || kind == .recentlyShared else { return [] }
+        let previous = kind == .recentlyViewed ? state.viewed : state.shared
+        let events = UtilityHistoryPolicy.record(previous, ids: ids.filter { !deleted.contains($0) }, at: now)
+        if kind == .recentlyViewed { state.viewed = events } else { state.shared = events }
+        if kind == .recentlyShared { flush() } else { saveSoon() }
+        return events.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.map(\.key)
+    }
+    func include(_ assets: [PHAsset], in kind: PhotoUtility) async -> Snapshot {
+        let eligible = await self.assets(assets.map(\.localIdentifier))
+        load()
+        for asset in eligible where !asset.isHidden && !deleted.contains(asset.localIdentifier) {
+            state.included[kind.rawValue, default: [:]][asset.localIdentifier] = asset.creationDate?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
+            state.excluded[kind.rawValue]?.remove(asset.localIdentifier)
+        }
+        flush(); return snapshot()
+    }
+    func exclude(_ ids: Set<String>, from kind: PhotoUtility) -> Snapshot {
+        load()
+        if kind == .recentlyViewed {
+            for id in ids { state.viewed.removeValue(forKey: id) }
+            flush(); return snapshot()
+        }
+        if kind == .recentlyShared {
+            for id in ids { state.shared.removeValue(forKey: id) }
+            flush(); return snapshot()
+        }
+        for id in ids { state.included[kind.rawValue]?.removeValue(forKey: id) }
+        state.excluded[kind.rawValue, default: []].formUnion(ids)
+        flush(); return snapshot()
+    }
+    func clearHistory(_ kind: PhotoUtility) -> Snapshot {
+        load()
+        if kind == .recentlyViewed { state.viewed.removeAll() }
+        if kind == .recentlyShared { state.shared.removeAll() }
+        flush(); return snapshot()
+    }
+    func remove(_ ids: Set<String>) -> Snapshot {
+        load(); deleted.formUnion(ids)
+        for id in ids {
+            state.records.removeValue(forKey: id); state.viewed.removeValue(forKey: id); state.shared.removeValue(forKey: id)
+            for key in Array(state.included.keys) { state.included[key]?.removeValue(forKey: id) }
+            for key in Array(state.excluded.keys) { state.excluded[key]?.remove(id) }
+        }
+        saveSoon(); return snapshot()
+    }
+    /// Resolve only the visible page against current Photos permission/hidden state.
+    func assets(_ ids: [String]) async -> [PHAsset] {
+        guard !ids.isEmpty else { return [] }
+        let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard authorization == .authorized || authorization == .limited else { return [] }
+        var found: [String: PHAsset] = [:]
+        for start in stride(from: 0, to: ids.count, by: 64) {
+            guard !Task.isCancelled else { return [] }
+            let result = PHAsset.fetchAssets(withLocalIdentifiers: Array(ids[start..<min(start + 64, ids.count)]), options: nil)
+            result.enumerateObjects { asset, _, _ in if !asset.isHidden { found[asset.localIdentifier] = asset } }
+            await Task.yield()
+        }
+        return ids.compactMap { found[$0] }
+    }
+    private func analyze(_ asset: PHAsset) async throws -> Set<PhotoUtility>? {
+        guard let image = try await SimilarShotThumbnail().read(asset, targetSize: CGSize(width: 1024, height: 1024)) else { return nil }
+        try Task.checkCancellation()
+        return autoreleasepool {
+            let qr = VNDetectBarcodesRequest(); qr.symbologies = [.qr]
+            let classifier = VNClassifyImageRequest()
+            let rectangles = VNDetectRectanglesRequest()
+            rectangles.maximumObservations = 1; rectangles.minimumConfidence = 0.65; rectangles.minimumSize = 0.3
+            let regions = VNDetectTextRectanglesRequest()
+            let requests: [VNRequest] = [qr, classifier, rectangles, regions]
+            for request in requests { request.preferBackgroundProcessing = true }
+            try? VNImageRequestHandler(cgImage: image, options: [:]).perform(requests)
+            let labels: [String: Float] = Dictionary((classifier.results ?? []).prefix(12).map { ($0.identifier.lowercased(), $0.confidence) }, uniquingKeysWith: max)
+            let textRegions = regions.results ?? []
+            let coverage = min(CGFloat(1), textRegions.reduce(CGFloat.zero) { $0 + $1.boundingBox.width * $1.boundingBox.height })
+            var lines: [String] = []
+            if textRegions.count >= 2 || !(rectangles.results ?? []).isEmpty || labels.keys.contains(where: { $0.contains("document") || $0.contains("receipt") || $0.contains("handwrit") }) {
+                let text = VNRecognizeTextRequest()
+                text.recognitionLevel = .accurate; text.usesLanguageCorrection = true
+                text.automaticallyDetectsLanguage = true; text.preferBackgroundProcessing = true
+                if let supported = try? text.supportedRecognitionLanguages() {
+                    let desired = ["en-US", "ja-JP", "zh-Hans"].filter { supported.contains($0) }
+                    if !desired.isEmpty { text.recognitionLanguages = desired }
+                }
+                try? VNImageRequestHandler(cgImage: image, options: [:]).perform([text])
+                lines = (text.results ?? []).prefix(80).compactMap { $0.topCandidates(1).first?.string }
+            }
+            return UtilityClassificationPolicy.categories(lines: lines, textRegions: textRegions.count, coverage: Double(coverage),
+                pageRectangle: !(rectangles.results ?? []).isEmpty, labels: labels, hasQR: !(qr.results ?? []).isEmpty)
+        }
+    }
+    func scan(update: @escaping @Sendable (Snapshot) -> Void) async throws {
+        load()
+        update(snapshot())
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        options.wantsIncrementalChangeDetails = false
+        let result = PHAsset.fetchAssets(with: options)
+        var present: Set<String> = [], changed = false
+        defer { flush() }
+        for index in 0..<result.count {
+            try Task.checkCancellation()
+            if ProcessInfo.processInfo.isLowPowerModeEnabled || ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical { throw CancellationError() }
+            let asset = result.object(at: index), id = asset.localIdentifier
+            present.insert(id)
+            let modified = asset.modificationDate?.timeIntervalSince1970 ?? 0
+            if state.records[id]?.modified != modified && !deleted.contains(id) {
+                try await Task.sleep(for: .milliseconds(30))
+                let labels = try await PhotoAnalysisGate.shared.perform { try await self.analyze(asset) }
+                try Task.checkCancellation()
+                if let labels, !deleted.contains(id) {
+                    state.records[id] = Record(modified: modified, captured: asset.creationDate?.timeIntervalSince1970 ?? 0,
+                        labels: labels.map(\.rawValue))
+                    changed = true
+                }
+            }
+            if index % 24 == 0 {
+                if changed { update(snapshot()); changed = false; saveSoon() }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        // Remove old automatic labels, never a user's manual ownership/history.
+        state.records = state.records.filter { present.contains($0.key) }
+        update(snapshot())
+    }
+}
+
+@MainActor
+private final class PhotoUtilitiesModel: ObservableObject {
+    @Published private(set) var revision = 0
+    @Published private(set) var running = false
+    @Published private(set) var finished = false
+    private(set) var lists: PhotoUtilityIndex.Snapshot = [:]
+    let worker = PhotoUtilityIndex()
+    private var loaded = false
+    private var restoreTask: Task<PhotoUtilityIndex.Snapshot, Never>?
+    private var task: Task<Void, Never>?
+    private var token = UUID()
+    private var removed: Set<String> = []
+    func ids(for kind: PhotoUtility) -> [String] { lists[kind] ?? [] }
+    private func apply(_ snapshot: PhotoUtilityIndex.Snapshot) {
+        lists = snapshot.mapValues { $0.filter { !removed.contains($0) } }; revision += 1
+    }
+    func restore() async {
+        guard !loaded else { return }
+        let pending: Task<PhotoUtilityIndex.Snapshot, Never>
+        if let restoreTask { pending = restoreTask }
+        else { let worker = worker; pending = Task(priority: .utility) { await worker.snapshot() }; restoreTask = pending }
+        let value = await pending.value
+        guard !loaded else { return }
+        var merged = value
+        for (kind, ids) in lists { merged[kind] = ids }
+        loaded = true; restoreTask = nil; apply(merged)
+    }
+    func prepare() {
+        guard task == nil, !finished else { return }
+        let id = UUID(); token = id; running = true
+        let worker = worker
+        task = Task(priority: .utility) { [weak self] in
+            do {
+                try await worker.scan { [weak self] snapshot in
+                    Task { @MainActor [weak self] in guard let self, self.token == id else { return }; self.apply(snapshot) }
+                }
+                guard let self, self.token == id else { return }; self.running = false; self.finished = true; self.task = nil
+            } catch {
+                guard let self, self.token == id else { return }; self.running = false; self.task = nil
+            }
+        }
+    }
+    func pause(invalidate: Bool = false) {
+        token = UUID(); task?.cancel(); task = nil; running = false
+        if invalidate { finished = false }
+    }
+    func activity(_ kind: PhotoUtility, ids: [String]) {
+        guard !ids.isEmpty else { return }
+        let worker = worker
+        Task { [weak self] in
+            let recent = await worker.activity(kind, ids: ids, now: Date().timeIntervalSince1970)
+            guard let self else { return }; self.lists[kind] = recent.filter { !self.removed.contains($0) }; self.revision += 1
+        }
+    }
+    func include(_ assets: [PHAsset], in kind: PhotoUtility) async { apply(await worker.include(assets, in: kind)) }
+    func exclude(_ ids: Set<String>, from kind: PhotoUtility) async { apply(await worker.exclude(ids, from: kind)) }
+    func clearHistory(_ kind: PhotoUtility) async { apply(await worker.clearHistory(kind)) }
+    func remove(_ ids: Set<String>) {
+        removed.formUnion(ids); apply(lists)
+        Task { [weak self] in guard let self else { return }; self.apply(await self.worker.remove(ids)) }
+    }
+    func flush() async { await worker.flush() }
+}
+
+private struct PhotoUtilityPage: View {
+    @Environment(\.locale) private var appLanguageLocale
+    @ObservedObject var library: PhotoLibrary
+    @ObservedObject var index: PhotoUtilitiesModel
+    let kind: PhotoUtility
+    @State private var assets: [PHAsset] = []
+    @State private var snapshot: [String] = []
+    @State private var cursor = 0
+    @State private var loading = false
+    @State private var ready = false
+    @State private var revalidate = false
+    @State private var selecting = false
+    @State private var checked: Set<String> = []
+    @State private var selected: MediaSelection?
+    @State private var showingPicker = false
+    @State private var clearingHistory = false
+    @State private var busy = false
+    @State private var generation = UUID()
+    private var chosen: [PHAsset] { assets.filter { checked.contains($0.localIdentifier) } }
+    private var detail: String {
+        switch kind {
+        case .recentlyViewed: return L10n.text("Photos and videos viewed in Keepora.")
+        case .recentlyShared: return L10n.text("Shares completed through Keepora.")
+        case .capturedByMe: return L10n.text("Photos you mark as your own.")
+        default: return L10n.text("Suggested on this device. Add or remove matches anytime.")
+        }
+    }
+    var body: some View {
+        let _ = appLanguageLocale
+        ScrollView {
+            Text(detail).font(.subheadline).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+            if kind.analyzesPhotos && index.running {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.text("Updating quietly…")).font(.caption).foregroundStyle(.secondary)
+                }.padding(.horizontal, 16)
+            }
+            if !library.hasAccess {
+                ContentUnavailableView(L10n.text("Photo Access"), systemImage: "photo.badge.exclamationmark",
+                    description: Text(L10n.text("Allow access to see your albums. Limited access shows only the items you allow.")))
+                Button(L10n.text("Open Settings")) {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                }
+            } else if !ready { ProgressView().frame(maxWidth: .infinity).padding() }
+            else if assets.isEmpty && !loading {
+                ContentUnavailableView(L10n.text("No photos here yet"), systemImage: kind.symbol,
+                    description: Text(kind.analyzesPhotos && !index.finished ? L10n.text("Matches appear automatically as they’re found.") : detail))
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104, maximum: 180), spacing: 4)], spacing: 4) {
+                ForEach(assets, id: \.localIdentifier) { asset in
+                    Button {
+                        if selecting {
+                            if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
+                        } else { selected = MediaSelection(asset: asset) }
+                    } label: {
+                        SimilarShotThumbnailView(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy)
+                            .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
+                    }
+                    .buttonStyle(.plain).disabled(busy)
+                    .modifier(GridCellFrame(id: asset.localIdentifier))
+                    .accessibilityLabel(asset.mediaType == .video ? L10n.text("Video") : L10n.text("Photo"))
+                }
+            }
+            .padding(.horizontal, 4)
+            if cursor < snapshot.count {
+                ProgressView().padding().task { await loadMore() }
+            }
+        }
+        .modifier(GridDragSelection(ids: assets.map(\.localIdentifier), enabled: selecting && !busy, checked: $checked))
+        .safeAreaInset(edge: .bottom) {
+            if selecting {
+                if chosen.isEmpty { Color.clear.frame(height: 86) }
+                else {
+                    VStack(spacing: 6) {
+                        Text(L10n.text("\(chosen.count) selected")).font(.caption).foregroundStyle(.secondary)
+                        LibraryMediaActionBar(library: library, assets: chosen, busyChanged: { busy = $0 }, deleted: removeDeleted)
+                    }
+                    .frame(maxWidth: .infinity).padding(.vertical, 10).background(.regularMaterial)
+                }
+            }
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if !selecting && (kind.analyzesPhotos || kind == .capturedByMe) {
+                    Button { showingPicker = true } label: { Image(systemName: "plus") }
+                        .accessibilityLabel(L10n.text("Add Photos")).disabled(busy || !library.hasAccess)
+                }
+                if selecting && !chosen.isEmpty {
+                    Menu {
+                        Button(kind.analyzesPhotos || kind == .capturedByMe ? L10n.text("Remove from this category") : L10n.text("Remove from History"), systemImage: "tag.slash") {
+                            let ids = Set(chosen.map(\.localIdentifier))
+                            Task { await index.exclude(ids, from: kind); checked.removeAll(); selecting = false; await refresh() }
+                        }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                    .accessibilityLabel(L10n.text("More options")).disabled(busy)
+                } else if !selecting && (kind == .recentlyViewed || kind == .recentlyShared) {
+                    Menu {
+                        Button(L10n.text("Clear History"), role: .destructive) { clearingHistory = true }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                    .accessibilityLabel(L10n.text("More options")).disabled(busy || assets.isEmpty)
+                }
+                Button(selecting ? L10n.text("Cancel") : L10n.text("Select")) { selecting.toggle(); checked.removeAll() }
+                    .disabled(busy || (!selecting && assets.isEmpty))
+            }
+        }
+        .navigationTitle(L10n.key(kind.title)).navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .navigationBarBackButtonHidden(busy)
+        .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
+        .confirmationDialog(L10n.text("Clear History?"), isPresented: $clearingHistory, titleVisibility: .visible) {
+            Button(L10n.text("Clear History"), role: .destructive) { Task { await index.clearHistory(kind); await refresh() } }
+            Button(L10n.text("Cancel"), role: .cancel) {}
+        } message: { Text(L10n.text("Only Keepora’s history is cleared. Your photos stay in Apple Photos.")) }
+        .sheet(item: $selected) { AlbumPhotoPreview(library: library, asset: $0.asset) }
+        .sheet(isPresented: $showingPicker, onDismiss: { Task { await refresh() } }) {
+            UtilityPhotoPicker(library: library, index: index, kind: kind)
+        }
+        .task { await index.restore(); await refresh() }
+        .onChange(of: index.revision) { _, _ in
+            if !selecting && !busy && selected == nil && !showingPicker && snapshot != index.ids(for: kind) { Task { await refresh() } }
+        }
+        .onChange(of: selecting) { _, value in if !value { Task { await refresh() } } }
+        .onChange(of: selected?.id) { _, value in if value == nil { Task { await refresh() } } }
+        .onChange(of: busy) { _, value in if !value { Task { await refresh() } } }
+        .onChange(of: library.libraryChangeRevision) { _, _ in
+            revalidate = true
+            if !selecting && !busy && selected == nil && !showingPicker { Task { await refresh() } }
+        }
+        .onChange(of: library.authorization) { _, _ in
+            generation = UUID(); assets = []; snapshot = []; checked.removeAll(); selected = nil; selecting = false; ready = false
+            if library.hasAccess { Task { await refresh() } }
+        }
+        .onChange(of: library.deletionRevision) { old, _ in removeDeleted(library.deletedIDs(since: old)) }
+        .onDisappear { generation = UUID() }
+    }
+    private func refresh() async {
+        guard library.hasAccess, !ready || (!selecting && !busy && selected == nil && !showingPicker) else { return }
+        let token = UUID(); generation = token
+        snapshot = index.ids(for: kind)
+        let end = min(max(64, cursor), snapshot.count)
+        let desired = Array(snapshot.prefix(end))
+        let available = revalidate ? [] : assets
+        let known = Dictionary(available.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
+        let missing = desired.filter { known[$0] == nil }
+        let loadedAssets = await index.worker.assets(missing)
+        guard generation == token else { return }
+        let found = Dictionary(loadedAssets.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
+        assets = desired.compactMap { found[$0] ?? known[$0] }; cursor = end; ready = true; revalidate = false
+    }
+    private func loadMore() async {
+        guard !loading, cursor < snapshot.count else { return }; loading = true
+        let token = generation, end = min(cursor + 64, snapshot.count)
+        let page = await index.worker.assets(Array(snapshot[cursor..<end]))
+        guard generation == token else { loading = false; return }
+        let existing = Set(assets.map(\.localIdentifier))
+        assets.append(contentsOf: page.filter { !existing.contains($0.localIdentifier) })
+        cursor = end; loading = false
+    }
+    private func removeDeleted(_ ids: Set<String>) {
+        index.remove(ids); assets.removeAll { ids.contains($0.localIdentifier) }; checked.subtract(ids)
+    }
+}
+
+private struct UtilityPhotoPicker: View {
+    @Environment(\.locale) private var appLanguageLocale
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var library: PhotoLibrary
+    @ObservedObject var index: PhotoUtilitiesModel
+    let kind: PhotoUtility
+    @State private var pager = AlbumContentsPager()
+    @State private var assets: [PHAsset] = []
+    @State private var checked: Set<String> = []
+    @State private var loading = false
+    @State private var more = true
+    @State private var saving = false
+    var body: some View {
+        let _ = appLanguageLocale
+        NavigationStack {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104, maximum: 180), spacing: 4)], spacing: 4) {
+                    ForEach(assets, id: \.localIdentifier) { asset in
+                        Button {
+                            if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
+                        } label: {
+                            SimilarShotThumbnailView(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: false)
+                                .modifier(MediaSelectionBadge(selecting: true, checked: checked.contains(asset.localIdentifier)))
+                        }
+                        .buttonStyle(.plain).disabled(saving).modifier(GridCellFrame(id: asset.localIdentifier))
+                    }
+                }.padding(4)
+                if more { ProgressView().padding().task { await load() } }
+            }
+            .modifier(GridDragSelection(ids: assets.map(\.localIdentifier), enabled: !saving, checked: $checked))
+            .navigationTitle(L10n.text("Add Photos")).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(L10n.text("Cancel")) { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.text("Add")) {
+                        saving = true
+                        Task {
+                            let excluded = Set(library.decisions.compactMap { $0.value == LibrarySection.removed.rawValue ? $0.key : nil })
+                            let chosen = assets.filter { checked.contains($0.localIdentifier) && !excluded.contains($0.localIdentifier) }
+                            if library.hasAccess { await index.include(chosen, in: kind) }
+                            dismiss()
+                        }
+                    }.disabled(checked.isEmpty || saving)
+                }
+            }
+        }
+        .onChange(of: library.authorization) { _, _ in dismiss() }
+        .interactiveDismissDisabled(saving)
+        .presentationDetents([.large]).preferredColorScheme(.dark)
+    }
+    private func load() async {
+        guard !loading, more else { return }; loading = true
+        let page = await pager.next(in: nil, excluding: Set(library.decisions.compactMap { $0.value == LibrarySection.removed.rawValue ? $0.key : nil }))
+        assets.append(contentsOf: page.assets); more = page.hasMore; loading = false
+    }
+}
+
 private struct SimilarShotGroup: Identifiable {
     let id: String
     let assets: [PHAsset]
@@ -50,7 +549,7 @@ private final class SimilarShotThumbnail: @unchecked Sendable {
     private var request: PHImageRequestID?
     private var cancelled = false
 
-    func read(_ asset: PHAsset) async throws -> CGImage? {
+    func read(_ asset: PHAsset, targetSize: CGSize = CGSize(width: 224, height: 224)) async throws -> CGImage? {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
@@ -62,7 +561,7 @@ private final class SimilarShotThumbnail: @unchecked Sendable {
                 options.deliveryMode = .highQualityFormat
                 options.resizeMode = .fast
                 let id = PHImageManager.default().requestImage(for: asset,
-                    targetSize: CGSize(width: 224, height: 224), contentMode: .aspectFit, options: options) { [self] image, info in
+                    targetSize: targetSize, contentMode: .aspectFit, options: options) { [self] image, info in
                     guard (info?[PHImageResultIsDegradedKey] as? Bool) != true else { return }
                     self.finish(image?.cgImage)
                 }
@@ -159,6 +658,21 @@ private actor SimilarShotScanner {
         }
     }
 
+    private func makeRecord(_ asset: PHAsset) async throws -> (Record, VNFeaturePrintObservation)? {
+        guard let image = try await SimilarShotThumbnail().read(asset), let hash = fingerprint(image) else { return nil }
+        try Task.checkCancellation()
+        let request = VNGenerateImageFeaturePrintRequest()
+        request.revision = VNGenerateImageFeaturePrintRequestRevision2
+        request.preferBackgroundProcessing = true
+        try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        guard let observation = request.results?.first,
+              let data = try? NSKeyedArchiver.archivedData(withRootObject: observation, requiringSecureCoding: true) else { return nil }
+        let record = Record(id: asset.localIdentifier, modified: modified(asset), hash: hash,
+            ratio: Double(asset.pixelWidth) / Double(max(1, asset.pixelHeight)),
+            screenshot: asset.mediaSubtypes.contains(.photoScreenshot), feature: data)
+        return (record, observation)
+    }
+
     func scan(seed: [SimilarShotGroup], update: @escaping @Sendable ([SimilarShotGroup], Int, Int) -> Void) async throws -> [SimilarShotGroup] {
         loadRecords()
         let options = PHFetchOptions()
@@ -195,18 +709,8 @@ private actor SimilarShotScanner {
             let record: Record
             if let cached = records[id], cached.modified == modified(asset) { record = cached }
             else {
-                guard let image = try await SimilarShotThumbnail().read(asset), let hash = fingerprint(image) else { continue }
-                try Task.checkCancellation()
-                let request = VNGenerateImageFeaturePrintRequest()
-                request.revision = VNGenerateImageFeaturePrintRequestRevision2
-                request.preferBackgroundProcessing = true
-                try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-                guard let observation = request.results?.first,
-                      let data = try? NSKeyedArchiver.archivedData(withRootObject: observation, requiringSecureCoding: true) else { continue }
-                record = Record(id: id, modified: modified(asset), hash: hash,
-                    ratio: Double(asset.pixelWidth) / Double(max(1, asset.pixelHeight)),
-                    screenshot: asset.mediaSubtypes.contains(.photoScreenshot), feature: data)
-                observations[id] = observation
+                guard let (analyzed, observation) = try await PhotoAnalysisGate.shared.perform({ try await self.makeRecord(asset) }) else { continue }
+                record = analyzed; observations[id] = observation
             }
             // Bound comparison cost and memory: coarse visual fingerprints find
             // candidates, then Vision verifies the closest few. No all-pairs scan.
@@ -364,7 +868,7 @@ private struct LibraryMediaActionBar: View {
         }
         .sheet(item: $album, onDismiss: albumsChanged) { AlbumPicker(library: library, assets: $0.assets, manageMemberships: manageMemberships) }
         .sheet(item: $sharing.payload, onDismiss: { sharing.cleanUp() }) { payload in
-            SystemMediaShare(urls: payload.urls) { sharing.payload = nil }
+            SystemMediaShare(urls: payload.urls, assetIDs: payload.assetIDs) { sharing.payload = nil }
         }
         .confirmationDialog(canRemoveFromAlbum ? L10n.text("Remove or Delete?") : L10n.text("Delete from Apple Photos?"), isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), titleVisibility: .visible) {
             if let request = deletion {
@@ -649,6 +1153,13 @@ private struct SimilarShotThumbnailView: View {
                     if favorite {
                         Image(systemName: "heart.fill").foregroundStyle(.pink)
                             .padding(8).background(.black.opacity(0.5), in: Circle()).padding(6)
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if asset.mediaType == .video {
+                        Image(systemName: "play.fill").font(.caption).foregroundStyle(.white)
+                            .padding(8).background(.black.opacity(0.5), in: Circle()).padding(6)
+                            .allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -1122,6 +1633,7 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
                         LazyVStack(alignment: .leading, spacing: 28) {
                             AlbumCarouselSection(library: library, title: L10n.text("Albums"), albums: groups.user, coverRevision: coverRevision)
                             AlbumCarouselSection(library: library, title: L10n.text("From Photos"), albums: groups.system.filter { $0.collection.assetCollectionSubtype != .smartAlbumFavorites }, coverRevision: coverRevision, sourceType: .smartAlbum)
+                            librarySection
                             utilities
                             Label(L10n.text("Hidden and Recently Deleted are managed in Apple Photos."), systemImage: "lock")
                                 .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 24)
@@ -1145,9 +1657,9 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
         }
     }
 
-    private var utilities: some View {
+    private var librarySection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(L10n.text("Utilities")).font(.title2.bold())
+            Text(L10n.text("Library")).font(.title2.bold())
             VStack(spacing: 0) {
                 NavigationLink { AlbumContentsPage(library: library, album: nil) } label: {
                     utilityLabel(L10n.text("All Photos"), symbol: "photo.on.rectangle", color: .mint)
@@ -1168,9 +1680,28 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
                 NavigationLink { reviewContent(.removed) } label: {
                     utilityLabel(L10n.text("Recently Removed"), symbol: "trash", color: .red)
                 }
-                Divider().padding(.leading, 48)
+            }
+            .padding(.horizontal, 14)
+            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 20))
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 24)
+    }
+
+    private var utilities: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(L10n.text("Utilities")).font(.title2.bold())
+            VStack(spacing: 0) {
                 NavigationLink { SimilarShotsPage(library: library, scan: library.similarShots) } label: {
                     utilityLabel(L10n.text("Similar Shots"), symbol: "square.on.square", color: .orange)
+                }
+                ForEach(PhotoUtility.allCases) { kind in
+                    Divider().padding(.leading, 48)
+                    NavigationLink {
+                        PhotoUtilityPage(library: library, index: library.utilities, kind: kind)
+                    } label: {
+                        utilityLabel(L10n.key(kind.title), symbol: kind.symbol, color: .mint)
+                    }
                 }
             }
             .padding(.horizontal, 14)
@@ -1614,6 +2145,7 @@ private struct AlbumPhotoPreview: View {
             .background(Color.black.ignoresSafeArea())
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() }.disabled(busy || updating) } }
         }
+        .onAppear { UtilityActivity.recordView(asset) }
         .sheet(isPresented: $info) { PhotoInformation(library: library, asset: asset) }
         .fullScreenCover(isPresented: $playing) { VideoPlayback(asset: asset) }
         .presentationDetents([.large])
@@ -1794,6 +2326,7 @@ private final class PhotoLibraryChangeRelay: NSObject, PHPhotoLibraryChangeObser
 @MainActor
 private final class PhotoLibrary: ObservableObject {
     let similarShots = SimilarShotsModel()
+    let utilities = PhotoUtilitiesModel()
     @Published var assets: [PHAsset] = []
     @Published private(set) var reviewRevision = 0
     @Published private(set) var isLoading = true
@@ -2664,6 +3197,7 @@ struct ContentView: View {
         .task(id: "similar-\(scenePhase)-\(library.hasLoadedSnapshot)-\(library.authorization.rawValue)-\(library.libraryChangeRevision)-\(similarEnvironmentRevision)") {
             guard scenePhase == .active, library.hasAccess, library.hasLoadedSnapshot else { return }
             await library.similarShots.restore()
+            await library.utilities.restore()
             do {
                 try await Task.sleep(for: .seconds(8))
                 while isDismissing || isSavingAlbum || isUpdatingFavorite || cardPinching || offset != .zero || playing != nil || inspected != nil {
@@ -2672,17 +3206,31 @@ struct ContentView: View {
                 try Task.checkCancellation()
             } catch { return }
             library.similarShots.prepare()
+            library.utilities.prepare()
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
-            library.similarShots.pause(); similarEnvironmentRevision += 1
+            library.similarShots.pause(); library.utilities.pause(); similarEnvironmentRevision += 1
         }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification).receive(on: DispatchQueue.main)) { _ in
-            library.similarShots.pause(); similarEnvironmentRevision += 1
+            library.similarShots.pause(); library.utilities.pause(); similarEnvironmentRevision += 1
         }
-        .onChange(of: library.libraryChangeRevision) { _, _ in library.similarShots.pause(invalidate: true) }
-        .onChange(of: library.deletionRevision) { old, _ in library.similarShots.remove(library.deletedIDs(since: old)) }
+        .onChange(of: library.libraryChangeRevision) { _, _ in
+            library.similarShots.pause(invalidate: true); library.utilities.pause(invalidate: true)
+        }
+        .onChange(of: library.deletionRevision) { old, _ in
+            let ids = library.deletedIDs(since: old)
+            library.similarShots.remove(ids); library.utilities.remove(ids)
+        }
         .onChange(of: library.authorization) { _, _ in
-            library.similarShots.clear()
+            library.similarShots.clear(); library.utilities.pause(invalidate: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UtilityActivity.viewed).receive(on: DispatchQueue.main)) { event in
+            guard library.hasAccess, let ids = event.userInfo?["ids"] as? [String] else { return }
+            library.utilities.activity(.recentlyViewed, ids: ids)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UtilityActivity.shared).receive(on: DispatchQueue.main)) { event in
+            guard library.hasAccess, let ids = event.userInfo?["ids"] as? [String] else { return }
+            library.utilities.activity(.recentlyShared, ids: ids)
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             dayChangeRevision += 1
@@ -2706,11 +3254,15 @@ struct ContentView: View {
         .onChange(of: appTab) { _, tab in
             if tab == .swipe {
                 switchSection(.all)
+                if let asset = library.pending.first { UtilityActivity.recordView(asset) }
                 if library.swipeMode.updatesForLibraryChanges { dayChangeRevision += 1 }
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { library.similarShots.pause() }
+            if phase != .active {
+                library.similarShots.pause(); library.utilities.pause()
+                Task { await library.utilities.flush() }
+            }
             if phase == .background {
                 wasBackgrounded = true
                 library.flushPendingWrites()
@@ -2767,7 +3319,10 @@ struct ContentView: View {
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
             albumNotice = nil
         }
-        .onChange(of: library.pending.first?.localIdentifier) { _, _ in cardZoom = PhotoZoom() }
+        .onChange(of: library.pending.first?.localIdentifier, initial: true) { _, _ in
+            cardZoom = PhotoZoom()
+            if appTab == .swipe, scenePhase == .active, inspected == nil, let asset = library.pending.first { UtilityActivity.recordView(asset) }
+        }
         .onChange(of: cardPinching) { _, active in
             guard !active else { return }
             cardPinchEnded = Date()
@@ -2782,7 +3337,7 @@ struct ContentView: View {
             Button(L10n.text("OK"), role: .cancel) { photoActionError = nil; swipeSharing.error = nil }
         } message: { Text(photoActionError ?? swipeSharing.error ?? L10n.text("Please try again.")) }
         .sheet(item: $swipeSharing.payload, onDismiss: { swipeSharing.cleanUp() }) { payload in
-            SystemMediaShare(urls: payload.urls) { swipeSharing.payload = nil }
+            SystemMediaShare(urls: payload.urls, assetIDs: payload.assetIDs) { swipeSharing.payload = nil }
         }
         .sheet(isPresented: $showingSwipeModes) {
             SwipeModesSheet(selected: library.swipeMode) { mode in
@@ -2943,12 +3498,12 @@ struct ContentView: View {
                     ContentUnavailableView {
                         Label(library.libraryHasMedia ? L10n.text("All caught up") : L10n.text("No matching items"), systemImage: library.swipeMode.symbol)
                     } description: {
-                        Text(library.libraryHasMedia ? L10n.text("You’ve reviewed the items in this mode. Your kept and removed items are in Collection → Utilities.") : L10n.text("New items that match this mode will appear here when available in your library."))
+                        Text(library.libraryHasMedia ? L10n.text("You’ve reviewed the items in this mode. Your kept and removed items are in Collection → Library.") : L10n.text("New items that match this mode will appear here when available in your library."))
                     } actions: {
                         Button(L10n.text("Check Again")) { library.chooseSwipeMode(library.swipeMode) }
                     }
                 } else {
-                    ContentUnavailableView(library.libraryHasMedia ? L10n.text("All caught up") : L10n.text("No photos yet"), systemImage: "checkmark.circle", description: Text(L10n.text("Your kept and removed items are in Collection → Utilities. New photos will appear here.")))
+                    ContentUnavailableView(library.libraryHasMedia ? L10n.text("All caught up") : L10n.text("No photos yet"), systemImage: "checkmark.circle", description: Text(L10n.text("Your kept and removed items are in Collection → Library. New photos will appear here.")))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -3458,7 +4013,7 @@ private struct CollectionBrowser: View {
         collectionContent
         .sheet(item: $albumSelection) { AlbumPicker(library: library, assets: $0.assets, manageMemberships: false) }
         .sheet(item: $sharing.payload, onDismiss: { sharing.cleanUp() }) { payload in
-            SystemMediaShare(urls: payload.urls) { sharing.payload = nil }
+            SystemMediaShare(urls: payload.urls, assetIDs: payload.assetIDs) { sharing.payload = nil }
         }
         .alert(L10n.text("Couldn’t share"), isPresented: Binding(get: { sharing.error != nil }, set: { if !$0 { sharing.error = nil } })) {
             Button(L10n.text("OK"), role: .cancel) { sharing.error = nil }
@@ -4618,7 +5173,10 @@ private struct CollectionDetail: View {
                 }
             }
         }
-        .onChange(of: currentID) { _, id in zoom = PhotoZoom(); returnDrag = .zero; favoriteFeedback = nil; onPage(id) }
+        .onChange(of: currentID) { _, id in
+            zoom = PhotoZoom(); returnDrag = .zero; favoriteFeedback = nil; onPage(id)
+            if let current { UtilityActivity.recordView(current) }
+        }
         .onChange(of: pinching) { _, active in
             guard !active else { return }
             pinchEnded = Date()
@@ -4639,6 +5197,7 @@ private struct CollectionDetail: View {
     var body: some View {
         let _ = appLanguageLocale
         detailContent
+        .onAppear { if let current { UtilityActivity.recordView(current) } }
         .sheet(item: $infoTarget) { PhotoInformation(library: library, asset: $0.asset) }
         .sheet(item: $queueReturn, onDismiss: {
             if let request = confirmedReturn {
@@ -4654,7 +5213,7 @@ private struct CollectionDetail: View {
         }
         .sheet(item: $albumSelection) { AlbumPicker(library: library, assets: $0.assets) }
         .sheet(item: $sharing.payload, onDismiss: { sharing.cleanUp() }) { payload in
-            SystemMediaShare(urls: payload.urls) { sharing.payload = nil }
+            SystemMediaShare(urls: payload.urls, assetIDs: payload.assetIDs) { sharing.payload = nil }
         }
         .alert(L10n.text("Couldn’t share"), isPresented: Binding(get: { sharing.error != nil }, set: { if !$0 { sharing.error = nil } })) {
             Button(L10n.text("OK"), role: .cancel) { sharing.error = nil }
@@ -5380,6 +5939,7 @@ private struct AlbumSelection: Identifiable {
 private struct MediaSharePayload: Identifiable {
     let id = UUID()
     let urls: [URL]
+    let assetIDs: [String]
 }
 
 @MainActor
@@ -5421,7 +5981,7 @@ private final class MediaSharePreparation: ObservableObject {
                     }
                     urls.append(url)
                 }
-                payload = MediaSharePayload(urls: urls)
+                payload = MediaSharePayload(urls: urls, assetIDs: unique.map(\.localIdentifier))
             } catch {
                 cleanUp()
                 self.error = error.localizedDescription
@@ -5438,12 +5998,18 @@ private final class MediaSharePreparation: ObservableObject {
 
 private struct SystemMediaShare: UIViewControllerRepresentable {
     let urls: [URL]
+    let assetIDs: [String]
     let onFinish: () -> Void
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
         let controller = UIActivityViewController(activityItems: urls, applicationActivities: nil)
-        controller.completionWithItemsHandler = { _, _, _, _ in
-            DispatchQueue.main.async { onFinish() }
+        controller.completionWithItemsHandler = { _, completed, _, error in
+            DispatchQueue.main.async {
+                if completed && error == nil {
+                    NotificationCenter.default.post(name: UtilityActivity.shared, object: nil, userInfo: ["ids": assetIDs])
+                }
+                onFinish()
+            }
         }
         if let popover = controller.popoverPresentationController {
             popover.sourceView = controller.view

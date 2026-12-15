@@ -219,3 +219,81 @@ struct SimilarShotClusters {
         return true
     }
 }
+
+/// Stable app-owned utility keys; these do not claim access to Apple's private
+/// classifications or Photos viewing/sharing history.
+enum PhotoUtility: String, CaseIterable, Identifiable, Codable {
+    case receipts, documents, handwriting, qrCodes, recentlyViewed, recentlyShared, capturedByMe
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .receipts: return "Receipts"
+        case .documents: return "Documents"
+        case .handwriting: return "Handwriting"
+        case .qrCodes: return "QR Codes"
+        case .recentlyViewed: return "Recently Viewed"
+        case .recentlyShared: return "Recently Shared"
+        case .capturedByMe: return "Captured by Me"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .receipts: return "receipt"
+        case .documents: return "doc.text"
+        case .handwriting: return "pencil.tip"
+        case .qrCodes: return "qrcode"
+        case .recentlyViewed: return "eye"
+        case .recentlyShared: return "square.and.arrow.up"
+        case .capturedByMe: return "camera"
+        }
+    }
+    var analyzesPhotos: Bool {
+        switch self {
+        case .receipts, .documents, .handwriting, .qrCodes: return true
+        default: return false
+        }
+    }
+}
+
+/// Conservative OCR/classifier evidence. Text is used transiently; only category
+/// identifiers are persisted. A low OCR confidence alone never means handwriting.
+enum UtilityClassificationPolicy {
+    static func categories(lines: [String], textRegions: Int, coverage: Double,
+                           pageRectangle: Bool, labels: [String: Float], hasQR: Bool) -> Set<PhotoUtility> {
+        var result: Set<PhotoUtility> = hasQR ? [.qrCodes] : []
+        let text = lines.joined(separator: " ").lowercased()
+        let markers = ["subtotal", "total", "tax", "cash", "tender", "change", "合計", "税込", "税額", "小計", "支払", "合计", "总计", "税额", "စုစုပေါင်း"]
+        let strong = ["receipt", "invoice", "領収書", "レシート", "收据", "发票", "ပြေစာ"].contains { text.contains($0) }
+        let markerCount = markers.enumerated().filter { index, marker in
+            if index < 6 {
+                return text.range(of: "\\b" + NSRegularExpression.escapedPattern(for: marker) + "\\b", options: .regularExpression) != nil
+            }
+            return text.contains(marker)
+        }.count
+        let amountPattern = try? NSRegularExpression(pattern: #"[0-9]+[.,][0-9]{2}|[¥￥$€£]\s*[0-9]+"#)
+        let amounts = amountPattern?.numberOfMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) ?? 0
+        let receipt = labels.contains { $0.key.contains("receipt") && $0.value >= 0.65 } ||
+            (strong && amounts >= 1) || (markerCount >= 2 && amounts >= 2)
+        let handwritten = labels.contains {
+            ($0.key.contains("handwrit") || $0.key.contains("handwritten") || $0.key.contains("calligraphy")) && $0.value >= 0.45
+        }
+        let document = labels.contains {
+            ["document", "text_document", "form"].contains($0.key) && $0.value >= 0.65
+        } || (pageRectangle && textRegions >= 3) || (lines.count >= 6 && coverage >= 0.12)
+        if receipt { result.insert(.receipts) }
+        if handwritten { result.insert(.handwriting) }
+        if document || receipt { result.insert(.documents) }
+        return result
+    }
+}
+
+/// Device-local activity is bounded and deterministic, including batch shares.
+enum UtilityHistoryPolicy {
+    static func record(_ entries: [String: Double], ids: [String], at time: Double, limit: Int = 200) -> [String: Double] {
+        var result = entries
+        for id in ids { result[id] = time }
+        return Dictionary(uniqueKeysWithValues: result.sorted {
+            $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+        }.prefix(max(0, limit)).map { ($0.key, $0.value) })
+    }
+}

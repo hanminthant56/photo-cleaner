@@ -14,6 +14,10 @@ The app requests access to the photos and videos you permit through iOS. It uses
 
 The app stores preferences, language and confirmation choices, review decisions, photo identifiers and review history in its local storage. Similar Shots stores local visual feature data and match identifiers to avoid repeatedly preparing the same results. Similarity analysis runs on your device using Apple frameworks. Cache files may be removed by iOS, and matches may need to be prepared again. These data are not uploaded to a developer-operated server by the current app.
 
+Receipts, Documents, Handwriting and QR Codes use on-device image/text recognition to suggest categories. Category labels, asset identifiers, modification dates and manual corrections are stored locally. Recognized text and QR payloads are processed transiently and are not stored or automatically opened. Captured by Me stores the photos you explicitly mark as your own; it does not infer ownership from Apple Photos.
+
+Recently Viewed and Recently Shared store a bounded history of items viewed or successfully shared through this app, not activity performed in Apple Photos or other apps. You can remove individual entries or clear each history from its collection. Clearing history or removing a category match does not delete the original photo.
+
 The current app contains no third-party advertising or analytics SDK and does not use cross-app tracking. It does not require an account with the developer.
 
 ## Apple services and sharing

@@ -693,4 +693,6 @@ Each source grid records its real thumbnail frames and visible viewport, then ke
 
 A single tap on the front Swipe card opens the shared viewer for that item. Pull down or tap Done to return without making a swipe decision. Double-tap still toggles Favorite. The play button opens the video player directly. Kept and Recently Removed preserve the starting grid position even when the tapped cell is partly visible.
 
+Similar Shots presents directly in the Kept and Recently Removed window overlay. The grid retains its scroll position and ignores scan status and group updates while viewing. Debug builds log tap, zoom start and finish, return or fallback fade, and close timestamps without asset identifiers. Compare the first four taps after launch with subsequent taps in the Xcode console. These timings measure transition phases, not frame rates.
+
 Device checks for the shared viewer include opening and closing partially visible cells, slow drags and reversals, quick flicks, rapid paging followed by dismissal, offscreen and paginated items, pinch, rotation, Reduce Motion, video, sharing and deleting the last item.

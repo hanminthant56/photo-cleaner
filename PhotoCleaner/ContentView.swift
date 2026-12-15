@@ -1276,7 +1276,7 @@ private actor SimilarShotScanner {
 @MainActor
 private final class SimilarShotsModel: ObservableObject {
     static let shared = SimilarShotsModel()
-    private(set) var groupRevision = 0
+    @Published private(set) var groupRevision = 0
     @Published var groups: [SimilarShotGroup] = [] {
         didSet { groupRevision &+= 1 }
     }
@@ -1741,17 +1741,60 @@ private struct GridCellFrame: ViewModifier {
     }
 }
 
+private struct SimilarShotStatus: Equatable {
+    var running = false
+    var finished = false
+    var unavailable = false
+}
+
+/// Present in the same window as the grid, using the Kept viewer overlay.
+/// The session owns a stable paging order and the grid's live frame table.
+private final class SimilarShotViewer: ObservableObject {
+    struct Session {
+        let selection: MediaSelection
+        let index: AlbumViewerIndex
+        let slots: PhotoSlotFrames
+
+        var album: AlbumViewerContext {
+            // The grid and scan already receive deletions via library.deletionRevision.
+            AlbumViewerContext(index: index, hasMore: false, sourceAlbum: nil,
+                sourceRemoved: { _ in }, loadMore: { AlbumViewerPage(assets: [], hasMore: false) })
+        }
+    }
+
+    @Published private(set) var session: Session?
+    @Published var pageID: String?
+
+    func open(_ asset: PHAsset, index: AlbumViewerIndex, slots: PhotoSlotFrames) {
+        guard session == nil, index.positions[asset.localIdentifier] != nil else { return }
+        LaunchDiagnostics.mark("Similar Shots tapped")
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            session = Session(selection: MediaSelection(asset: asset), index: index, slots: slots)
+        }
+    }
+
+    func close() {
+        if session != nil { LaunchDiagnostics.mark("Similar Shots viewer closed") }
+        session = nil
+        pageID = nil
+    }
+}
+
 private struct SimilarShotsPage: View {
     @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     @Environment(\.scenePhase) private var scenePhase
-    @ObservedObject var scan: SimilarShotsModel
+    let scan: SimilarShotsModel
+    @EnvironmentObject private var viewer: SimilarShotViewer
+    @State private var status = SimilarShotStatus()
+    private var selected: MediaSelection? { viewer.session?.selection }
+    private var viewedPhotoID: String? { viewer.pageID }
     @State private var displayedGroups: [SimilarShotGroup] = []
     @State private var displayedRevision: Int?
     @State private var viewerIndex = AlbumViewerIndex([])
-    @State private var selected: MediaSelection?
     @StateObject private var viewerSlots = PhotoSlotFrames()
-    @State private var viewedPhotoID: String?
     @State private var selecting = false
     @State private var checked: Set<String> = []
     @State private var busy = false
@@ -1765,24 +1808,24 @@ private struct SimilarShotsPage: View {
                     .disabled(busy || selecting)
                 Text(L10n.text("Similar photos on this device. Nothing is deleted automatically."))
                     .font(.subheadline).foregroundStyle(.secondary)
-                if scan.running {
+                if status.running {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text(L10n.text("Updating quietly…")).font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                if !scan.finished, let message = PhotoPreparationRuntime.pauseMessage {
+                if !status.finished, let message = PhotoPreparationRuntime.pauseMessage {
                     Label(message, systemImage: "pause.circle").font(.caption).foregroundStyle(.secondary)
                 }
-                if scan.finished && scan.progress.unavailable > 0 {
+                if status.finished && status.unavailable {
                     Text(L10n.text("Some photos aren’t available to check yet. Available photos are still included."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if displayedGroups.isEmpty {
                     ContentUnavailableView {
-                        Label(scan.finished ? L10n.text("No similar shots yet") : L10n.text("Finding your first matches"), systemImage: "square.on.square")
+                        Label(status.finished ? L10n.text("No similar shots yet") : L10n.text("Finding your first matches"), systemImage: "square.on.square")
                     } description: {
-                        Text(scan.finished ? L10n.text("New matches will appear here automatically.") : L10n.text("You can keep using the app. Matches will be saved here as they’re found."))
+                        Text(status.finished ? L10n.text("New matches will appear here automatically.") : L10n.text("You can keep using the app. Matches will be saved here as they’re found."))
                     }
                 }
                 ForEach(displayedGroups) { group in
@@ -1795,8 +1838,7 @@ private struct SimilarShotsPage: View {
                                         if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
                                     } else {
                                         Task { await PhotoAnalysisGate.shared.yieldToInteraction() }
-                                        var transaction = Transaction(); transaction.disablesAnimations = true
-                                        withTransaction(transaction) { viewedPhotoID = nil; selected = MediaSelection(asset: asset) }
+                                        viewer.open(asset, index: viewerIndex, slots: viewerSlots)
                                     }
                                 } label: {
                                     SimilarShotThumbnailView(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy && selected == nil, isPreviewing: selected != nil && (viewedPhotoID ?? selected?.id) == asset.localIdentifier)
@@ -1837,25 +1879,39 @@ private struct SimilarShotsPage: View {
         .navigationTitle(L10n.text("Similar Shots")).navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
-        .fullScreenCover(item: $selected) { selection in
-            AlbumPhotoPreview(library: library, index: viewerIndex, initialID: selection.id, slots: viewerSlots,
-                sourceRemoved: removeDeleted, onPage: { viewedPhotoID = $0 })
-        }
         .task(id: "\(scenePhase)-\(library.libraryChangeRevision)") {
             guard scenePhase == .active, library.hasAccess else { return }
             await scan.restore(); syncGroups()
         }
-        .onChange(of: scan.groupRevision, initial: true) { _, _ in syncGroups() }
+        // Per-asset scan progress must not invalidate or move the grid behind a zoom.
+        .onReceive(scan.$groupRevision) { revision in syncGroups(revision: revision) }
+        .onReceive(statusUpdates) { update in
+            if selected == nil && status != update { status = update }
+        }
         .onChange(of: selecting) { _, value in if !value { syncGroups() } }
         .onChange(of: busy) { _, value in if !value { syncGroups() } }
-        .onChange(of: selected?.id) { _, value in if value == nil { syncGroups() } }
+        .onChange(of: selected?.id) { _, value in
+            guard value == nil else { return }
+            status = SimilarShotStatus(running: scan.running, finished: scan.finished, unavailable: scan.progress.unavailable > 0)
+            syncGroups()
+        }
     }
-    private func syncGroups() {
-        guard !selecting, !busy, selected == nil, displayedRevision != scan.groupRevision else { return }
+    private var statusUpdates: AnyPublisher<SimilarShotStatus, Never> {
+        scan.$running.combineLatest(scan.$finished, scan.$progress)
+            .map { SimilarShotStatus(running: $0.0, finished: $0.1, unavailable: $0.2.unavailable > 0) }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
+
+    private func syncGroups(revision: Int? = nil) {
+        // Published emits the new revision before storing it. The groups have
+        // already been committed by the time their didSet publishes this.
+        let revisionToDisplay = revision ?? scan.groupRevision
+        guard !selecting, !busy, selected == nil, displayedRevision != revisionToDisplay else { return }
         // Prepare the paging order once per scan update, outside the tap path.
         displayedGroups = scan.groups
         viewerIndex = AlbumViewerIndex(displayedGroups.flatMap(\.assets))
-        displayedRevision = scan.groupRevision
+        displayedRevision = revisionToDisplay
     }
     private func removeDeleted(_ ids: Set<String>) {
         scan.remove(ids)
@@ -4568,6 +4624,7 @@ struct ContentView: View {
     @State private var offset: CGSize = .zero
     @State private var isDismissing = false
     @State private var playing: MediaSelection?
+    @StateObject private var similarViewer = SimilarShotViewer()
     @State private var inspected: MediaSelection?
     @State private var inspectedSection: LibrarySection = .kept
     @State private var viewedID: String?
@@ -4599,6 +4656,7 @@ struct ContentView: View {
         let _ = appLanguageLocale
         GeometryReader { window in
             appTabs
+                .environmentObject(similarViewer)
                 .disabled(swipeSharing.isPreparing || library.isReturningCollection || isAwaitingQueueReturn)
                 .allowsHitTesting(!library.isReturningCollection && !isAwaitingQueueReturn)
                 .frame(width: window.size.width, height: window.size.height)
@@ -4611,28 +4669,9 @@ struct ContentView: View {
                         }
                     }
                 }
-                .accessibilityHidden(inspected != nil)
-                .overlay(alignment: .topLeading) {
-                    if let selection = inspected {
-                        CollectionDetail(library: library, section: inspectedSection, initialID: selection.id,
-                            slots: inspectedSection == .all ? swipeSlots : photoSlots, screenInsets: window.safeAreaInsets,
-                            onPage: { viewedID = $0 }, onClose: {
-                                var transaction = Transaction()
-                                transaction.disablesAnimations = true
-                                withTransaction(transaction) {
-                                    inspected = nil
-                                    viewedID = nil
-                                }
-                            })
-                            // The underlying content keeps its normal safe area and tab
-                            // layout; only the viewer expands to all four window edges.
-                            .frame(width: window.size.width + window.safeAreaInsets.leading + window.safeAreaInsets.trailing,
-                                   height: window.size.height + window.safeAreaInsets.top + window.safeAreaInsets.bottom)
-                            .offset(x: -window.safeAreaInsets.leading, y: -window.safeAreaInsets.top)
-                            .transition(.identity)
-                            .zIndex(10)
-                    }
-                }
+                .accessibilityHidden(inspected != nil || similarViewer.session != nil)
+                .allowsHitTesting(inspected == nil && similarViewer.session == nil)
+                .overlay(alignment: .topLeading) { photoViewer(in: window) }
         }
         .preferredColorScheme(.dark)
         .task {
@@ -4646,7 +4685,7 @@ struct ContentView: View {
             await library.utilities.restore()
             do {
                 try await Task.sleep(for: .seconds(8))
-                while isDismissing || isSavingAlbum || isUpdatingFavorite || cardPinching || offset != .zero || playing != nil || inspected != nil {
+                while isDismissing || isSavingAlbum || isUpdatingFavorite || cardPinching || offset != .zero || playing != nil || inspected != nil || similarViewer.session != nil {
                     try await Task.sleep(for: .seconds(1))
                 }
                 try Task.checkCancellation()
@@ -4715,7 +4754,7 @@ struct ContentView: View {
                 try Task.checkCancellation()
             } catch { return }
             showingSettings = false; showingSwipeModes = false; albumTarget = nil; mainInfoTarget = nil
-            playing = nil; inspected = nil; viewedID = nil; collectionNavigationID = UUID()
+            playing = nil; inspected = nil; similarViewer.close(); viewedID = nil; collectionNavigationID = UUID()
             appTab = .swipe; switchSection(.all)
             offset = .zero; cardZoom = PhotoZoom(); heartFeedback = nil
             library.chooseSwipeMode(request.route.mode)
@@ -5339,6 +5378,35 @@ struct ContentView: View {
         .toolbar(.visible, for: .navigationBar)
         .onAppear { library.prepareCollection(destination) }
         .onDisappear { library.prepareCollection(.all) }
+    }
+
+    @ViewBuilder
+    private func photoViewer(in window: GeometryProxy) -> some View {
+        let similar = similarViewer.session
+        if let selection = similar?.selection ?? inspected {
+            CollectionDetail(library: library, section: similar == nil ? inspectedSection : .kept,
+                initialID: selection.id,
+                slots: similar?.slots ?? (inspectedSection == .all ? swipeSlots : photoSlots),
+                screenInsets: window.safeAreaInsets, album: similar?.album,
+                onPage: { id in
+                    if similar != nil { similarViewer.pageID = id }
+                    else { viewedID = id }
+                }, onClose: {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        if similar != nil { similarViewer.close() }
+                        else { inspected = nil; viewedID = nil }
+                    }
+                })
+                // The underlying content keeps its normal safe area and tab
+                // layout; only the viewer expands to all four window edges.
+                .frame(width: window.size.width + window.safeAreaInsets.leading + window.safeAreaInsets.trailing,
+                       height: window.size.height + window.safeAreaInsets.top + window.safeAreaInsets.bottom)
+                .offset(x: -window.safeAreaInsets.leading, y: -window.safeAreaInsets.top)
+                .transition(.identity)
+                .zIndex(10)
+        }
     }
 
     private var appTabs: some View {
@@ -7136,10 +7204,12 @@ private struct CollectionDetail: View {
         guard opening, thumbnailFrame != nil, viewportFrame.width > 32, viewportFrame.height > 0 else { return }
         DispatchQueue.main.async {
             guard opening, thumbnailFrame != nil else { return }
+            LaunchDiagnostics.mark("Photo viewer zoom started")
             withAnimation(.smooth(duration: 0.32)) {
                 thumbnailFrame = nil
             } completion: {
                 opening = false
+                LaunchDiagnostics.mark("Photo viewer zoom finished")
             }
         }
     }
@@ -7150,6 +7220,7 @@ private struct CollectionDetail: View {
         let target: CGRect? = slots.frames[currentID].flatMap { frame in
             !reduceMotion && !frame.isEmpty && slots.viewport.intersects(frame) ? frame : nil
         }
+        LaunchDiagnostics.mark(target == nil ? "Photo viewer fade started" : "Photo viewer return started")
         // Animate from the live drag transform. Missing cells and Reduce Motion
         // use a crossfade, including when a lazy grid hasn't laid out a page yet.
         withAnimation(target == nil ? .easeOut(duration: 0.18) : .smooth(duration: 0.31)) {

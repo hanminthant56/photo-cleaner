@@ -1633,8 +1633,8 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
                         LazyVStack(alignment: .leading, spacing: 28) {
                             AlbumCarouselSection(library: library, title: L10n.text("Albums"), albums: groups.user, coverRevision: coverRevision)
                             AlbumCarouselSection(library: library, title: L10n.text("From Photos"), albums: groups.system.filter { $0.collection.assetCollectionSubtype != .smartAlbumFavorites }, coverRevision: coverRevision, sourceType: .smartAlbum)
+                            CollectionUtilitiesSection(library: library)
                             librarySection
-                            utilities
                             Label(L10n.text("Hidden and Recently Deleted are managed in Apple Photos."), systemImage: "lock")
                                 .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 24)
                             if library.authorization == .limited {
@@ -1688,29 +1688,6 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
         .padding(.horizontal, 24)
     }
 
-    private var utilities: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(L10n.text("Utilities")).font(.title2.bold())
-            VStack(spacing: 0) {
-                NavigationLink { SimilarShotsPage(library: library, scan: library.similarShots) } label: {
-                    utilityLabel(L10n.text("Similar Shots"), symbol: "square.on.square", color: .orange)
-                }
-                ForEach(PhotoUtility.allCases) { kind in
-                    Divider().padding(.leading, 48)
-                    NavigationLink {
-                        PhotoUtilityPage(library: library, index: library.utilities, kind: kind)
-                    } label: {
-                        utilityLabel(L10n.key(kind.title), symbol: kind.symbol, color: .mint)
-                    }
-                }
-            }
-            .padding(.horizontal, 14)
-            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 20))
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 24)
-    }
-
     private func utilityLabel(_ title: String, symbol: String, color: Color) -> some View {
         HStack(spacing: 14) {
             Image(systemName: symbol).foregroundStyle(color).frame(width: 24)
@@ -1731,6 +1708,102 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
         groups = fetched
         coverRevision = UUID()
         loaded = true
+    }
+}
+
+/// Utility destinations share the same links in the carousel and full list.
+/// Showing a tile never starts analysis or requests photo previews.
+private struct UtilityCollectionLink: View {
+    @Environment(\.locale) private var appLanguageLocale
+    @ObservedObject var library: PhotoLibrary
+    var kind: PhotoUtility? = nil
+    var card = false
+    @ScaledMetric(relativeTo: .body) private var cardWidth: CGFloat = 156
+
+    private var title: String { kind.map { L10n.key($0.title) } ?? L10n.text("Similar Shots") }
+    private var symbol: String { kind?.symbol ?? "square.on.square" }
+    private var tint: Color { kind == nil ? .orange : .mint }
+
+    var body: some View {
+        let _ = appLanguageLocale
+        NavigationLink {
+            if let kind { PhotoUtilityPage(library: library, index: library.utilities, kind: kind) }
+            else { SimilarShotsPage(library: library, scan: library.similarShots) }
+        } label: {
+            if card {
+                VStack(alignment: .leading, spacing: 20) {
+                    Image(systemName: symbol).font(.title2.weight(.medium))
+                        .foregroundStyle(tint).frame(width: 46, height: 46)
+                        .modifier(FloatingTabGlass(interactive: true)).accessibilityHidden(true)
+                    Text(title).font(.headline).foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(16).frame(width: cardWidth, alignment: .leading)
+                .frame(minHeight: 150, alignment: .topLeading)
+                .background(tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 22))
+                .overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(.white.opacity(0.08)))
+                .contentShape(RoundedRectangle(cornerRadius: 22))
+            } else {
+                HStack(spacing: 14) {
+                    Image(systemName: symbol).foregroundStyle(tint).frame(width: 28).accessibilityHidden(true)
+                    Text(title).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                }
+                .padding(.vertical, 10).contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+}
+
+private struct CollectionUtilitiesSection: View {
+    @Environment(\.locale) private var appLanguageLocale
+    @ObservedObject var library: PhotoLibrary
+
+    var body: some View {
+        let _ = appLanguageLocale
+        VStack(alignment: .leading, spacing: 14) {
+            NavigationLink { UtilityCollectionsList(library: library) } label: {
+                HStack(spacing: 8) {
+                    Text(L10n.text("Utilities")).font(.title2.bold())
+                    Image(systemName: "chevron.right").font(.headline).foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary).frame(minHeight: 44, alignment: .leading).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).padding(.horizontal, 24)
+            .accessibilityHint(L10n.text("Show all utilities in a vertical list"))
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 12) {
+                    UtilityCollectionLink(library: library, card: true)
+                    ForEach(PhotoUtility.allCases) { kind in
+                        UtilityCollectionLink(library: library, kind: kind, card: true)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .contentMargins(.horizontal, 24, for: .scrollContent)
+            .scrollTargetBehavior(.viewAligned)
+        }
+    }
+}
+
+private struct UtilityCollectionsList: View {
+    @Environment(\.locale) private var appLanguageLocale
+    @ObservedObject var library: PhotoLibrary
+
+    var body: some View {
+        let _ = appLanguageLocale
+        List {
+            UtilityCollectionLink(library: library)
+            ForEach(PhotoUtility.allCases) { kind in
+                UtilityCollectionLink(library: library, kind: kind)
+            }
+        }
+        .navigationTitle(L10n.text("Utilities")).navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .scrollContentBackground(.hidden)
+        .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
     }
 }
 

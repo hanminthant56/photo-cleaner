@@ -8729,6 +8729,35 @@
           }
         }
       }
+    },
+    "Show all utilities in a vertical list": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show all utilities in a vertical list"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အသုံးဝင်ရာများအားလုံးကို ဒေါင်လိုက်စာရင်းဖြင့် ပြရန်"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべてのユーティリティを縦のリストで表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以竖向列表显示所有实用工具"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

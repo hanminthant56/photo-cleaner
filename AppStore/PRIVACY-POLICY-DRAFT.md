@@ -26,6 +26,10 @@ PhotoKit and Apple Photos/iCloud may access or download media according to your 
 
 If you choose Share, iOS presents available sharing destinations. The content and metadata you share are handled by the app or service you choose, under that destination's policies. The developer does not receive a copy through a developer-operated server.
 
+## Optional reminders
+
+If enabled, local Date Rewind/Week Rewind reminders use your chosen time/day and an on-device timestamp of when Keepora was last opened. This suppresses a reminder on a day you already used the app. Notification text does not contain photo previews, locations or photo identifiers. Preferences and the visit timestamp stay on your device; they are not uploaded for analytics or marketing. You can disable reminders in the app or iOS Settings.
+
 ## Your choices and retention
 
 You control Photos permission in iOS Settings and choose whether to change albums, favorites, locations, share content or delete originals. Uninstalling the app generally removes its app-container preferences/caches; system backups are governed by your device settings. Uninstalling does not undo changes already made to Apple Photos. Apple Photos governs its Recently Deleted retention and permanent-deletion behavior.

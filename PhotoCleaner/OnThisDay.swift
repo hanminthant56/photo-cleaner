@@ -399,3 +399,43 @@ enum SwipeAlbumCategory: String, CaseIterable, Identifiable {
         }
     }
 }
+
+/// One silent daily visit reminder. Week Rewind changes that day's destination
+/// and wording rather than creating an additional notification.
+enum RewindReminderRoute: String, Codable, Sendable {
+    case date, week
+    var mode: SwipeReviewMode { self == .date ? .onThisDay : .weekAgo }
+}
+
+struct RewindReminderPlan: Sendable {
+    let id: String
+    let fireDate: Date
+    let route: RewindReminderRoute
+}
+
+enum RewindReminderPolicy {
+    static let prefix = "keepora.rewind.v1."
+    static func dayID(_ date: Date, calendar: Calendar) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
+    }
+    static func plans(now: Date, lastOpened: Date?, hour: Int, minute: Int,
+                      includeWeek: Bool, weekday: Int, calendar: Calendar, limit: Int = 60) -> [RewindReminderPlan] {
+        let hour = min(23, max(0, hour)), minute = min(59, max(0, minute))
+        let weekday = (1...7).contains(weekday) ? weekday : 1
+        let visitedToday = lastOpened.map { calendar.isDate($0, inSameDayAs: now) } ?? false
+        let start = calendar.startOfDay(for: now)
+        var result: [RewindReminderPlan] = []
+        for offset in 0...60 {
+            if result.count >= min(60, max(0, limit)) { break }
+            if offset == 0 && visitedToday { continue }
+            guard let day = calendar.date(byAdding: .day, value: offset, to: start),
+                  let fire = calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day,
+                    matchingPolicy: .nextTime, repeatedTimePolicy: .first, direction: .forward),
+                  calendar.isDate(fire, inSameDayAs: day), fire > now else { continue }
+            let route: RewindReminderRoute = includeWeek && calendar.component(.weekday, from: day) == weekday ? .week : .date
+            result.append(RewindReminderPlan(id: prefix + dayID(day, calendar: calendar), fireDate: fire, route: route))
+        }
+        return result
+    }
+}

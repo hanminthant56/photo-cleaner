@@ -3949,6 +3949,8 @@ private struct SwipeStageLayout: Layout {
 
 struct ContentView: View {
     @Environment(\.locale) private var appLanguageLocale
+    @EnvironmentObject private var reminders: RewindReminderModel
+    @State private var collectionNavigationID = UUID()
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @AppStorage(AppLanguage.preferenceKey) private var appLanguage = AppLanguage.system.rawValue
     @StateObject private var library = PhotoLibrary()
@@ -4096,6 +4098,22 @@ struct ContentView: View {
             } catch { return }
             guard library.swipeUpdatesForLibraryChanges, appTab == .swipe, scenePhase == .active else { return }
             library.refresh()
+        }
+        .task(id: "reminder-\(reminders.pendingOpen?.id.uuidString ?? "none")-\(scenePhase)-\(library.hasLoadedSnapshot)-\(library.hasAccess)") {
+            guard let request = reminders.pendingOpen, scenePhase == .active else { return }
+            guard library.hasAccess, library.hasLoadedSnapshot else { appTab = .swipe; return }
+            do {
+                while isAwaitingQueueReturn || library.isReturningCollection || isDismissing || isSavingAlbum || isUpdatingFavorite || isUndoing || cardPinching || swipeSharing.isPreparing || swipeSharing.payload != nil {
+                    try await Task.sleep(for: .milliseconds(200))
+                }
+                try Task.checkCancellation()
+            } catch { return }
+            showingSettings = false; showingSwipeModes = false; albumTarget = nil; mainInfoTarget = nil
+            playing = nil; inspected = nil; viewedID = nil; collectionNavigationID = UUID()
+            appTab = .swipe; switchSection(.all)
+            offset = .zero; cardZoom = PhotoZoom(); heartFeedback = nil
+            library.chooseSwipeMode(request.route.mode)
+            reminders.consume(request.id)
         }
         .onChange(of: appTab) { _, tab in
             if tab == .swipe {
@@ -4656,6 +4674,7 @@ struct ContentView: View {
             CollectionAlbumsPage(library: library, isActive: appTab == .collection, openSettings: { showingSettings = true }) { destination in
                 utilityCollection(for: destination)
             }
+                .id(collectionNavigationID)
                 .tabItem { Label(L10n.text("Collection"), systemImage: "rectangle.stack.fill") }
                 .tag(AppTab.collection)
         }
@@ -4664,6 +4683,9 @@ struct ContentView: View {
 
     private var settingsContent: some View {
         Form {
+            Section {
+                NavigationLink { RewindReminderSettings() } label: { Label(L10n.text("Reminders"), systemImage: "bell") }
+            }
             Section(header: Text(L10n.text("Language")),
                     footer: Text(L10n.text("Use your device language. Unsupported languages use English."))) {
                 Picker(L10n.text("Language"), selection: $appLanguage) {

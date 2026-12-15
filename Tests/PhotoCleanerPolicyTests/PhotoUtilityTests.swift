@@ -38,15 +38,27 @@ final class PhotoUtilityTests: XCTestCase {
         XCTAssertFalse(UtilityClassificationPolicy.categories(lines: [], textRegions: 0,
             coverage: 0, pageRectangle: false, labels: ["handwriting": 0.1], hasQR: false).contains(.handwriting))
     }
-    func testHistoryAndOwnershipAreNeverInferredFromImageLabels() {
+    func testCameraCaptureAndHistoryAreNeverInferredFromImageLabels() {
         let labels = UtilityClassificationPolicy.categories(lines: [], textRegions: 0, coverage: 0,
             pageRectangle: false, labels: ["camera": 1, "photo": 1], hasQR: false)
-        XCTAssertFalse(labels.contains(.capturedByMe))
+        XCTAssertFalse(labels.contains(.cameraPhotos))
         XCTAssertFalse(labels.contains(.recentlyViewed))
         XCTAssertFalse(labels.contains(.recentlyShared))
-        XCTAssertFalse(PhotoUtility.capturedByMe.analyzesPhotos)
+        XCTAssertTrue(PhotoUtility.cameraPhotos.analyzesPhotos)
         XCTAssertTrue(PhotoUtility.receipts.analyzesPhotos)
         XCTAssertEqual(Set(PhotoUtility.allCases.map(\.rawValue)).count, 7)
+    }
+    func testCameraPhotosUseCaptureMetadataWithoutClaimingOwnership() {
+        XCTAssertTrue(CameraPhotoPolicy.matches(make: "Apple", model: "iPhone 15", isScreenshot: false))
+        XCTAssertTrue(CameraPhotoPolicy.matches(make: "Canon", model: nil, isScreenshot: false))
+        XCTAssertTrue(CameraPhotoPolicy.matches(make: nil, model: "ILCE-7M4", isScreenshot: false))
+        XCTAssertFalse(CameraPhotoPolicy.matches(make: "Apple", model: "iPhone 15", isScreenshot: true))
+        XCTAssertFalse(CameraPhotoPolicy.matches(make: nil, model: nil, isScreenshot: false))
+        XCTAssertFalse(CameraPhotoPolicy.matches(make: "  ", model: "\n", isScreenshot: false))
+        XCTAssertFalse(CameraPhotoPolicy.matches(make: "Unknown", model: "N/A", isScreenshot: false))
+        XCTAssertEqual(PhotoUtility.cameraPhotos.rawValue, "cameraPhotos")
+        XCTAssertEqual(PhotoUtility.cameraPhotos.title, "Camera Photos")
+        XCTAssertNil(PhotoUtility(rawValue: "capturedByMe"))
     }
     func testHistoryRevisitsMoveToTheFrontWithoutDuplicates() {
         let result = UtilityHistoryPolicy.record(["a": 1, "b": 2], ids: ["a", "a", "c"], at: 3, limit: 2)

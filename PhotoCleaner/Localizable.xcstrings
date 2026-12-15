@@ -8266,31 +8266,31 @@
         }
       }
     },
-    "Captured by Me": {
+    "Camera Photos": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Captured by Me"
+            "value": "Camera Photos"
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "ကိုယ်တိုင်ရိုက်ထားသည်"
+            "value": "ကင်မရာဖြင့် ရိုက်ထားသောဓာတ်ပုံများ"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "自分で撮影"
+            "value": "カメラ写真"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "我拍摄的"
+            "value": "相机照片"
           }
         }
       }
@@ -8353,31 +8353,31 @@
         }
       }
     },
-    "Photos you mark as your own.": {
+    "Found automatically from camera metadata, including photos received from others. Photos without this metadata may not appear.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Photos you mark as your own."
+            "value": "Found automatically from camera metadata, including photos received from others. Photos without this metadata may not appear."
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "ကိုယ်တိုင်ရိုက်ထားသည်ဟု သင်ရွေးထားသောပုံများ။"
+            "value": "ကင်မရာအချက်အလက်မှ အလိုအလျောက် ရှာဖွေထားသည်။ အခြားသူများထံမှ ရရှိသောပုံများလည်း ပါဝင်နိုင်သည်။ ဤအချက်အလက်မရှိသောပုံများ မပေါ်နိုင်ပါ။"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "自分で撮影したと指定した写真。"
+            "value": "カメラのメタデータから自動で見つけます。他の人から受け取った写真も含まれます。メタデータのない写真は表示されない場合があります。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "您标记为自己拍摄的照片。"
+            "value": "根据相机元数据自动查找，包括他人发来的照片。缺少这些元数据的照片可能不会显示。"
           }
         }
       }
@@ -9049,31 +9049,31 @@
         }
       }
     },
-    "Mark your photos in Collection → Utilities → Captured by Me.": {
+    "Photos with camera metadata appear here automatically.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mark your photos in Collection → Utilities → Captured by Me."
+            "value": "Photos with camera metadata appear here automatically."
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "စုစည်းမှု → အသုံးဝင်ရာများ → ကိုယ်တိုင်ရိုက်ထားသည် တွင် ပုံများရွေးပါ။"
+            "value": "ကင်မရာအချက်အလက်ပါသော ဓာတ်ပုံများ ဤနေရာတွင် အလိုအလျောက် ပေါ်လာမည်။"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "「コレクション」→「ユーティリティ」→「自分で撮影」で写真を選んでください。"
+            "value": "カメラのメタデータがある写真がここに自動で表示されます。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请在“精选集 → 实用工具 → 我拍摄的”中选择照片。"
+            "value": "带有相机元数据的照片会自动显示在这里。"
           }
         }
       }

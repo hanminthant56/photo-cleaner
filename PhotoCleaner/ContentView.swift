@@ -284,6 +284,7 @@ private actor PhotoUtilityIndex {
         let captured: Double
         let labels: [String]
         var analysisVersion: Int? = nil
+        var cameraPhoto: Bool? = nil
     }
     private struct State: Codable {
         var records: [String: Record] = [:]
@@ -305,6 +306,11 @@ private actor PhotoUtilityIndex {
     private func load() {
         guard !loaded else { return }; loaded = true
         if let url, let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode(State.self, from: data) { state = saved }
+        // Ownership marks are not evidence of camera metadata. Retire the old
+        // category without converting those selections into automatic matches.
+        let hadOwnershipMarks = state.included.removeValue(forKey: "capturedByMe") != nil
+        let hadOwnershipExclusions = state.excluded.removeValue(forKey: "capturedByMe") != nil
+        if hadOwnershipMarks || hadOwnershipExclusions { flush() }
     }
     func snapshot() -> Update {
         sequence += 1
@@ -314,6 +320,9 @@ private actor PhotoUtilityIndex {
         load()
         var maps: [PhotoUtility: [String: Double]] = [:]
         for (id, record) in state.records where !deleted.contains(id) {
+            if record.cameraPhoto == true, !(state.excluded[PhotoUtility.cameraPhotos.rawValue]?.contains(id) ?? false) {
+                maps[.cameraPhotos, default: [:]][id] = record.captured
+            }
             for key in record.labels {
                 guard let kind = PhotoUtility(rawValue: key), !(state.excluded[key]?.contains(id) ?? false) else { continue }
                 maps[kind, default: [:]][id] = record.captured
@@ -355,6 +364,7 @@ private actor PhotoUtilityIndex {
         return HistoryUpdate(version: sequence, ids: events.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.map(\.key))
     }
     func include(_ assets: [PHAsset], in kind: PhotoUtility) async -> Update {
+        guard kind != .cameraPhotos else { return snapshot() }
         let eligible = await self.assets(assets.map(\.localIdentifier))
         load()
         for asset in eligible where !asset.isHidden && !deleted.contains(asset.localIdentifier) {
@@ -464,19 +474,37 @@ private actor PhotoUtilityIndex {
             let asset = result.object(at: index), id = asset.localIdentifier
             present.insert(id)
             let modified = asset.modificationDate?.timeIntervalSince1970 ?? 0
-            if (state.records[id]?.modified != modified || state.records[id]?.analysisVersion != 2) && !deleted.contains(id) {
+            let captured = asset.creationDate?.timeIntervalSince1970 ?? 0
+            var unavailable = false
+            if state.records[id]?.modified != modified {
+                changed = changed || !(state.records[id]?.labels.isEmpty ?? true) || state.records[id]?.cameraPhoto == true
+                state.records[id] = Record(modified: modified, captured: captured, labels: [])
+            }
+            if state.records[id]?.cameraPhoto == nil && !deleted.contains(id) {
+                try await Task.sleep(for: .milliseconds(20))
+                let camera: Bool?
+                if asset.mediaSubtypes.contains(.photoScreenshot) { camera = false }
+                else { camera = try? await PhotoAnalysisGate.shared.perform { try await CameraPhotoMetadata(asset: asset).read() } }
+                try Task.checkCancellation()
+                if !deleted.contains(id), let camera {
+                    changed = changed || ((state.records[id]?.cameraPhoto == true) != camera)
+                    state.records[id]?.cameraPhoto = camera
+                } else { unavailable = true }
+            }
+            if state.records[id]?.analysisVersion != 2 && !deleted.contains(id) {
                 try await Task.sleep(for: .milliseconds(30))
                 let labels = try? await PhotoAnalysisGate.shared.perform { try await self.analyze(asset) }
                 try Task.checkCancellation()
                 if let labels, !deleted.contains(id) {
                     let previousLabels = Set(state.records[id]?.labels ?? [])
                     let newLabels = labels.labels.map(\.rawValue)
-                    state.records[id] = Record(modified: modified, captured: asset.creationDate?.timeIntervalSince1970 ?? 0,
-                        labels: newLabels, analysisVersion: labels.complete ? 2 : 0)
-                    if !labels.complete { status.unavailable += 1 }
+                    state.records[id] = Record(modified: modified, captured: captured,
+                        labels: newLabels, analysisVersion: labels.complete ? 2 : 0, cameraPhoto: state.records[id]?.cameraPhoto)
+                    if !labels.complete { unavailable = true }
                     changed = changed || previousLabels != Set(newLabels)
-                } else { status.unavailable += 1 }
+                } else { unavailable = true }
             }
+            if unavailable { status.unavailable += 1 }
             status.checked = index + 1
             if index % 8 == 0 || index + 1 == result.count {
                 lastProgress = status; progress(status)
@@ -619,7 +647,7 @@ private struct PhotoUtilityPage: View {
         switch kind {
         case .recentlyViewed: return L10n.text("Photos and videos viewed in Keepora.")
         case .recentlyShared: return L10n.text("Shares completed through Keepora.")
-        case .capturedByMe: return L10n.text("Photos you mark as your own.")
+        case .cameraPhotos: return L10n.text("Found automatically from camera metadata, including photos received from others. Photos without this metadata may not appear.")
         default: return L10n.text("Suggested on this device. Add or remove matches anytime.")
         }
     }
@@ -690,13 +718,13 @@ private struct PhotoUtilityPage: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if !selecting && (kind.analyzesPhotos || kind == .capturedByMe) {
+                if !selecting && kind.analyzesPhotos && kind != .cameraPhotos {
                     Button { showingPicker = true } label: { Image(systemName: "plus") }
                         .accessibilityLabel(L10n.text("Add Photos")).disabled(busy || !library.hasAccess)
                 }
                 if selecting && !chosen.isEmpty {
                     Menu {
-                        Button(kind.analyzesPhotos || kind == .capturedByMe ? L10n.text("Remove from this category") : L10n.text("Remove from History"), systemImage: "tag.slash") {
+                        Button(kind.analyzesPhotos ? L10n.text("Remove from this category") : L10n.text("Remove from History"), systemImage: "tag.slash") {
                             let ids = Set(chosen.map(\.localIdentifier))
                             Task { await index.exclude(ids, from: kind); checked.removeAll(); selecting = false; await refresh() }
                         }
@@ -900,6 +928,81 @@ private final class SimilarShotThumbnail: @unchecked Sendable {
         lock.unlock()
         deadline?.cancel()
         if let request { PHImageManager.default().cancelImageRequest(request) }
+        continuation?.resume(throwing: CancellationError())
+    }
+}
+
+/// Reads only locally available file metadata; never downloads an original or
+/// decodes its full-resolution pixels. Nil means unavailable and stays retryable.
+private final class CameraPhotoMetadata: @unchecked Sendable {
+    private let asset: PHAsset
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool?, Error>?
+    private var request: PHContentEditingInputRequestID?
+    private var deadline: Task<Void, Never>?
+    private var completed = false
+    private var cancelled = false
+    init(asset: PHAsset) { self.asset = asset }
+
+    func read() async throws -> Bool? {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if cancelled { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
+                self.continuation = continuation
+                lock.unlock()
+                let timeout = Task.detached(priority: .utility) { [self] in
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    finish(nil)
+                }
+                lock.lock()
+                let alreadyCompleted = completed
+                if !alreadyCompleted { deadline = timeout }
+                lock.unlock()
+                if alreadyCompleted { timeout.cancel(); return }
+                let options = PHContentEditingInputRequestOptions()
+                options.isNetworkAccessAllowed = false
+                // Read original capture metadata even when an edit recipe exists.
+                options.canHandleAdjustmentData = { _ in true }
+                let id = asset.requestContentEditingInput(with: options) { [self] input, _ in
+                    guard let url = input?.fullSizeImageURL else { finish(nil); return }
+                    Task.detached(priority: .utility) { [self] in
+                        let result: Bool? = autoreleasepool {
+                            let options = [kCGImageSourceShouldCache as String: false] as CFDictionary
+                            guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
+                                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [String: Any] else { return nil }
+                            let tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any]
+                            return CameraPhotoPolicy.matches(make: tiff?[kCGImagePropertyTIFFMake as String] as? String,
+                                model: tiff?[kCGImagePropertyTIFFModel as String] as? String, isScreenshot: false)
+                        }
+                        finish(result)
+                    }
+                }
+                lock.lock(); request = id; let shouldCancel = completed || cancelled; lock.unlock()
+                if shouldCancel { asset.cancelContentEditingInputRequest(id) }
+            }
+        } onCancel: { [self] in cancel() }
+    }
+    private func finish(_ result: Bool?) {
+        lock.lock()
+        guard !completed else { lock.unlock(); return }
+        completed = true
+        let continuation = self.continuation, request = self.request, deadline = self.deadline
+        self.continuation = nil; self.deadline = nil
+        lock.unlock()
+        deadline?.cancel()
+        if let request { asset.cancelContentEditingInputRequest(request) }
+        continuation?.resume(returning: result)
+    }
+    private func cancel() {
+        lock.lock(); cancelled = true
+        guard !completed else { lock.unlock(); return }
+        completed = true
+        let continuation = self.continuation, request = self.request, deadline = self.deadline
+        self.continuation = nil; self.deadline = nil
+        lock.unlock()
+        deadline?.cancel()
+        if let request { asset.cancelContentEditingInputRequest(request) }
         continuation?.resume(throwing: CancellationError())
     }
 }
@@ -3298,7 +3401,7 @@ private final class PhotoLibrary: ObservableObject {
     var swipeUpdatesForLibraryChanges: Bool { swipeCollectionKey != nil || swipeMode.updatesForLibraryChanges }
     var swipeUtilityEmptyMessage: String {
         switch swipeUtility {
-        case .category(.capturedByMe): return L10n.text("Mark your photos in Collection → Utilities → Captured by Me.")
+        case .category(.cameraPhotos): return L10n.text("Photos with camera metadata appear here automatically.")
         case .category(.recentlyViewed): return L10n.text("Photos you open in Keepora appear here.")
         case .category(.recentlyShared): return L10n.text("Photos you share in Keepora appear here.")
         default: return L10n.text("New matches appear here automatically. Saved progress stays checked.")

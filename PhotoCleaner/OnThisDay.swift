@@ -223,7 +223,7 @@ struct SimilarShotClusters {
 /// Stable app-owned utility keys; these do not claim access to Apple's private
 /// classifications or Photos viewing/sharing history.
 enum PhotoUtility: String, CaseIterable, Identifiable, Codable, Sendable {
-    case receipts, documents, handwriting, qrCodes, recentlyViewed, recentlyShared, capturedByMe
+    case receipts, documents, handwriting, qrCodes, recentlyViewed, recentlyShared, cameraPhotos
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -233,7 +233,7 @@ enum PhotoUtility: String, CaseIterable, Identifiable, Codable, Sendable {
         case .qrCodes: return "QR Codes"
         case .recentlyViewed: return "Recently Viewed"
         case .recentlyShared: return "Recently Shared"
-        case .capturedByMe: return "Captured by Me"
+        case .cameraPhotos: return "Camera Photos"
         }
     }
     var symbol: String {
@@ -244,14 +244,24 @@ enum PhotoUtility: String, CaseIterable, Identifiable, Codable, Sendable {
         case .qrCodes: return "qrcode"
         case .recentlyViewed: return "eye"
         case .recentlyShared: return "square.and.arrow.up"
-        case .capturedByMe: return "camera"
+        case .cameraPhotos: return "camera"
         }
     }
     var analyzesPhotos: Bool {
         switch self {
-        case .receipts, .documents, .handwriting, .qrCodes: return true
+        case .receipts, .documents, .handwriting, .qrCodes, .cameraPhotos: return true
         default: return false
         }
+    }
+}
+
+/// Camera metadata indicates capture hardware, never the photographer's identity.
+/// Screenshots and missing/placeholder values provide no positive evidence.
+enum CameraPhotoPolicy {
+    static func matches(make: String?, model: String?, isScreenshot: Bool) -> Bool {
+        guard !isScreenshot else { return false }
+        return [make, model].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .contains { !$0.isEmpty && !["unknown", "n/a", "none"].contains($0.lowercased()) }
     }
 }
 

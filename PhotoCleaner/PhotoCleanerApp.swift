@@ -259,7 +259,7 @@ final class RewindReminderModel: ObservableObject {
             var status = await center.notificationSettings().authorizationStatus
             if status == .notDetermined {
                 do { _ = try await center.requestAuthorization(options: [.alert]) }
-                catch { error = L10n.text("Couldn’t enable notifications. Try again.") }
+                catch { self.error = L10n.text("Couldn’t enable notifications. Try again.") }
                 status = await center.notificationSettings().authorizationStatus
             }
             authorization = status

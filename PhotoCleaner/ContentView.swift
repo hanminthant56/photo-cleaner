@@ -694,11 +694,10 @@ private struct PhotoUtilityPage: View {
                             withTransaction(transaction) { viewedPhotoID = nil; selected = MediaSelection(asset: asset) }
                         }
                     } label: {
-                        SimilarShotThumbnailView(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy)
+                        SimilarShotThumbnailView(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy, isPreviewing: selected != nil && (viewedPhotoID ?? selected?.id) == asset.localIdentifier)
                             .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
                     }
                     .buttonStyle(.plain).disabled(busy)
-                    .opacity(selected != nil && (viewedPhotoID ?? selected?.id) == asset.localIdentifier ? 0 : 1)
                     .modifier(GridCellFrame(id: asset.localIdentifier)).id(asset.localIdentifier)
                     .accessibilityLabel(asset.mediaType == .video ? L10n.text("Video") : L10n.text("Photo"))
                 }
@@ -1794,10 +1793,9 @@ private struct SimilarShotsPage: View {
                                         withTransaction(transaction) { viewedPhotoID = nil; selected = MediaSelection(asset: asset) }
                                     }
                                 } label: {
-                                    SimilarShotThumbnailView(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy && selected == nil)
+                                    SimilarShotThumbnailView(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy && selected == nil, isPreviewing: selected != nil && (viewedPhotoID ?? selected?.id) == asset.localIdentifier)
                                         .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
                                 }
-                                .opacity(selected != nil && (viewedPhotoID ?? selected?.id) == asset.localIdentifier ? 0 : 1)
                                 .modifier(GridCellFrame(id: asset.localIdentifier)).id(asset.localIdentifier)
                                 .buttonStyle(.plain).disabled(busy)
                                 .accessibilityLabel(L10n.text("Similar shot"))
@@ -1864,19 +1862,32 @@ private struct SimilarShotsPage: View {
 
 }
 
+/// The viewer moves the image. Keep the same gray letterbox behind it so
+/// the empty edges never switch colors when the grid takes the image back.
+private struct ThumbnailBacking: ViewModifier {
+    let isPreviewing: Bool
+    var tintOpacity: Double = 0.05
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(isPreviewing ? 0 : 1)
+            .background(.white.opacity(tintOpacity))
+    }
+}
+
 private struct SimilarShotThumbnailView: View {
     @Environment(\.locale) private var appLanguageLocale
     let asset: PHAsset
     let favorite: Bool
     var livePlaybackEnabled = true
+    var isPreviewing = false
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         let _ = appLanguageLocale
         GeometryReader { geometry in
-            AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale), livePlaybackEnabled: livePlaybackEnabled)
+            AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale), livePlaybackEnabled: livePlaybackEnabled && !isPreviewing)
                 .frame(width: geometry.size.width, height: geometry.size.height)
-                .background(.white.opacity(0.05))
                 .overlay(alignment: .bottomLeading) {
                     if favorite {
                         Image(systemName: "heart.fill").foregroundStyle(.pink)
@@ -1890,6 +1901,7 @@ private struct SimilarShotThumbnailView: View {
                             .allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
+                .modifier(ThumbnailBacking(isPreviewing: isPreviewing))
                 .clipShape(RoundedRectangle(cornerRadius: 14))
         }
         .aspectRatio(1, contentMode: .fit)
@@ -3084,7 +3096,6 @@ private struct AlbumContentsPage: View {
             GeometryReader { geometry in
                 AssetThumbnail(asset: asset, target: CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale), livePlaybackEnabled: !selecting && !busy && selected == nil)
                     .frame(width: geometry.size.width, height: geometry.size.height)
-                    .background(.white.opacity(0.05))
                     .overlay(alignment: .bottomLeading) {
                         if library.isFavorite(asset) {
                             Image(systemName: "heart.fill").font(.caption.weight(.semibold))
@@ -3098,12 +3109,12 @@ private struct AlbumContentsPage: View {
                                 .foregroundStyle(.white).padding(8).shadow(radius: 3)
                         }
                     }
+                    .modifier(ThumbnailBacking(isPreviewing: selected != nil && (viewedPhotoID ?? selected?.id) == asset.localIdentifier))
                     .clipped()
             }
             .aspectRatio(1, contentMode: .fit)
             .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
         }
-        .opacity(selected != nil && (viewedPhotoID ?? selected?.id) == asset.localIdentifier ? 0 : 1)
         .modifier(GridCellFrame(id: asset.localIdentifier)).id(asset.localIdentifier)
         .buttonStyle(.plain).disabled(busy)
         .accessibilityLabel(asset.mediaType == .video ? L10n.text("Video") : L10n.text("Photo"))
@@ -5651,9 +5662,8 @@ private struct CollectionBrowser: View {
                     .frame(width: geometry.size.width, height: 210)
             }
                 .frame(height: 210).frame(maxWidth: .infinity)
-                .background(.white.opacity(0.06))
+                .modifier(ThumbnailBacking(isPreviewing: viewedID == asset.localIdentifier, tintOpacity: 0.06))
                 .clipShape(RoundedRectangle(cornerRadius: 16))
-                .opacity(viewedID == asset.localIdentifier ? 0 : 1)
                 .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(checked ? Color.mint : .clear, lineWidth: 3) }
                 .overlay(alignment: .bottomLeading) {
                     if section == .kept && library.isFavorite(asset) && viewedID != asset.localIdentifier {

@@ -351,6 +351,11 @@ enum SwipeUtilitySource: Hashable, Identifiable {
 
 /// Only explicit Return All clears all review modes for the scoped IDs.
 enum CollectionQueueReturnPolicy {
+    /// A confirmation covers the snapshot the user saw. Later additions remain
+    /// unreviewed, and removed/inaccessible members cannot enter the operation.
+    static func confirmedMembers(_ current: Set<String>, snapshot: Set<String>?) -> Set<String> {
+        snapshot.map { current.intersection($0) } ?? current
+    }
     static func restore(_ ids: Set<String>, decisions: inout [String: String], dates: inout [String: Double],
                         albumReviews: inout [String: Set<String>], dayReviews: inout [String: Set<String>]) {
         for id in ids { decisions.removeValue(forKey: id); dates.removeValue(forKey: id) }

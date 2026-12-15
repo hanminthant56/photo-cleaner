@@ -151,14 +151,21 @@ private struct QueueReturnLabel: View {
     }
 }
 
+private struct CollectionQueueReturnRequest: Identifiable {
+    let id = UUID()
+    let scope: CollectionQueueReturnScope
+    let ids: Set<String>
+}
+
 private struct CollectionReturnAllButton: View {
     @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     @AppStorage(AppPreferences.confirmQueueReturn) private var askBeforeQueueReturn = true
     let scope: CollectionQueueReturnScope
     var busyChanged: (Bool) -> Void = { _ in }
-    @State private var confirm = false
-    @State private var target: CollectionQueueReturnScope?
+    @State private var request: CollectionQueueReturnRequest?
+    @State private var confirmed: CollectionQueueReturnRequest?
+    @State private var preparation: Task<Void, Never>?
     @State private var working = false
     @State private var returned: Int?
     @State private var error: String?
@@ -167,7 +174,7 @@ private struct CollectionReturnAllButton: View {
         let _ = appLanguageLocale
         VStack(alignment: .trailing, spacing: 6) {
             Button {
-                if askBeforeQueueReturn { target = scope; confirm = true }
+                if askBeforeQueueReturn { prepareConfirmation(scope) }
                 else { performReturn(scope) }
             } label: { QueueReturnLabel(working: working) }
             .buttonStyle(.plain)
@@ -180,26 +187,46 @@ private struct CollectionReturnAllButton: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
-        .confirmationDialog(L10n.text("Return All to Swipe Queue"), isPresented: $confirm, titleVisibility: .visible) {
-            Button(L10n.text("Return All to Swipe Queue")) {
-                guard let target else { return }
-                performReturn(target)
+        .sheet(item: $request, onDismiss: {
+            guard let confirmed else { busyChanged(false); return }
+            self.confirmed = nil
+            performReturn(confirmed.scope, expectedIDs: confirmed.ids)
+        }) { request in
+            QueueReturnConfirmation(count: request.ids.count, isReturnAll: true, collectionTitle: request.scope.title) {
+                confirmed = request
+                self.request = nil
             }
-            Button(L10n.text("Cancel"), role: .cancel) { target = nil }
-        } message: {
-            Text(L10n.text("Reset review progress for \(target?.title ?? scope.title)? Staged photos in this collection return too. Originals, Favorites, and albums stay unchanged."))
+            .environment(\.isEnabled, true)
         }
+        .onDisappear { preparation?.cancel() }
         .alert(L10n.text("Couldn’t Complete Action"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button(L10n.text("OK"), role: .cancel) { error = nil }
         } message: { Text(error ?? L10n.text("Please try again.")) }
     }
 
-    private func performReturn(_ target: CollectionQueueReturnScope) {
+    private func prepareConfirmation(_ target: CollectionQueueReturnScope) {
+        guard !working else { return }
+        working = true; returned = nil; busyChanged(true)
+        preparation = Task { @MainActor in
+            defer {
+                working = false; preparation = nil
+                if request == nil { busyChanged(false) }
+            }
+            do {
+                let ids = try await library.queueReturnIDs(in: target)
+                try Task.checkCancellation()
+                request = CollectionQueueReturnRequest(scope: target, ids: ids)
+            } catch is CancellationError { }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func performReturn(_ target: CollectionQueueReturnScope, expectedIDs: Set<String>? = nil) {
         guard !working else { return }
         working = true; returned = nil; busyChanged(true)
         Task { @MainActor in
             defer { working = false; busyChanged(false) }
-            do { returned = try await library.returnAllToQueue(in: target) }
+            do { returned = try await library.returnAllToQueue(in: target, expectedIDs: expectedIDs) }
             catch is CancellationError { }
             catch { self.error = error.localizedDescription }
         }
@@ -3215,10 +3242,8 @@ private final class PhotoLibrary: ObservableObject {
         return swipeAlbum.map { .album($0) }
     }
 
-    func returnAllToQueue(in scope: CollectionQueueReturnScope) async throws -> Int {
-        guard preferencesLoaded, hasAccess, !isReturningCollection else { throw CancellationError() }
-        isReturningCollection = true
-        defer { isReturningCollection = false }
+    func queueReturnIDs(in scope: CollectionQueueReturnScope) async throws -> Set<String> {
+        guard preferencesLoaded, hasAccess else { throw CancellationError() }
         let albumID: String?
         let explicitIDs: [String]?
         let month: PhotoMonth?
@@ -3234,7 +3259,15 @@ private final class PhotoLibrary: ObservableObject {
             }
             albumID = nil; explicitIDs = utilitySwipeIDs(source)
         }
-        let ids = try await CollectionQueueReturnWorker().members(albumID: albumID, assetIDs: explicitIDs, month: month)
+        return try await CollectionQueueReturnWorker().members(albumID: albumID, assetIDs: explicitIDs, month: month)
+    }
+
+    func returnAllToQueue(in scope: CollectionQueueReturnScope, expectedIDs: Set<String>? = nil) async throws -> Int {
+        guard preferencesLoaded, hasAccess, !isReturningCollection else { throw CancellationError() }
+        isReturningCollection = true
+        defer { isReturningCollection = false }
+        let current = try await queueReturnIDs(in: scope)
+        let ids = CollectionQueueReturnPolicy.confirmedMembers(current, snapshot: expectedIDs)
         try Task.checkCancellation()
         guard hasAccess else { throw CancellationError() }
         guard !ids.isEmpty else { return 0 }
@@ -3948,6 +3981,7 @@ struct ContentView: View {
     @State private var dayChangeRevision = 0
     @State private var similarEnvironmentRevision = 0
     @State private var showingSwipeModes = false
+    @State private var isAwaitingQueueReturn = false
     @State private var showingSettings = false
 
     private var progress: CGFloat { min(abs(offset.width) / 180, 1) }
@@ -3957,8 +3991,8 @@ struct ContentView: View {
         let _ = appLanguageLocale
         GeometryReader { window in
             appTabs
-                .disabled(swipeSharing.isPreparing || library.isReturningCollection)
-                .allowsHitTesting(!library.isReturningCollection)
+                .disabled(swipeSharing.isPreparing || library.isReturningCollection || isAwaitingQueueReturn)
+                .allowsHitTesting(!library.isReturningCollection && !isAwaitingQueueReturn)
                 .frame(width: window.size.width, height: window.size.height)
                 .overlay {
                     if library.isReturningCollection {
@@ -4055,7 +4089,7 @@ struct ContentView: View {
                   library.libraryChangeRevision > 0 || dayChangeRevision > 0 else { return }
             do {
                 try await Task.sleep(for: .milliseconds(750))
-                while isDismissing || isSavingAlbum || isUpdatingFavorite || isUndoing || cardPinching || offset != .zero ||
+                while isAwaitingQueueReturn || isDismissing || isSavingAlbum || isUpdatingFavorite || isUndoing || cardPinching || offset != .zero ||
                       albumTarget != nil || mainInfoTarget != nil || playing != nil || showingSwipeModes || showingSettings || swipeSharing.isPreparing || swipeSharing.payload != nil {
                     try await Task.sleep(for: .milliseconds(200))
                 }
@@ -4083,7 +4117,7 @@ struct ContentView: View {
                 library.refresh(synchronizeEdits: true)
             }
         }
-        .background(ShakeUndoReceiver(enabled: !library.isReturningCollection && appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && mainInfoTarget == nil && playing == nil && !showingSwipeModes && !showingSettings && !swipeSharing.isPreparing && swipeSharing.payload == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
+        .background(ShakeUndoReceiver(enabled: !library.isReturningCollection && !isAwaitingQueueReturn && appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && mainInfoTarget == nil && playing == nil && !showingSwipeModes && !showingSettings && !swipeSharing.isPreparing && swipeSharing.payload == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
             undoPreviousAction()
         })
         .sheet(isPresented: $showingSettings) {
@@ -4313,7 +4347,7 @@ struct ContentView: View {
                                     (library.swipeUtility == nil ? L10n.text("New photos in this album will appear here. Originals stay in Apple Photos.") : library.swipeUtilityEmptyMessage))))
                     } actions: {
                         if !library.swipeAlbumUnavailable, let scope = library.swipeQueueReturnScope {
-                            CollectionReturnAllButton(library: library, scope: scope)
+                            CollectionReturnAllButton(library: library, scope: scope, busyChanged: { isAwaitingQueueReturn = $0 })
                         }
                         Button(L10n.text("Choose Album")) { showingSwipeModes = true }
                         if !library.swipeAlbumUnavailable {
@@ -6741,9 +6775,12 @@ private struct QueueReturnConfirmation: View {
     @Environment(\.locale) private var appLanguageLocale
     let count: Int
     var isReturnAll = false
+    var collectionTitle: String? = nil
     let onConfirm: () -> Void
     @AppStorage(AppPreferences.confirmQueueReturn) private var askBeforeQueueReturn = true
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var dontShowNextTime = false
 
     var body: some View {
@@ -6752,6 +6789,9 @@ private struct QueueReturnConfirmation: View {
             VStack(spacing: 20) {
                 Image(systemName: "arrow.uturn.backward")
                     .font(.system(size: 28, weight: .medium)).foregroundStyle(.mint)
+                if let collectionTitle {
+                    Text(collectionTitle).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
                 Text(isReturnAll ? L10n.text("Return all \(count) items?") : (count == 1 ? L10n.text("Return to Swipe Queue?") : L10n.text("Return \(count) items to Swipe Queue?")))
                     .font(.title3.weight(.semibold)).multilineTextAlignment(.center)
                 Text(L10n.text("You can review \(count == 1 ? L10n.text("this item") : L10n.text("these items")) again. Albums, Favorites, and originals in Apple Photos stay unchanged."))
@@ -6762,14 +6802,18 @@ private struct QueueReturnConfirmation: View {
                     if dontShowNextTime { askBeforeQueueReturn = false }
                     onConfirm()
                 } label: {
-                    Text(isReturnAll ? L10n.text("Return All to Swipe Queue") : L10n.text("Return to Swipe Queue")).font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity).padding(.vertical, 8)
+                    Text(isReturnAll ? L10n.text("Return All to Queue") : L10n.text("Return to Swipe Queue")).font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 50).padding(.horizontal, 12)
+                        .foregroundStyle(.black).background(Color.mint, in: Capsule())
+                        .contentShape(Capsule())
                 }
-                .buttonStyle(.borderedProminent).tint(.mint).foregroundStyle(.black)
+                .buttonStyle(.plain).disabled(count == 0)
                 Button(L10n.text("Cancel"), role: .cancel) { dismiss() }.font(.subheadline)
             }.padding(24)
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents(typeSize.isAccessibilitySize || verticalSizeClass == .compact ? [.large] : [.fraction(0.65), .large])
+        .presentationBackground(.ultraThinMaterial)
+        .presentationCornerRadius(32)
         .presentationDragIndicator(.visible)
         .preferredColorScheme(.dark)
     }

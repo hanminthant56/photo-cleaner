@@ -30,4 +30,13 @@ final class CollectionQueueReturnTests: XCTestCase {
         XCTAssertTrue(dates.isEmpty)
         XCTAssertTrue(albums.isEmpty)
     }
+    func testConfirmationIncludesOnlyTheSnapshotStillInTheCollection() {
+        let snapshot: Set<String> = ["kept", "staged", "removed-later"]
+        let current: Set<String> = ["kept", "staged", "new-after-prompt"]
+        XCTAssertEqual(CollectionQueueReturnPolicy.confirmedMembers(current, snapshot: snapshot), ["kept", "staged"])
+        XCTAssertEqual(CollectionQueueReturnPolicy.confirmedMembers(current, snapshot: nil), current)
+        XCTAssertEqual(CollectionQueueReturnPolicy.confirmedMembers(current, snapshot: []), [])
+        XCTAssertEqual(CollectionQueueReturnPolicy.confirmedMembers([], snapshot: snapshot), [])
+    }
+
 }

@@ -9628,6 +9628,35 @@
           }
         }
       }
+    },
+    "Return All to Queue": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Return All to Queue"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အားလုံး စာရင်းသို့ ပြန်ပို့"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべてキューに戻す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部返回队列"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

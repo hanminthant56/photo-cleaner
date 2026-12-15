@@ -691,4 +691,6 @@ Albums, From Photos, Months, Library and Utilities now render the existing Colle
 
 Each source grid records its real thumbnail frames and visible viewport, then keeps the current photo's cell laid out while paging. Native cover entry/exit animations are disabled for album previews so they do not compete with CollectionDetail's opening/return animation. The source grid remains beneath a transparent host. Album sources retain current-item favorite, sharing, membership management, confirmed original deletion/removal and incremental loading; the Kept/Recently Removed action sets remain source-specific. Background discoveries do not replace an open album's viewing sequence, and album actions block gestures while active.
 
+A single tap on the front Swipe card opens the shared viewer for that item. Pull down or tap Done to return without making a swipe decision. Double-tap still toggles Favorite. The play button opens the video player directly. Kept and Recently Removed preserve the starting grid position even when the tapped cell is partly visible.
+
 Device checks for the shared viewer include opening and closing partially visible cells, slow drags and reversals, quick flicks, rapid paging followed by dismissal, offscreen and paginated items, pinch, rotation, Reduce Motion, video, sharing and deleting the last item.

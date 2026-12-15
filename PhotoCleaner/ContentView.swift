@@ -4535,6 +4535,7 @@ struct ContentView: View {
     @State private var inspectedSection: LibrarySection = .kept
     @State private var viewedID: String?
     @StateObject private var photoSlots = PhotoSlotFrames()
+    @StateObject private var swipeSlots = PhotoSlotFrames()
     @StateObject private var swipeSharing = MediaSharePreparation()
     @State private var albumTarget: MediaSelection?
     @State private var mainInfoTarget: MediaSelection?
@@ -4577,7 +4578,7 @@ struct ContentView: View {
                 .overlay(alignment: .topLeading) {
                     if let selection = inspected {
                         CollectionDetail(library: library, section: inspectedSection, initialID: selection.id,
-                            slots: photoSlots, screenInsets: window.safeAreaInsets,
+                            slots: inspectedSection == .all ? swipeSlots : photoSlots, screenInsets: window.safeAreaInsets,
                             onPage: { viewedID = $0 }, onClose: {
                                 var transaction = Transaction()
                                 transaction.disablesAnimations = true
@@ -4982,15 +4983,42 @@ struct ContentView: View {
             }
         }
         .frame(width: size.width, height: size.height)
+        // Track the stationary deck, never the card's live swipe offset.
+        .background(GeometryReader { geometry in
+            Color.clear.onChange(of: geometry.frame(in: .global), initial: true) { _, frame in
+                swipeSlots.viewport = frame
+                if let id = library.pending.first?.localIdentifier {
+                    swipeSlots.frames = [id: frame]
+                }
+            }
+        })
         .coordinateSpace(name: "swipeDeck")
         .accessibilityElement(children: .contain)
+    }
+
+    private func inspectSwipeCard(_ asset: PHAsset) {
+        guard canChooseSwipeMode, inspected == nil, !showingSwipeModes,
+              albumTarget == nil, mainInfoTarget == nil, playing == nil,
+              Date().timeIntervalSince(cardPinchEnded) > 0.12,
+              library.pending.first?.localIdentifier == asset.localIdentifier else { return }
+        swipeSlots.frames = [asset.localIdentifier: swipeSlots.viewport]
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            inspectedSection = .all
+            inspected = MediaSelection(asset: asset)
+        }
     }
 
     private func mediaCard(asset: PHAsset, depth: Int, size: CGSize) -> some View {
         let front = depth == 0
         let scale: CGFloat = front ? 1 : 1 - CGFloat(depth) * 0.035 + progress * 0.035
         let lift: CGFloat = front ? 0 : CGFloat(depth) * 10 - progress * 10
-        return MediaCard(asset: asset, size: size, zoom: front ? cardZoom : PhotoZoom(), favorite: library.isFavorite(asset), livePlaybackEnabled: front && !cardPinching && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && !showingSettings && albumTarget == nil && mainInfoTarget == nil && playing == nil && !swipeSharing.isPreparing && swipeSharing.payload == nil) { playing = MediaSelection(asset: asset) }
+        return MediaCard(asset: asset, size: size, zoom: front ? cardZoom : PhotoZoom(), favorite: library.isFavorite(asset), livePlaybackEnabled: front && inspected == nil && !cardPinching && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && !showingSettings && albumTarget == nil && mainInfoTarget == nil && playing == nil && !swipeSharing.isPreparing && swipeSharing.payload == nil,
+            isPreviewing: inspectedSection == .all && inspected?.id == asset.localIdentifier,
+            preview: { inspectSwipeCard(asset) }, favoriteTap: { toggleFavorite(asset) }) {
+                playing = MediaSelection(asset: asset)
+            }
             .overlay(alignment: removing ? .topTrailing : .topLeading) {
                 if front && abs(offset.width) >= abs(offset.height) {
                     decisionBadge.opacity(Double(progress))
@@ -5070,7 +5098,7 @@ struct ContentView: View {
             .contentShape(RoundedRectangle(cornerRadius: 28))
             .highPriorityGesture(swipeGesture(for: asset, size: size))
             .overlay {
-                PinchMotionSurface(active: front && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && !showingSettings && albumTarget == nil && mainInfoTarget == nil && playing == nil && !swipeSharing.isPreparing && swipeSharing.payload == nil) { motion in
+                PinchMotionSurface(active: front && inspected == nil && !isDismissing && !isSavingAlbum && !isUpdatingFavorite && !showingSwipeModes && !showingSettings && albumTarget == nil && mainInfoTarget == nil && playing == nil && !swipeSharing.isPreparing && swipeSharing.payload == nil) { motion in
                     if motion.ended { cardPinching = false }
                     else {
                         cardPinching = true
@@ -5080,7 +5108,7 @@ struct ContentView: View {
                 }
             }
             .accessibilityAction(named: Text(L10n.text("Reset zoom"))) { withAnimation { cardZoom = PhotoZoom() } }
-            .simultaneousGesture(TapGesture(count: 2).onEnded { toggleFavorite(asset) })
+            .accessibilityAction(.default) { inspectSwipeCard(asset) }
             .accessibilityAction(named: Text(library.isFavorite(asset) ? L10n.text("Remove from Favorites") : L10n.text("Add to Favorites"))) { toggleFavorite(asset) }
             .accessibilityAction(named: Text(L10n.text("Share"))) { if canChooseSwipeMode { swipeSharing.prepare([asset]) } }
             .accessibilityAction(named: Text(L10n.text("Add to album"))) { openAlbums(for: asset) }
@@ -5446,8 +5474,9 @@ private struct CollectionBrowser: View {
             }
             .scrollDisabled(anchor != nil)
             .simultaneousGesture(selectionDrag)
-            .onChange(of: viewedID) { _, id in
-                guard let id else { return }
+            .onChange(of: viewedID) { previous, id in
+                // Opening a clipped cell should not reposition the grid under it.
+                guard previous != nil, let id else { return }
                 // Keep the current photo's real slot laid out beneath the viewer.
                 if frames[id].map({ slots.viewport.contains($0.insetBy(dx: 1, dy: 1)) }) != true {
                     var transaction = Transaction()
@@ -5599,7 +5628,7 @@ private struct CollectionBrowser: View {
                         Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                             .font(.title2).foregroundStyle(checked ? Color.mint : .white)
                             .background(.black.opacity(0.45), in: Circle()).padding(10)
-                    } else if asset.mediaType == .video {
+                    } else if asset.mediaType == .video && viewedID != asset.localIdentifier {
                         Image(systemName: "play.circle.fill").font(.title).padding(10)
                     }
                 }
@@ -5998,6 +6027,9 @@ private struct MediaCard: View {
     var zoom = PhotoZoom()
     var favorite = false
     var livePlaybackEnabled = true
+    let isPreviewing: Bool
+    let preview: () -> Void
+    let favoriteTap: () -> Void
     let play: () -> Void
 
     var body: some View {
@@ -6008,7 +6040,18 @@ private struct MediaCard: View {
                 .frame(width: size.width, height: size.height)
                 .scaleEffect(zoom.scale)
                 .offset(zoom.offset)
-            if asset.mediaType == .video {
+                .opacity(isPreviewing ? 0 : 1)
+                .contentShape(Rectangle())
+                .simultaneousGesture(
+                    TapGesture(count: 2).exclusively(before: TapGesture())
+                        .onEnded { tap in
+                            switch tap {
+                            case .first: favoriteTap()
+                            case .second: preview()
+                            }
+                        }
+                )
+            if asset.mediaType == .video && !isPreviewing {
                 Button(action: play) {
                     Image(systemName: "play.fill")
                         .font(.system(size: 26, weight: .semibold))
@@ -6565,6 +6608,9 @@ private struct CollectionDetail: View {
         if let album {
             var seen: Set<String> = []
             initialItems = album.assets.filter { seen.insert($0.localIdentifier).inserted }
+        } else if section == .all {
+            // Previewing the top card never consumes or reorders the swipe queue.
+            initialItems = Array(library.pending.prefix(1))
         } else { initialItems = library.items(in: section) }
         _items = State(initialValue: initialItems)
         _itemIndices = State(initialValue: Dictionary(uniqueKeysWithValues: initialItems.enumerated().map { ($0.element.localIdentifier, $0.offset) }))
@@ -6663,7 +6709,7 @@ private struct CollectionDetail: View {
             }
         }
         .onChange(of: library.reviewRevision) { _, _ in
-            guard album == nil, !isRestoring else { return }
+            guard album == nil, section != .all, !isRestoring else { return }
             items = library.items(in: section)
             itemIndices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.localIdentifier, $0.offset) })
             if itemIndices[currentID] == nil, let first = items.first {
@@ -6691,7 +6737,10 @@ private struct CollectionDetail: View {
                 let ids = albumPendingRemovals; albumPendingRemovals.removeAll(); removeAlbumItems(ids)
             }
         }
-        .onChange(of: library.authorization) { _, _ in if album != nil { onClose() } }
+        .onChange(of: library.pending.first?.localIdentifier) { _, id in
+            if section == .all && id != currentID && !closing { onClose() }
+        }
+        .onChange(of: library.authorization) { _, _ in if album != nil || section == .all { onClose() } }
         .sheet(item: $infoTarget) { PhotoInformation(library: library, asset: $0.asset) }
         .sheet(item: $queueReturn, onDismiss: {
             if let request = confirmedReturn {
@@ -6731,18 +6780,20 @@ private struct CollectionDetail: View {
 
     private var viewerActions: some View {
         VStack(spacing: 10) {
-            Text(position).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            if section != .all { Text(position).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
             if album != nil {
                 albumActions
             } else if let current {
                 HStack(spacing: 4) {
-                    Button {
-                        requestCurrentReturn()
-                    } label: {
-                        Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
-                    }.accessibilityLabel(L10n.text("Return to Swipe Queue"))
-                    Spacer(minLength: 8)
-                    if section == .kept {
+                    if section != .all {
+                        Button {
+                            requestCurrentReturn()
+                        } label: {
+                            Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
+                        }.accessibilityLabel(L10n.text("Return to Swipe Queue"))
+                        Spacer(minLength: 8)
+                    }
+                    if section != .removed {
                         Button { toggleViewerFavorite() } label: {
                             Image(systemName: library.isFavorite(current) ? "heart.fill" : "heart")
                                 .foregroundStyle(library.isFavorite(current) ? Color.pink : Color.primary)
@@ -6756,11 +6807,13 @@ private struct CollectionDetail: View {
                         Button { sharing.prepare([current]) } label: {
                             Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
                         }.accessibilityLabel(L10n.text("Share item"))
-                        Spacer(minLength: 8)
+                        if section == .kept { Spacer(minLength: 8) }
                     }
-                    Button(role: .destructive) { confirmation = MediaSelection(asset: current) } label: {
-                        Image(systemName: "trash").foregroundStyle(.red).frame(width: 44, height: 44)
-                    }.accessibilityLabel(L10n.text("Delete item"))
+                    if section != .all {
+                        Button(role: .destructive) { confirmation = MediaSelection(asset: current) } label: {
+                            Image(systemName: "trash").foregroundStyle(.red).frame(width: 44, height: 44)
+                        }.accessibilityLabel(L10n.text("Delete item"))
+                    }
                 }
                 .font(.system(size: 19, weight: .medium)).buttonStyle(.plain).tint(.mint)
                 .padding(.horizontal, 12).padding(.vertical, 5)
@@ -6813,7 +6866,7 @@ private struct CollectionDetail: View {
     }
 
     private func toggleViewerFavorite() {
-        guard !albumInteractionBusy, section == .kept, let current, !isUpdatingMedia, !isDeleting, !isRestoring, !sharing.isPreparing, !transitioning,
+        guard !albumInteractionBusy, section != .removed, let current, !isUpdatingMedia, !isDeleting, !isRestoring, !sharing.isPreparing, !transitioning,
               returnDrag == .zero, abs(pageDrag) < 1, !pinching else { return }
         isUpdatingMedia = true
         Task { @MainActor in

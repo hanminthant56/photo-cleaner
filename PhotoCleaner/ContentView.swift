@@ -691,13 +691,14 @@ private struct PhotoUtilityPage: View {
                             if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
                         } else {
                             var transaction = Transaction(); transaction.disablesAnimations = true
-                            withTransaction(transaction) { selected = MediaSelection(asset: asset) }
+                            withTransaction(transaction) { viewedPhotoID = nil; selected = MediaSelection(asset: asset) }
                         }
                     } label: {
                         SimilarShotThumbnailView(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy)
                             .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
                     }
                     .buttonStyle(.plain).disabled(busy)
+                    .opacity(selected != nil && (viewedPhotoID ?? selected?.id) == asset.localIdentifier ? 0 : 1)
                     .modifier(GridCellFrame(id: asset.localIdentifier)).id(asset.localIdentifier)
                     .accessibilityLabel(asset.mediaType == .video ? L10n.text("Video") : L10n.text("Photo"))
                 }
@@ -1790,12 +1791,13 @@ private struct SimilarShotsPage: View {
                                         if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
                                     } else {
                                         var transaction = Transaction(); transaction.disablesAnimations = true
-                                        withTransaction(transaction) { selected = MediaSelection(asset: asset) }
+                                        withTransaction(transaction) { viewedPhotoID = nil; selected = MediaSelection(asset: asset) }
                                     }
                                 } label: {
                                     SimilarShotThumbnailView(asset: asset, favorite: library.isFavorite(asset), livePlaybackEnabled: !selecting && !busy && selected == nil)
                                         .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
                                 }
+                                .opacity(selected != nil && (viewedPhotoID ?? selected?.id) == asset.localIdentifier ? 0 : 1)
                                 .modifier(GridCellFrame(id: asset.localIdentifier)).id(asset.localIdentifier)
                                 .buttonStyle(.plain).disabled(busy)
                                 .accessibilityLabel(L10n.text("Similar shot"))
@@ -3076,7 +3078,7 @@ private struct AlbumContentsPage: View {
                 if !checked.insert(asset.localIdentifier).inserted { checked.remove(asset.localIdentifier) }
             } else {
                 var transaction = Transaction(); transaction.disablesAnimations = true
-                withTransaction(transaction) { selected = MediaSelection(asset: asset) }
+                withTransaction(transaction) { viewedPhotoID = nil; selected = MediaSelection(asset: asset) }
             }
         } label: {
             GeometryReader { geometry in
@@ -3101,6 +3103,7 @@ private struct AlbumContentsPage: View {
             .aspectRatio(1, contentMode: .fit)
             .modifier(MediaSelectionBadge(selecting: selecting, checked: checked.contains(asset.localIdentifier)))
         }
+        .opacity(selected != nil && (viewedPhotoID ?? selected?.id) == asset.localIdentifier ? 0 : 1)
         .modifier(GridCellFrame(id: asset.localIdentifier)).id(asset.localIdentifier)
         .buttonStyle(.plain).disabled(busy)
         .accessibilityLabel(asset.mediaType == .video ? L10n.text("Video") : L10n.text("Photo"))
@@ -6489,18 +6492,17 @@ private final class PhotoSlotFrames: ObservableObject {
     var viewport: CGRect = .zero
 }
 
-/// Neighbor pages stay inside the photo viewport. Only a downward return drag
-/// expands its lower edge, while the action controls are hidden.
-private struct PhotoPagerVisibleArea: Shape {
-    var downwardExtension: CGFloat
-    var animatableData: CGFloat {
-        get { downwardExtension }
-        set { downwardExtension = newValue }
+/// Gradually clip a partially visible destination at the grid toolbar.
+private struct PhotoGridClip: Shape {
+    var top: CGFloat
+    var bottom: CGFloat
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(top, bottom) }
+        set { top = newValue.first; bottom = newValue.second }
     }
 
     func path(in rect: CGRect) -> Path {
-        Path(CGRect(x: rect.minX, y: rect.minY, width: rect.width,
-                    height: rect.height + max(0, downwardExtension)))
+        Path(CGRect(x: rect.minX, y: top, width: rect.width, height: max(0, bottom - top)))
     }
 }
 
@@ -6537,12 +6539,11 @@ private struct CollectionDetail: View {
     @State private var pageDrag: CGFloat = 0
     @State private var returnDrag: CGSize = .zero
     @State private var viewportFrame: CGRect = .zero
-    @State private var returningAsset: PHAsset?
-    @State private var returnFrame: CGRect = .zero
-    @State private var returnClipFrame: CGRect = .zero
-    @State private var returnBackdrop: Double = 0
+    @State private var thumbnailFrame: CGRect?
     @State private var opening = false
-    @State private var openingStarted = false
+    @State private var closing = false
+    @State private var dragAxis: Axis?
+    @GestureState private var dragging = false
     @State private var zoom = PhotoZoom()
     @State private var pinching = false
     @State private var pinchEnded = Date.distantPast
@@ -6567,12 +6568,10 @@ private struct CollectionDetail: View {
         } else { initialItems = library.items(in: section) }
         _items = State(initialValue: initialItems)
         _itemIndices = State(initialValue: Dictionary(uniqueKeysWithValues: initialItems.enumerated().map { ($0.element.localIdentifier, $0.offset) }))
-        if !UIAccessibility.isReduceMotionEnabled, slots.viewport.width > 0,
-           let source = slots.frames[initialID], source.width > 0,
-           let asset = initialItems.first(where: { $0.localIdentifier == initialID }) {
-            _returningAsset = State(initialValue: asset)
-            _returnFrame = State(initialValue: source)
-            _returnClipFrame = State(initialValue: slots.viewport)
+        if !UIAccessibility.isReduceMotionEnabled,
+           let source = slots.frames[initialID], slots.viewport.intersects(source),
+           !source.isEmpty, initialItems.contains(where: { $0.localIdentifier == initialID }) {
+            _thumbnailFrame = State(initialValue: source)
             _opening = State(initialValue: true)
         }
     }
@@ -6581,7 +6580,18 @@ private struct CollectionDetail: View {
         guard let index = itemIndices[currentID], items.indices.contains(index) else { return nil }
         return items[index]
     }
-    private var chromeVisible: Bool { returnDrag.height < 1 && returningAsset == nil }
+    private var transitioning: Bool { opening || closing }
+    private var progress: CGFloat {
+        min(1, max(0, returnDrag.height / max(180, viewportFrame.height * 0.55)))
+    }
+    private var chromeOpacity: Double {
+        thumbnailFrame != nil || closing ? 0 : Double(max(0, 1 - progress * 3))
+    }
+    private var backdropOpacity: Double {
+        thumbnailFrame != nil || closing ? 0 : Double(1 - progress * 0.88)
+    }
+    private var chromeVisible: Bool { !transitioning && returnDrag.height == 0 }
+
     private var position: String {
         guard let index = itemIndices[currentID] else { return "" }
         return L10n.text("\(index + 1) of \(items.count)") + (albumHasMore ? "+" : "")
@@ -6589,7 +6599,7 @@ private struct CollectionDetail: View {
 
     private var detailContent: some View {
         ZStack {
-            Color.black.opacity(returningAsset == nil ? max(0, 1 - Double(returnDrag.height / 400)) : returnBackdrop).ignoresSafeArea()
+            Color.black.opacity(backdropOpacity).ignoresSafeArea()
             VStack(spacing: 16) {
                 HStack(spacing: 8) {
                     Button(L10n.text("Done")) { returnToSlot() }
@@ -6614,7 +6624,7 @@ private struct CollectionDetail: View {
                         .disabled(current == nil)
                     }
                 }.padding(.horizontal, 20)
-                    .opacity(chromeVisible ? 1 : 0)
+                    .opacity(chromeOpacity)
                     .allowsHitTesting(chromeVisible)
                 if items.isEmpty && album != nil {
                     ProgressView(L10n.text("Loading photos…"))
@@ -6628,36 +6638,18 @@ private struct CollectionDetail: View {
                     pager.allowsHitTesting(!albumInteractionBusy)
                 }
                 viewerActions
-                .opacity(chromeVisible ? 1 : 0)
+                .opacity(chromeOpacity)
                 .allowsHitTesting(chromeVisible)
             }
             .padding(.top, screenInsets.top + 16)
             .padding(.bottom, screenInsets.bottom + 16)
             .padding(.leading, screenInsets.leading)
             .padding(.trailing, screenInsets.trailing)
-            .opacity(returningAsset == nil ? 1 : 0)
-            .disabled(isDeleting || isRestoring || isUpdatingMedia || sharing.isPreparing || returningAsset != nil)
+            .disabled(isDeleting || isRestoring || isUpdatingMedia || sharing.isPreparing || transitioning)
             .overlay { if isDeleting { ProgressView(L10n.text("Deleting…")).padding().background(.regularMaterial, in: Capsule()) } }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
-        .overlay {
-            GeometryReader { geometry in
-                if let returningAsset {
-                    let origin = geometry.frame(in: .global).origin
-                    AssetThumbnail(asset: returningAsset, target: CGSize(width: 1200, height: 1600), livePlaybackEnabled: false)
-                        .frame(width: max(1, returnFrame.width), height: max(1, returnFrame.height))
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
-                        .position(x: returnFrame.midX - origin.x, y: returnFrame.midY - origin.y)
-                        .mask {
-                            Rectangle()
-                                .frame(width: max(1, returnClipFrame.width), height: max(1, returnClipFrame.height))
-                                .position(x: returnClipFrame.midX - origin.x, y: returnClipFrame.midY - origin.y)
-                        }
-                        .allowsHitTesting(false)
-                }
-            }
-        }
         .onChange(of: currentID) { _, id in
             zoom = PhotoZoom(); returnDrag = .zero; favoriteFeedback = nil; onPage(id)
             if album != nil { Task { await prefetchAlbum() } }
@@ -6786,7 +6778,7 @@ private struct CollectionDetail: View {
 
     private func restoreCurrentAndAdvance() {
         guard let asset = current, !isRestoring, !isDeleting, !isUpdatingMedia,
-              !sharing.isPreparing, returningAsset == nil, confirmation == nil else { return }
+              !sharing.isPreparing, !transitioning, confirmation == nil else { return }
         let index = currentIndex
         let nextIndex = index + 1 < items.count ? index + 1 : (index > 0 ? index - 1 : nil)
         let nextID = nextIndex.map { items[$0].localIdentifier }
@@ -6821,7 +6813,7 @@ private struct CollectionDetail: View {
     }
 
     private func toggleViewerFavorite() {
-        guard !albumInteractionBusy, section == .kept, let current, !isUpdatingMedia, !isDeleting, !isRestoring, !sharing.isPreparing, returningAsset == nil,
+        guard !albumInteractionBusy, section == .kept, let current, !isUpdatingMedia, !isDeleting, !isRestoring, !sharing.isPreparing, !transitioning,
               returnDrag == .zero, abs(pageDrag) < 1, !pinching else { return }
         isUpdatingMedia = true
         Task { @MainActor in
@@ -6867,8 +6859,18 @@ private struct CollectionDetail: View {
                 }
             }
             .frame(width: width, height: geometry.size.height)
-            .clipShape(PhotoPagerVisibleArea(downwardExtension: max(0, returnDrag.height)))
+            // Clip adjacent pages before moving the pager. The image and its
+            // overlays stay mounted at a fixed resolution through both gestures.
+            .clipped()
+            .scaleEffect(photoScale(in: geometry.size))
+            .offset(photoOffset(in: geometry.frame(in: .global)))
+            .clipShape(gridClip(in: geometry.frame(in: .global)))
+            .opacity(closing && thumbnailFrame == nil ? 0 : 1)
+            .frame(width: width, height: geometry.size.height)
             .contentShape(Rectangle())
+            .onChange(of: dragging) { _, active in
+                if !active && dragAxis != nil { resetDrag() }
+            }
             .onAppear {
                 viewportFrame = geometry.frame(in: .global)
                 animateOpening()
@@ -6881,7 +6883,7 @@ private struct CollectionDetail: View {
                 // Keep the current asset and zoomed region, independent of the
                 // changed page width. Normal rotation never reopens the viewer.
                 zoom.resize(from: oldSize, to: newSize)
-                if !isRestoring && returningAsset == nil && !opening {
+                if !isRestoring && !transitioning {
                     pageDrag = 0
                     returnDrag = .zero
                 }
@@ -6896,7 +6898,7 @@ private struct CollectionDetail: View {
                 }
             }
             .overlay {
-                PinchMotionSurface(active: !albumInteractionBusy && !isDeleting && !isRestoring && !isUpdatingMedia && !sharing.isPreparing && returningAsset == nil && confirmation == nil && playing == nil) { motion in
+                PinchMotionSurface(active: !albumInteractionBusy && !isDeleting && !isRestoring && !isUpdatingMedia && !sharing.isPreparing && !transitioning && confirmation == nil && playing == nil) { motion in
                     if motion.ended { pinching = false }
                     else {
                         pinching = true
@@ -6913,94 +6915,104 @@ private struct CollectionDetail: View {
         }
     }
 
+    private func gridClip(in frame: CGRect) -> PhotoGridClip {
+        if thumbnailFrame != nil && !slots.viewport.isEmpty {
+            return PhotoGridClip(top: slots.viewport.minY - frame.minY, bottom: slots.viewport.maxY - frame.minY)
+        }
+        return PhotoGridClip(top: -frame.height, bottom: frame.height * 2)
+    }
+
+    private func photoScale(in size: CGSize) -> CGFloat {
+        guard !reduceMotion else { return 1 }
+        guard let slot = thumbnailFrame, let asset = current else {
+            return 1 - 0.24 * progress
+        }
+        // Both grid and viewer aspect-fit the original into different boxes.
+        let w = CGFloat(max(1, asset.pixelWidth))
+        let h = CGFloat(max(1, asset.pixelHeight))
+        let full = min(max(1, size.width - 32) / w, max(1, size.height) / h)
+        return min(slot.width / w, slot.height / h) / full
+    }
+
+    private func photoOffset(in frame: CGRect) -> CGSize {
+        guard !reduceMotion else { return .zero }
+        guard let slot = thumbnailFrame else { return returnDrag }
+        return CGSize(width: slot.midX - frame.midX, height: slot.midY - frame.midY)
+    }
+
+    private func resetDrag() {
+        dragAxis = nil
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.32)) {
+            pageDrag = 0
+            returnDrag = .zero
+        }
+    }
+
     private func pageGesture(size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .named("detailViewport"))
+        DragGesture(minimumDistance: 5, coordinateSpace: .named("detailViewport"))
+            .updating($dragging) { _, active, _ in active = true }
             .onChanged { value in
-                guard !albumInteractionBusy, !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
+                guard !albumInteractionBusy, !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, !transitioning, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
                 if zoom.scale > 1.01 { zoom.pan(value.translation, in: size); return }
-                if value.translation.height > abs(value.translation.width) {
-                    pageDrag = 0
-                    returnDrag = CGSize(width: value.translation.width * 0.35, height: value.translation.height)
-                    return
+                let delta = value.translation
+                if dragAxis == nil {
+                    dragAxis = abs(delta.height) > abs(delta.width) ? .vertical : .horizontal
                 }
-                guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                returnDrag = .zero
-                let translation = value.translation.width
-                let beyondEdge = (currentIndex == 0 && translation > 0) || (currentIndex == items.count - 1 && translation < 0)
-                pageDrag = beyondEdge ? translation * 0.2 : translation
+                if dragAxis == .vertical {
+                    let down = max(0, delta.height)
+                    returnDrag = CGSize(width: delta.width * min(1, down / 60), height: down)
+                } else {
+                    let beyondEdge = (currentIndex == 0 && delta.width > 0) || (currentIndex == items.count - 1 && delta.width < 0)
+                    pageDrag = beyondEdge ? delta.width * 0.2 : delta.width
+                }
             }
             .onEnded { value in
-                guard !albumInteractionBusy, !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
+                let axis = dragAxis
+                dragAxis = nil
+                guard !albumInteractionBusy, !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, !transitioning, confirmation == nil, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { resetDrag(); return }
                 if zoom.scale > 1.01 { zoom.finishPan(); return }
-                let translation = value.translation
-                let predicted = value.predictedEndTranslation.width
-                if translation.height > abs(translation.width),
-                   translation.height > 72 || (translation.height > 20 && value.predictedEndTranslation.height > 150) {
+                let delta = value.translation
+                let predicted = value.predictedEndTranslation
+                if axis == .vertical, delta.height > 0, value.velocity.height > -100,
+                   progress >= 0.36 || (delta.height > 16 && predicted.height > 155) {
                     returnToSlot()
-                } else if abs(translation.width) > abs(translation.height),
-                   abs(translation.width) > 45 || (abs(translation.width) > 20 && abs(predicted) > 130) {
-                    animatePage(translation.width < 0 ? 1 : -1)
+                } else if axis == .horizontal,
+                          abs(delta.width) > 45 || (abs(delta.width) > 20 && abs(predicted.width) > 130) {
+                    animatePage(delta.width < 0 ? 1 : -1)
                 } else {
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.9)) {
-                        pageDrag = 0
-                        returnDrag = .zero
-                    }
+                    resetDrag()
                 }
             }
     }
 
     private func animateOpening() {
-        guard opening, !openingStarted, viewportFrame.width > 32, viewportFrame.height > 0 else { return }
-        openingStarted = true
-        let target = viewportFrame.insetBy(dx: 16, dy: 0)
+        guard opening, thumbnailFrame != nil, viewportFrame.width > 32, viewportFrame.height > 0 else { return }
         DispatchQueue.main.async {
-            withAnimation(.easeOut(duration: 0.24), completionCriteria: .logicallyComplete) {
-                returnFrame = target
-                returnClipFrame = slots.viewport.union(viewportFrame)
-                returnBackdrop = 1
+            guard opening, thumbnailFrame != nil else { return }
+            withAnimation(.smooth(duration: 0.32)) {
+                thumbnailFrame = nil
             } completion: {
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    opening = false
-                    returningAsset = nil
-                }
+                opening = false
             }
         }
     }
 
     private func returnToSlot() {
-        guard !albumInteractionBusy, !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, returningAsset == nil, confirmation == nil else { return }
-        guard !reduceMotion, let asset = current,
-              let target = slots.frames[asset.localIdentifier], target.width > 0,
-              viewportFrame.width > 0, slots.viewport.width > 0 else { onClose(); return }
-        let base = viewportFrame.insetBy(dx: 16, dy: 0)
-        let scale = max(0.75, 1 - returnDrag.height / 1800)
-        let start = CGRect(x: base.midX - base.width * scale / 2 + returnDrag.width,
-                           y: base.midY - base.height * scale / 2 + returnDrag.height,
-                           width: base.width * scale, height: base.height * scale)
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            returnFrame = start
-            returnClipFrame = slots.viewport.union(start)
-            returnBackdrop = max(0, 1 - Double(returnDrag.height / 400))
-            returningAsset = asset
+        guard !albumInteractionBusy, !isDeleting, !isRestoring, !isUpdatingMedia, !sharing.isPreparing, !transitioning, confirmation == nil else { return }
+        let target: CGRect? = slots.frames[currentID].flatMap { frame in
+            !reduceMotion && !frame.isEmpty && slots.viewport.intersects(frame) ? frame : nil
         }
-        // Only this temporary return image changes frame. Normal pages never
-        // participate in thumbnail geometry or change size while browsing.
-        DispatchQueue.main.async {
-            withAnimation(.easeOut(duration: 0.22), completionCriteria: .logicallyComplete) {
-                returnFrame = target
-                returnClipFrame = slots.viewport
-                returnBackdrop = 0
-            } completion: { onClose() }
-        }
+        // Animate from the live drag transform. Missing cells and Reduce Motion
+        // use a crossfade, including when a lazy grid hasn't laid out a page yet.
+        withAnimation(target == nil ? .easeOut(duration: 0.18) : .smooth(duration: 0.31)) {
+            closing = true
+            thumbnailFrame = target
+        } completion: { onClose() }
     }
 
     private func animatePage(_ step: Int) {
         let next = currentIndex + step
-        guard items.indices.contains(next), !albumInteractionBusy, !isDeleting, !isRestoring, returningAsset == nil, confirmation == nil else {
+        guard items.indices.contains(next), !albumInteractionBusy, !isDeleting, !isRestoring, !transitioning, confirmation == nil else {
             withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.92)) { pageDrag = 0 }
             return
         }
@@ -7019,11 +7031,9 @@ private struct CollectionDetail: View {
 
     private func detailPage(_ asset: PHAsset, size: CGSize) -> some View {
         ZStack {
-            AssetThumbnail(asset: asset, target: CGSize(width: 1200, height: 1600), livePlaybackEnabled: asset.localIdentifier == currentID && returningAsset == nil && !pinching && !albumInteractionBusy && !isDeleting && !isRestoring && !isUpdatingMedia && !sharing.isPreparing && infoTarget == nil && albumSelection == nil && confirmation == nil && playing == nil)
+            AssetThumbnail(asset: asset, target: CGSize(width: 1200, height: 1600), livePlaybackEnabled: asset.localIdentifier == currentID && !transitioning && !pinching && !albumInteractionBusy && !isDeleting && !isRestoring && !isUpdatingMedia && !sharing.isPreparing && infoTarget == nil && albumSelection == nil && confirmation == nil && playing == nil)
                 .frame(width: max(0, size.width - 32), height: size.height)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
-                .scaleEffect(asset.localIdentifier == currentID && !reduceMotion ? max(0.75, 1 - returnDrag.height / 1800) : 1)
-                .offset(asset.localIdentifier == currentID && !reduceMotion ? returnDrag : .zero)
                 .scaleEffect(asset.localIdentifier == currentID ? zoom.scale : 1)
                 .offset(asset.localIdentifier == currentID ? zoom.offset : .zero)
             if asset.mediaType == .video {
@@ -7038,7 +7048,7 @@ private struct CollectionDetail: View {
 
     private var albumInteractionBusy: Bool { albumBusy || albumReconciling }
     private var albumCanUpdate: Bool {
-        !albumInteractionBusy && !isUpdatingMedia && infoTarget == nil && playing == nil && returningAsset == nil
+        !albumInteractionBusy && !isUpdatingMedia && infoTarget == nil && playing == nil && !transitioning
     }
     @ViewBuilder private var albumActions: some View {
         if let album, let current {

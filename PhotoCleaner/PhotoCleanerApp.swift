@@ -80,7 +80,10 @@ struct PhotoCleanerApp: App {
             ContentView()
                 .environment(\.locale, AppLanguage.resolve(appLanguage).locale)
                 .environmentObject(reminders)
-                .task { reminders.recordOpen() }
+                .task {
+                    if UIApplication.shared.applicationState == .active { reminders.recordOpen() }
+                    else { reminders.refresh() }
+                }
                 .onChange(of: appLanguage) { _, _ in reminders.refresh() }
                 .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
                     if UIApplication.shared.applicationState == .active { reminders.recordOpen() }
@@ -103,6 +106,7 @@ struct PhotoCleanerApp: App {
 /// launches cannot lose a tap before ContentView mounts.
 private final class RewindNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UtilityBackgroundWork.register()
         UNUserNotificationCenter.current().delegate = self
         return true
     }

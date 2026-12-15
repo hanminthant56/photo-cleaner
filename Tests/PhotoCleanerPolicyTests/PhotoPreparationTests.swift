@@ -3,22 +3,27 @@ import Foundation
 @testable import PhotoCleanerPolicies
 
 final class PhotoPreparationTests: XCTestCase {
-    func testOpeningAnUnfinishedCollectionStartsWithoutTheLaunchDelay() {
+    func testBackgroundCoordinatorStartsUnfinishedWorkWithoutDuplicateWorkers() {
         XCTAssertTrue(PhotoPreparationPolicy.shouldStart(running: false, finished: false,
-            unavailable: 0, onDemand: true, lastFinished: nil, now: Date()))
+            unavailable: 0, allowRetry: true, lastFinished: nil, now: Date()))
         XCTAssertFalse(PhotoPreparationPolicy.shouldStart(running: true, finished: false,
-            unavailable: 0, onDemand: true, lastFinished: nil, now: Date()))
+            unavailable: 0, allowRetry: true, lastFinished: nil, now: Date()))
     }
-    func testUnavailablePreviewsCanRetryOnReopenAfterCooldown() {
+    func testInterruptedPassResumesBeforeTheUnavailablePreviewRetryCooldown() {
+        let now = Date(timeIntervalSince1970: 100)
+        XCTAssertTrue(PhotoPreparationPolicy.shouldStart(running: false, finished: false,
+            unavailable: 2, allowRetry: false, lastFinished: now, now: now))
+    }
+    func testUnavailablePreviewsCanRetryOnLifecycleResumeAfterCooldown() {
         let completed = Date(timeIntervalSince1970: 100)
         XCTAssertFalse(PhotoPreparationPolicy.shouldStart(running: false, finished: true,
-            unavailable: 2, onDemand: true, lastFinished: completed, now: completed.addingTimeInterval(29)))
+            unavailable: 2, allowRetry: true, lastFinished: completed, now: completed.addingTimeInterval(29)))
         XCTAssertTrue(PhotoPreparationPolicy.shouldStart(running: false, finished: true,
-            unavailable: 2, onDemand: true, lastFinished: completed, now: completed.addingTimeInterval(30)))
+            unavailable: 2, allowRetry: true, lastFinished: completed, now: completed.addingTimeInterval(30)))
         XCTAssertFalse(PhotoPreparationPolicy.shouldStart(running: false, finished: true,
-            unavailable: 2, onDemand: false, lastFinished: completed, now: completed.addingTimeInterval(60)))
+            unavailable: 2, allowRetry: false, lastFinished: completed, now: completed.addingTimeInterval(60)))
         XCTAssertFalse(PhotoPreparationPolicy.shouldStart(running: false, finished: true,
-            unavailable: 0, onDemand: true, lastFinished: completed, now: completed.addingTimeInterval(60)))
+            unavailable: 0, allowRetry: true, lastFinished: completed, now: completed.addingTimeInterval(60)))
     }
     func testLateScanCannotEraseNewerActivityButCanUpdateOtherCategories() {
         var versions = PhotoUtilitySnapshotVersions()

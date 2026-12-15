@@ -8,6 +8,7 @@ import MapKit
 import ImageIO
 import UniformTypeIdentifiers
 import Vision
+import BackgroundTasks
 
 private enum LibrarySection: String, CaseIterable, Hashable {
     case all = "All Photos"
@@ -48,15 +49,14 @@ private enum PhotoPreparationRuntime {
     static var canRun: Bool { pauseMessage == nil }
 }
 
-private extension PhotoPreparationProgress {
-    var label: String { total > 0 ? L10n.text("Checking \(checked) of \(total)") : L10n.text("Updating quietly…") }
-}
-
 /// Serializes expensive per-photo analysis across all utilities and Similar Shots.
 private actor PhotoAnalysisGate {
     static let shared = PhotoAnalysisGate()
     private var occupied = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private let clock = ContinuousClock()
+    private var interactionUntil: ContinuousClock.Instant?
+    func yieldToInteraction() { interactionUntil = clock.now.advanced(by: .milliseconds(600)) }
     func perform<T>(_ operation: @Sendable () async throws -> T) async throws -> T {
         if occupied { await withCheckedContinuation { waiters.append($0) } }
         else { occupied = true }
@@ -64,8 +64,21 @@ private actor PhotoAnalysisGate {
             if waiters.isEmpty { occupied = false }
             else { waiters.removeFirst().resume() }
         }
+        while let until = interactionUntil, clock.now < until {
+            try await Task.sleep(for: .milliseconds(120))
+        }
         try Task.checkCancellation()
         return try await operation()
+    }
+}
+
+/// Lets native scrolling/dragging proceed without competing with the next
+/// analysis request. The current bounded request finishes before yielding.
+private struct AnalysisInteractionYield: ViewModifier {
+    func body(content: Content) -> some View {
+        content.simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { _ in
+            Task { await PhotoAnalysisGate.shared.yieldToInteraction() }
+        })
     }
 }
 
@@ -483,16 +496,19 @@ private actor PhotoUtilityIndex {
 
 @MainActor
 private final class PhotoUtilitiesModel: ObservableObject {
+    static let shared = PhotoUtilitiesModel()
     @Published private(set) var revision = 0
     @Published private(set) var running = false
     @Published private(set) var finished = false
     @Published private(set) var progress = PhotoPreparationProgress()
     private var lastFinished: Date?
+    private var invalidatedDuringRun = false
     private(set) var lists: PhotoUtilityIndex.Snapshot = [:]
     let worker = PhotoUtilityIndex()
     private var loaded = false
     private var restoreTask: Task<PhotoUtilityIndex.Update, Never>?
     private var task: Task<Void, Never>?
+    private var stoppedTask: Task<Void, Never>?
     private var token = UUID()
     private var removed: Set<String> = []
     private var versions = PhotoUtilitySnapshotVersions()
@@ -503,7 +519,8 @@ private final class PhotoUtilitiesModel: ObservableObject {
         if !accepted.isEmpty { revision += 1 }
     }
     func restore() async {
-        guard !loaded else { return }
+        await stoppedTask?.value
+        guard !loaded, task == nil else { return }
         let pending: Task<PhotoUtilityIndex.Update, Never>
         if let restoreTask { pending = restoreTask }
         else { let worker = worker; pending = Task(priority: .utility) { await worker.snapshot() }; restoreTask = pending }
@@ -511,16 +528,19 @@ private final class PhotoUtilitiesModel: ObservableObject {
         guard !loaded else { return }
         loaded = true; restoreTask = nil; apply(value)
     }
-    func prepare(onDemand: Bool = false) {
+    func prepare(allowRetry: Bool = false) {
         guard PhotoPreparationRuntime.canRun,
               PhotoPreparationPolicy.shouldStart(running: task != nil, finished: finished, unavailable: progress.unavailable,
-                onDemand: onDemand, lastFinished: lastFinished, now: Date()) else { return }
-        finished = false; progress = PhotoPreparationProgress()
+                allowRetry: allowRetry, lastFinished: lastFinished, now: Date()) else { return }
+        finished = false; progress = PhotoPreparationProgress(); invalidatedDuringRun = false
         let id = UUID(); token = id; running = true
         LaunchDiagnostics.mark("Utility preparation started")
         let worker = worker
+        let stopped = stoppedTask
         task = Task(priority: .utility) { [weak self] in
+            await stopped?.value
             do {
+                try Task.checkCancellation()
                 let final = try await worker.scan(update: { [weak self] snapshot in
                     Task { @MainActor [weak self] in guard let self, self.token == id, self.running else { return }; self.apply(snapshot) }
                 }, progress: { [weak self] progress in
@@ -532,15 +552,27 @@ private final class PhotoUtilitiesModel: ObservableObject {
                 let completedProgress = await worker.progressSnapshot()
                 guard let self, self.token == id else { return }
                 self.progress = completedProgress
-                self.apply(final); self.running = false; self.finished = true; self.lastFinished = Date(); self.task = nil
+                self.apply(final); self.running = false; self.finished = !self.invalidatedDuringRun; self.invalidatedDuringRun = false; self.lastFinished = Date(); self.task = nil
                 LaunchDiagnostics.mark("Utility preparation finished")
             } catch {
                 guard let self, self.token == id else { return }; self.running = false; self.task = nil
             }
         }
     }
+    func invalidate() {
+        if task != nil { invalidatedDuringRun = true }
+        else { finished = false }
+    }
+    func pauseAndSave() async {
+        let pending = task ?? stoppedTask
+        pause()
+        await pending?.value
+        await worker.flush()
+    }
     func pause(invalidate: Bool = false) {
-        token = UUID(); task?.cancel(); task = nil; running = false
+        token = UUID()
+        if let task { task.cancel(); stoppedTask = task }
+        task = nil; running = false
         if invalidate { finished = false }
     }
     func activity(_ kind: PhotoUtility, ids: [String]) {
@@ -601,7 +633,7 @@ private struct PhotoUtilityPage: View {
             if kind.analyzesPhotos && index.running {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(index.progress.label).font(.caption).foregroundStyle(.secondary)
+                    Text(L10n.text("Updating quietly…")).font(.caption).foregroundStyle(.secondary)
                 }.padding(.horizontal, 16)
             }
             if kind.analyzesPhotos, !index.finished, let message = PhotoPreparationRuntime.pauseMessage {
@@ -642,6 +674,7 @@ private struct PhotoUtilityPage: View {
                 ProgressView().padding().task { await loadMore() }
             }
         }
+        .modifier(AnalysisInteractionYield())
         .modifier(GridDragSelection(ids: assets.map(\.localIdentifier), enabled: selecting && !busy, checked: $checked))
         .safeAreaInset(edge: .bottom) {
             if selecting {
@@ -693,9 +726,7 @@ private struct PhotoUtilityPage: View {
         }
         .task(id: "\(scenePhase)-\(library.libraryChangeRevision)") {
             guard scenePhase == .active, library.hasAccess else { return }
-            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
             await index.restore(); await refresh()
-            if kind.analyzesPhotos { index.prepare(onDemand: true) }
         }
         .onChange(of: index.revision) { _, _ in
             if !selecting && !busy && selected == nil && !showingPicker && snapshot != index.ids(for: kind) { Task { await refresh() } }
@@ -878,6 +909,27 @@ private final class SimilarShotThumbnail: @unchecked Sendable {
 private actor SimilarShotScanner {
     private var lastProgress = PhotoPreparationProgress()
     func progressSnapshot() -> PhotoPreparationProgress { lastProgress }
+    private struct Checkpoint: Codable {
+        let firstID: String?
+        var lastID: String?
+        var captured: Double?
+        var unavailable = 0
+        let librarySignature: String?
+    }
+    private func checkpoint() -> Checkpoint? {
+        guard let url = Self.cacheURL("cursor"), let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Checkpoint.self, from: data)
+    }
+    private func saveCheckpoint(_ checkpoint: Checkpoint?) {
+        guard let url = Self.cacheURL("cursor") else { return }
+        let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard authorization == .authorized || authorization == .limited else {
+            try? FileManager.default.removeItem(at: url); return
+        }
+        if let checkpoint, let data = try? JSONEncoder().encode(checkpoint) {
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } else { try? FileManager.default.removeItem(at: url) }
+    }
     struct Record: Codable {
         let id: String
         let modified: Double
@@ -893,8 +945,24 @@ private actor SimilarShotScanner {
     private var loaded = false
     private let recordLimit = 2048
     private static func cacheURL(_ name: String) -> URL? {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("PhotoCleaner-similar-v1-" + name + ".json")
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        var directory = support.appendingPathComponent("Keepora-similar-v1", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: directory.path) {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            var values = URLResourceValues(); values.isExcludedFromBackup = true
+            try? directory.setResourceValues(values)
+        }
+        let destination = directory.appendingPathComponent(name + ".json")
+        if !FileManager.default.fileExists(atPath: destination.path),
+           let old = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("PhotoCleaner-similar-v1-" + name + ".json"),
+           let data = try? Data(contentsOf: old) {
+            if (try? data.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])) != nil {
+                try? FileManager.default.removeItem(at: old)
+            }
+        }
+        return destination
     }
     private func modified(_ asset: PHAsset) -> Double { asset.modificationDate?.timeIntervalSince1970 ?? 0 }
 
@@ -923,7 +991,7 @@ private actor SimilarShotScanner {
     }
     func resetCache() {
         records.removeAll(); order.removeAll(); loaded = false
-        for name in ["groups", "features"] {
+        for name in ["groups", "features", "cursor"] {
             if let url = Self.cacheURL(name) { try? FileManager.default.removeItem(at: url) }
         }
     }
@@ -931,8 +999,8 @@ private actor SimilarShotScanner {
         let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard authorization == .authorized || authorization == .limited else { resetCache(); return }
         let saved = groups.map { SavedGroup(members: $0.assets.map { SavedMember(id: $0.localIdentifier, modified: modified($0)) }) }
-        if let url = Self.cacheURL("groups"), let data = try? JSONEncoder().encode(saved) { try? data.write(to: url, options: .atomic) }
-        if let url = Self.cacheURL("features"), let data = try? JSONEncoder().encode(order.compactMap { records[$0] }) { try? data.write(to: url, options: .atomic) }
+        if let url = Self.cacheURL("groups"), let data = try? JSONEncoder().encode(saved) { try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
+        if let url = Self.cacheURL("features"), let data = try? JSONEncoder().encode(order.compactMap { records[$0] }) { try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
     }
 
     private func fingerprint(_ image: CGImage) -> UInt64? {
@@ -965,14 +1033,34 @@ private actor SimilarShotScanner {
     }
 
     func scan(seed: [SimilarShotGroup], update: @escaping @Sendable ([SimilarShotGroup], Int, Int) -> Void,
-              progress: @escaping @Sendable (PhotoPreparationProgress) -> Void) async throws -> [SimilarShotGroup] {
+              progress: @escaping @Sendable (PhotoPreparationProgress) -> Void) async throws -> (groups: [SimilarShotGroup], requiresAnotherPass: Bool) {
         loadRecords()
+        let librarySignature = await UtilityLibrarySignature.current()
         let options = PHFetchOptions()
         options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         options.wantsIncrementalChangeDetails = false
         let result = PHAsset.fetchAssets(with: options)
         let total = result.count
+        let firstID = result.firstObject?.localIdentifier
+        let savedCheckpoint = checkpoint()
+        var cursor = savedCheckpoint ?? Checkpoint(firstID: firstID, librarySignature: librarySignature)
+        var start = 0
+        if let lastID = cursor.lastID,
+           let asset = PHAsset.fetchAssets(withLocalIdentifiers: [lastID], options: nil).firstObject {
+            let index = result.index(of: asset)
+            if index != NSNotFound { start = min(index + 1, total) }
+        }
+        if start == 0, cursor.lastID != nil, let captured = cursor.captured {
+            var lower = 0, upper = total
+            while lower < upper {
+                let middle = (lower + upper) / 2
+                let date = result.object(at: middle).creationDate?.timeIntervalSince1970 ?? -.greatestFiniteMagnitude
+                if date > captured { lower = middle + 1 } else { upper = middle }
+            }
+            start = lower // Recheck equal-date ties rather than skipping them.
+        }
+        var completed = false
         var members: [String: PHAsset] = [:]
         var clusters = SimilarShotClusters(seed.map { $0.assets.map(\.localIdentifier) })
         for group in seed { for asset in group.assets { members[asset.localIdentifier] = asset } }
@@ -984,15 +1072,18 @@ private actor SimilarShotScanner {
         }
         var current = seed
         // Persist partial progress too, so leaving the app never loses found matches.
-        defer { save(current) }
-        update(current, 0, total)
+        defer {
+            current = groups(); save(current)
+            saveCheckpoint(completed ? nil : cursor)
+        }
+        update(current, start, total)
         var observations: [String: VNFeaturePrintObservation] = [:]
         var bands: [UInt64: Set<String>] = [:]
         for record in records.values { for key in SimilarShotCandidatePolicy.bandKeys(record.hash) { bands[key, default: []].insert(record.id) } }
         var changed = false
-        var status = PhotoPreparationProgress(total: total)
+        var status = PhotoPreparationProgress(checked: start, total: total, unavailable: cursor.unavailable)
         lastProgress = status; progress(status)
-        for index in 0..<total {
+        for index in start..<total {
             try Task.checkCancellation()
             // Throttle even unavailable/cloud-only previews, not just matches.
             try await Task.sleep(for: .milliseconds(20))
@@ -1007,6 +1098,8 @@ private actor SimilarShotScanner {
                 try Task.checkCancellation()
                 guard let (fresh, observation) = analyzed else {
                     status.checked = index + 1; status.unavailable += 1
+                    cursor.lastID = id; cursor.captured = asset.creationDate?.timeIntervalSince1970; cursor.unavailable = status.unavailable
+                    if index % 24 == 0 { current = groups(); save(current); saveCheckpoint(cursor) }
                     if index % 8 == 0 || index + 1 == total { lastProgress = status; progress(status) }
                     continue
                 }
@@ -1048,6 +1141,8 @@ private actor SimilarShotScanner {
             }
             if observations.count > 128 { observations.removeAll(keepingCapacity: true) }
             status.checked = index + 1
+            cursor.lastID = id; cursor.captured = asset.creationDate?.timeIntervalSince1970; cursor.unavailable = status.unavailable
+            if index % 24 == 0 { current = groups(); save(current); saveCheckpoint(cursor) }
             if index % 8 == 0 || index + 1 == total { lastProgress = status; progress(status) }
             if changed && (index % 8 == 0 || index + 1 == total) {
                 current = groups(); update(current, index + 1, total); changed = false
@@ -1055,26 +1150,34 @@ private actor SimilarShotScanner {
         }
         current = groups()
         lastProgress = status; progress(status)
-        return current
+        completed = true
+        let newest = PHFetchOptions(); newest.predicate = options.predicate
+        newest.sortDescriptors = options.sortDescriptors; newest.fetchLimit = 1
+        let newestID = PHAsset.fetchAssets(with: newest).firstObject?.localIdentifier
+        return (current, cursor.firstID != firstID || newestID != firstID || cursor.librarySignature != librarySignature)
     }
 }
 
 @MainActor
 private final class SimilarShotsModel: ObservableObject {
+    static let shared = SimilarShotsModel()
     @Published var groups: [SimilarShotGroup] = []
     @Published private(set) var running = false
     @Published private(set) var finished = false
     @Published private(set) var progress = PhotoPreparationProgress()
     private var lastFinished: Date?
+    private var invalidatedDuringRun = false
     private let worker = SimilarShotScanner()
     private var task: Task<Void, Never>?
+    private var stoppedTask: Task<Void, Never>?
     private var restoreTask: Task<[SimilarShotGroup], Never>?
     private var restored = false
     private var token = UUID()
     private var excludedIDs: Set<String> = []
 
     func restore() async {
-        guard !restored else { return }
+        await stoppedTask?.value
+        guard !restored, task == nil else { return }
         let pending: Task<[SimilarShotGroup], Never>
         if let restoreTask { pending = restoreTask }
         else {
@@ -1094,16 +1197,19 @@ private final class SimilarShotsModel: ObservableObject {
             return assets.count > 1 ? SimilarShotGroup(id: group.id, assets: assets) : nil
         }
     }
-    func prepare(onDemand: Bool = false) {
+    func prepare(allowRetry: Bool = false) {
         guard PhotoPreparationRuntime.canRun,
               PhotoPreparationPolicy.shouldStart(running: task != nil, finished: finished, unavailable: progress.unavailable,
-                onDemand: onDemand, lastFinished: lastFinished, now: Date()) else { return }
-        finished = false; progress = PhotoPreparationProgress()
+                allowRetry: allowRetry, lastFinished: lastFinished, now: Date()) else { return }
+        finished = false; progress = PhotoPreparationProgress(); invalidatedDuringRun = false
         let id = UUID(); token = id; running = true
         LaunchDiagnostics.mark("Similar Shots preparation started")
         let seed = groups, worker = worker
+        let stopped = stoppedTask
         task = Task(priority: .utility) { [weak self] in
+            await stopped?.value
             do {
+                try Task.checkCancellation()
                 let result = try await worker.scan(seed: seed, update: { [weak self] groups, _, _ in
                     Task { @MainActor [weak self] in
                         guard let self, self.token == id, self.running else { return }
@@ -1118,7 +1224,8 @@ private final class SimilarShotsModel: ObservableObject {
                 let completedProgress = await worker.progressSnapshot()
                 guard let self, self.token == id else { return }
                 self.progress = completedProgress
-                self.groups = self.filtered(result); self.running = false; self.finished = true; self.lastFinished = Date(); self.task = nil
+                self.groups = self.filtered(result.groups); self.running = false; self.finished = !self.invalidatedDuringRun && !result.requiresAnotherPass; self.invalidatedDuringRun = false; self.lastFinished = Date(); self.task = nil
+                if !self.finished { self.refreshSavedGroups() }
                 LaunchDiagnostics.mark("Similar Shots preparation finished")
             } catch {
                 guard let self, self.token == id else { return }
@@ -1126,21 +1233,188 @@ private final class SimilarShotsModel: ObservableObject {
             }
         }
     }
+    func refreshSavedGroups() { restored = false; restoreTask = nil }
+    func invalidate() {
+        restored = false; restoreTask = nil
+        if task != nil { invalidatedDuringRun = true }
+        else { finished = false }
+    }
+    func pauseAndSave() async {
+        let pending = task ?? stoppedTask
+        pause()
+        await pending?.value
+        restored = false; restoreTask = nil
+    }
     func pause(invalidate: Bool = false) {
-        token = UUID(); task?.cancel(); task = nil; running = false
+        token = UUID()
+        if let task { task.cancel(); stoppedTask = task }
+        task = nil; running = false
+        restored = false; restoreTask = nil
         if invalidate { finished = false; restored = false; restoreTask = nil }
     }
     func remove(_ ids: Set<String>) {
         excludedIDs.formUnion(ids); groups = filtered(groups)
     }
     func clear() {
-        let previous = task, worker = worker
+        let previous = task ?? stoppedTask, worker = worker
         pause(invalidate: true); excludedIDs.removeAll(); groups = []; restored = false
         restoreTask?.cancel(); restoreTask = nil
         Task(priority: .utility) {
             await previous?.value
             await worker.resetCache()
         }
+    }
+}
+
+/// One shared preparation session serves both the UI and system background
+/// grants. iOS owns grant duration and launch timing; checkpoints own progress.
+@MainActor
+enum UtilityBackgroundWork {
+    static let identifier = (Bundle.main.bundleIdentifier ?? "com.hanminthant.photocleaner") + ".utility-preparation"
+    private static let signatureKey = "Keepora.preparation.completedLibrary.v1"
+    private static var registered = false
+    private enum Grant {
+        case short(UIBackgroundTaskIdentifier)
+        case processing(BGProcessingTask)
+    }
+    private struct Run {
+        let id: UUID
+        let grant: Grant
+        var operation: Task<Void, Never>?
+    }
+    private static var run: Run?
+    private static var closing: Task<Void, Never>?
+    private static var similar: SimilarShotsModel { .shared }
+    private static var utilities: PhotoUtilitiesModel { .shared }
+    private static var hasAccess: Bool {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        return status == .authorized || status == .limited
+    }
+    static func register() {
+        registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { task in
+            guard let processing = task as? BGProcessingTask else { task.setTaskCompleted(success: false); return }
+            Task { @MainActor in
+                guard run == nil, closing == nil, UIApplication.shared.applicationState != .active else {
+                    processing.setTaskCompleted(success: true); return
+                }
+                let id = UUID()
+                processing.expirationHandler = { Task { @MainActor in await finish(id, success: false) } }
+                begin(id, grant: .processing(processing))
+            }
+        }
+    }
+    private static func schedule() {
+        guard registered, hasAccess else { return }
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
+        let request = BGProcessingTaskRequest(identifier: identifier)
+        request.requiresNetworkConnectivity = false; request.requiresExternalPower = false
+        request.earliestBeginDate = Date().addingTimeInterval(15 * 60)
+        do { try BGTaskScheduler.shared.submit(request) }
+        catch { LaunchDiagnostics.mark("Background preparation deferred by system") }
+    }
+    static func leaveApp() {
+        guard hasAccess else { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier); return }
+        schedule()
+        guard run == nil, closing == nil else { return }
+        let id = UUID()
+        let lease = UIApplication.shared.beginBackgroundTask(withName: "Prepare utility collections") {
+            Task { @MainActor in await finish(id, success: false) }
+        }
+        guard lease != .invalid else {
+            run = Run(id: id, grant: .short(.invalid))
+            Task { await finish(id, success: false) }
+            return
+        }
+        begin(id, grant: .short(lease))
+    }
+    private static func begin(_ id: UUID, grant: Grant) {
+        run = Run(id: id, grant: grant)
+        let operation = Task { @MainActor in
+            await similar.restore(); await utilities.restore()
+            let success = await prepareUntilFinished()
+            await finish(id, success: success)
+        }
+        run?.operation = operation
+    }
+    private static func finish(_ id: UUID, success: Bool) async {
+        guard let current = run, current.id == id else { return }
+        if let closing { await closing.value; return }
+        // Keep the grant owned until both workers have drained and saved. A
+        // foreground transition must not start another pass during this await.
+        let cleanup = Task { @MainActor in
+            current.operation?.cancel()
+            await similar.pauseAndSave(); await utilities.pauseAndSave()
+            switch current.grant {
+            case .short(let lease):
+                if lease != .invalid { UIApplication.shared.endBackgroundTask(lease) }
+            case .processing(let task): task.expirationHandler = nil; task.setTaskCompleted(success: success)
+            }
+            if !success || !similar.finished || !utilities.finished || similar.progress.unavailable > 0 || utilities.progress.unavailable > 0 {
+                schedule()
+            } else { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier) }
+            run = nil
+        }
+        closing = cleanup
+        await cleanup.value
+        closing = nil
+    }
+    static func enterForeground() async {
+        if let closing { await closing.value }
+        if let current = run { await finish(current.id, success: false) }
+        similar.refreshSavedGroups()
+        let stamp = await UtilityLibrarySignature.current()
+        if UserDefaults.standard.string(forKey: signatureKey) != stamp {
+            similar.invalidate(); utilities.invalidate()
+        }
+    }
+    /// Runs until complete inside the current foreground/background grant.
+    /// Interrupted or unavailable work is saved and requested again later.
+    @discardableResult static func prepareUntilFinished() async -> Bool {
+        guard hasAccess, PhotoPreparationRuntime.canRun else { return false }
+        var stamp = await UtilityLibrarySignature.current()
+        if UserDefaults.standard.string(forKey: signatureKey) != stamp {
+            similar.invalidate(); utilities.invalidate()
+        }
+        var allowRetry = true
+        while !Task.isCancelled && hasAccess && PhotoPreparationRuntime.canRun {
+            await similar.restore(); await utilities.restore()
+            similar.prepare(allowRetry: allowRetry); utilities.prepare(allowRetry: allowRetry)
+            allowRetry = false
+            do {
+                while similar.running || utilities.running {
+                    try await Task.sleep(for: .milliseconds(300))
+                }
+                try Task.checkCancellation()
+            } catch { return false }
+            if similar.finished && utilities.finished {
+                let latest = await UtilityLibrarySignature.current()
+                if latest != stamp {
+                    stamp = latest; similar.invalidate(); utilities.invalidate(); continue
+                }
+                UserDefaults.standard.set(latest, forKey: signatureKey)
+                return true
+            }
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return false }
+        }
+        return false
+    }
+}
+
+/// Limit-one metadata queries detect changed libraries without decoding images
+/// or enumerating all assets merely to decide whether cached work is current.
+private actor UtilityLibrarySignature {
+    static func current() async -> String {
+        await Task.detached(priority: .utility) {
+            let options = PHFetchOptions()
+            options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+            options.wantsIncrementalChangeDetails = false
+            let count = PHAsset.fetchAssets(with: options).count
+            options.fetchLimit = 1
+            options.sortDescriptors = [NSSortDescriptor(key: "modificationDate", ascending: false)]
+            let latest = PHAsset.fetchAssets(with: options).firstObject
+            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite).rawValue
+            return "\(status)-\(count)-\(latest?.localIdentifier ?? "none")-\(latest?.modificationDate?.timeIntervalSince1970 ?? 0)"
+        }.value
     }
 }
 
@@ -1372,7 +1646,7 @@ private struct SimilarShotsPage: View {
                 if scan.running {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(scan.progress.label).font(.caption).foregroundStyle(.secondary)
+                        Text(L10n.text("Updating quietly…")).font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 if !scan.finished, let message = PhotoPreparationRuntime.pauseMessage {
@@ -1413,6 +1687,7 @@ private struct SimilarShotsPage: View {
             }
             .padding(20)
         }
+        .modifier(AnalysisInteractionYield())
         .modifier(GridDragSelection(ids: displayedGroups.flatMap(\.assets).map(\.localIdentifier), enabled: selecting && !busy, checked: $checked))
         .safeAreaInset(edge: .bottom) {
             if selecting && !chosen.isEmpty {
@@ -1438,8 +1713,7 @@ private struct SimilarShotsPage: View {
         .sheet(item: $selected) { AlbumPhotoPreview(library: library, asset: $0.asset) }
         .task(id: "\(scenePhase)-\(library.libraryChangeRevision)") {
             guard scenePhase == .active, library.hasAccess else { return }
-            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-            await scan.restore(); syncGroups(); scan.prepare(onDemand: true)
+            await scan.restore(); syncGroups()
         }
         .onReceive(scan.$groups) { groups in
             // Keep the grid still while the user selects or inspects a photo.
@@ -2192,6 +2466,7 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
                         }
                         .padding(.vertical, 12)
                     }
+                    .modifier(AnalysisInteractionYield())
                     .refreshable { await reload() }
                 }
             }
@@ -2604,6 +2879,7 @@ private struct AlbumContentsPage: View {
                     .padding(.top, 48)
             }
         }
+        .modifier(AnalysisInteractionYield())
         .modifier(GridDragSelection(ids: assets.map(\.localIdentifier), enabled: selecting && !busy, checked: $checked))
         .safeAreaInset(edge: .bottom) {
             if selecting {
@@ -2995,8 +3271,8 @@ private final class PhotoLibraryChangeRelay: NSObject, PHPhotoLibraryChangeObser
 
 @MainActor
 private final class PhotoLibrary: ObservableObject {
-    let similarShots = SimilarShotsModel()
-    let utilities = PhotoUtilitiesModel()
+    let similarShots = SimilarShotsModel.shared
+    let utilities = PhotoUtilitiesModel.shared
     let months = MonthCollectionsModel()
     @Published var assets: [PHAsset] = []
     @Published private(set) var reviewRevision = 0
@@ -3212,10 +3488,8 @@ private final class PhotoLibrary: ObservableObject {
             guard !Task.isCancelled, generation == refreshGeneration else { return }
             if let sourceUtility {
                 switch sourceUtility {
-                case .similarShots: await similarShots.restore(); similarShots.prepare(onDemand: true)
-                case .category(let kind):
-                    await utilities.restore()
-                    if kind.analyzesPhotos { utilities.prepare(onDemand: true) }
+                case .similarShots: await similarShots.restore()
+                case .category: await utilities.restore()
                 }
             }
             guard !Task.isCancelled, generation == refreshGeneration else { return }
@@ -4183,6 +4457,7 @@ struct ContentView: View {
         }
         .task(id: "similar-\(scenePhase)-\(library.hasLoadedSnapshot)-\(library.authorization.rawValue)-\(library.libraryChangeRevision)-\(similarEnvironmentRevision)") {
             guard scenePhase == .active, library.hasAccess, library.hasLoadedSnapshot else { return }
+            await UtilityBackgroundWork.enterForeground()
             await library.similarShots.restore()
             await library.utilities.restore()
             do {
@@ -4192,8 +4467,7 @@ struct ContentView: View {
                 }
                 try Task.checkCancellation()
             } catch { return }
-            library.similarShots.prepare()
-            library.utilities.prepare()
+            await UtilityBackgroundWork.prepareUntilFinished()
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
             library.similarShots.pause(); library.utilities.pause(); similarEnvironmentRevision += 1
@@ -4202,7 +4476,7 @@ struct ContentView: View {
             library.similarShots.pause(); library.utilities.pause(); similarEnvironmentRevision += 1
         }
         .onChange(of: library.libraryChangeRevision) { _, _ in
-            library.similarShots.pause(invalidate: true); library.utilities.pause(invalidate: true)
+            library.similarShots.invalidate(); library.utilities.invalidate()
         }
         .onChange(of: library.deletionRevision) { old, _ in
             let ids = library.deletedIDs(since: old)
@@ -4271,11 +4545,10 @@ struct ContentView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active {
-                library.similarShots.pause(); library.utilities.pause(); library.months.pause()
-                Task { await library.utilities.flush() }
-            }
             if phase == .background {
+                library.months.pause()
+                UtilityBackgroundWork.leaveApp()
+
                 wasBackgrounded = true
                 library.flushPendingWrites()
             } else if phase == .active && wasBackgrounded {
@@ -4682,6 +4955,7 @@ struct ContentView: View {
     private func swipeGesture(for asset: PHAsset, size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .named("swipeDeck"))
             .onChanged { value in
+                Task { await PhotoAnalysisGate.shared.yieldToInteraction() }
                 guard !isDismissing, !isUpdatingFavorite, !isSavingAlbum, !isUndoing, !swipeSharing.isPreparing, swipeSharing.payload == nil else { return }
                 guard !cardPinching, Date().timeIntervalSince(cardPinchEnded) > 0.12 else { return }
                 if cardZoom.scale > 1.01 {

@@ -448,11 +448,11 @@ struct PhotoPreparationProgress: Equatable, Sendable {
 }
 
 enum PhotoPreparationPolicy {
-    static func shouldStart(running: Bool, finished: Bool, unavailable: Int, onDemand: Bool,
+    static func shouldStart(running: Bool, finished: Bool, unavailable: Int, allowRetry: Bool,
                             lastFinished: Date?, now: Date) -> Bool {
         guard !running else { return false }
         if !finished { return true }
-        guard onDemand, unavailable > 0 else { return false }
+        guard allowRetry, unavailable > 0 else { return false }
         return lastFinished.map { now.timeIntervalSince($0) >= 30 } ?? true
     }
 }

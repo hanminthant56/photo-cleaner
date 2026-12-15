@@ -8990,6 +8990,180 @@
           }
         }
       }
+    },
+    "Collection complete": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Collection complete"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "စစ်ပြီးပါပြီ"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コレクションの確認完了"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "精选集已整理完毕"
+          }
+        }
+      }
+    },
+    "New matches appear here automatically. Saved progress stays checked.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New matches appear here automatically. Saved progress stays checked."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ကိုက်ညီသည့်ပုံအသစ်များ အလိုအလျောက် ပေါ်မည်။ စစ်ပြီးပုံများကို မှတ်ထားသည်။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しい候補は自動で表示されます。確認済みの項目は記録されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新匹配的照片会自动显示。已整理进度会保留。"
+          }
+        }
+      }
+    },
+    "Progress is saved for each collection. Recently Removed items stay out of review.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Progress is saved for each collection. Recently Removed items stay out of review."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "စုစည်းမှုတစ်ခုချင်းစီ၏ စစ်ပြီးမှုကို မှတ်ထားသည်။ ဖယ်ထားသည့်ပုံများ မပါဝင်ပါ။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "進行状況はコレクションごとに保存されます。削除待ちの項目は表示されません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按精选集保存进度。待删除的项目不会参与整理。"
+          }
+        }
+      }
+    },
+    "Mark your photos in Collection → Utilities → Captured by Me.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mark your photos in Collection → Utilities → Captured by Me."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "စုစည်းမှု → အသုံးဝင်ရာများ → ကိုယ်တိုင်ရိုက်ထားသည် တွင် ပုံများရွေးပါ။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「コレクション」→「ユーティリティ」→「自分で撮影」で写真を選んでください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在“精选集 → 实用工具 → 我拍摄的”中选择照片。"
+          }
+        }
+      }
+    },
+    "Photos you open in Keepora appear here.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos you open in Keepora appear here."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keepora တွင် ဖွင့်ကြည့်သည့်ပုံများ ဤနေရာတွင် ပေါ်မည်။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keeporaで開いた写真がここに表示されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 Keepora 中打开的照片会显示在这里。"
+          }
+        }
+      }
+    },
+    "Photos you share in Keepora appear here.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos you share in Keepora appear here."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keepora မှ မျှဝေသည့်ပုံများ ဤနေရာတွင် ပေါ်မည်။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keeporaから共有した写真がここに表示されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过 Keepora 分享的照片会显示在这里。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

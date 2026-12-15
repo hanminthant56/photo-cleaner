@@ -2280,6 +2280,8 @@ private actor PhotoLibraryPager {
     private var datePredicate: NSPredicate?
     private var mode: SwipeReviewMode = .all
     private var albumID: String?
+    private var explicitIDs: [String]?
+    private var explicitPositions: [String: Int] = [:]
     private var album: PHAssetCollection?
 
     private func fetchPrefix() -> PHFetchResult<PHAsset> {
@@ -2309,8 +2311,10 @@ private actor PhotoLibraryPager {
         return -Int((date * 1000).rounded())
     }
 
-    func reset(generation: UUID, mode: SwipeReviewMode, scope: OnThisDayScope, albumID: String? = nil) {
+    func reset(generation: UUID, mode: SwipeReviewMode, scope: OnThisDayScope, albumID: String? = nil, assetIDs: [String]? = nil) {
         self.mode = mode
+        explicitIDs = assetIDs.map { SwipeUtilitySource.uniqueIDs($0) }
+        explicitPositions = Dictionary(uniqueKeysWithValues: (explicitIDs ?? []).enumerated().map { ($0.element, $0.offset) })
         self.albumID = albumID
         album = albumID.flatMap { PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [$0], options: nil).firstObject }
         if album?.assetCollectionSubtype == .smartAlbumAllHidden { album = nil }
@@ -2334,14 +2338,30 @@ private actor PhotoLibraryPager {
         }
         fetchLimit = 128
         LaunchDiagnostics.mark("Initial Photos query started (worker)")
-        result = fetchPrefix()
+        result = explicitIDs == nil ? fetchPrefix() : nil
         LaunchDiagnostics.mark("Initial Photos query returned")
         cursor = 0
         self.generation = generation
     }
 
     func next(generation: UUID) -> PhotoLibraryPage? {
-        guard generation == self.generation, var result else { return nil }
+        guard generation == self.generation else { return nil }
+        if let explicitIDs {
+            let end = min(cursor + 128, explicitIDs.count)
+            let pageIDs = Array(explicitIDs[cursor..<end])
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: pageIDs, options: nil)
+            var found: [String: PHAsset] = [:]
+            fetched.enumerateObjects { asset, _, _ in
+                if !asset.isHidden && self.mode.includes(asset) { found[asset.localIdentifier] = asset }
+            }
+            let entries = pageIDs.enumerated().compactMap { offset, id -> PhotoLibraryPage.Entry? in
+                guard let asset = found[id] else { return nil }
+                return .init(asset: asset, id: id, position: cursor + offset)
+            }
+            cursor = end
+            return PhotoLibraryPage(entries: entries, hasMore: end < explicitIDs.count)
+        }
+        guard var result else { return nil }
         if cursor >= result.count && result.count == fetchLimit {
             let anchor = cursor > 0 ? result.object(at: min(cursor - 1, result.count - 1)) : nil
             fetchLimit += 128
@@ -2373,7 +2393,7 @@ private actor PhotoLibraryPager {
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
         var entries: [PhotoLibraryPage.Entry] = []
         fetched.enumerateObjects { asset, _, _ in
-            entries.append(.init(asset: asset, id: asset.localIdentifier, position: self.rank(asset)))
+            entries.append(.init(asset: asset, id: asset.localIdentifier, position: self.explicitPositions[asset.localIdentifier] ?? self.rank(asset)))
         }
         return entries
     }
@@ -2421,13 +2441,30 @@ private final class PhotoLibrary: ObservableObject {
     private var preferencesLoaded = false
     @Published private(set) var swipeMode: SwipeReviewMode = .all
     @Published private(set) var swipeAlbum: BrowsableAlbum?
+    @Published private(set) var swipeUtility: SwipeUtilitySource?
+    private(set) var swipeUtilitySnapshot: Set<String> = []
     @Published private(set) var swipeAlbumUnavailable = false
     private var albumReviews: [String: Set<String>] = [:]
     private let albumReviewsKey = "PhotoCleaner.albumReviews.v1"
     private var albumMemberIDs: Set<String> = []
-    private var displayedQueueAlbumID: String?
-    var swipeSourceTitle: String { swipeAlbum?.title ?? L10n.key(swipeMode.rawValue) }
-    var swipeUpdatesForLibraryChanges: Bool { swipeAlbum != nil || swipeMode.updatesForLibraryChanges }
+    private var displayedQueueSourceID: String?
+    var swipeCollectionKey: String? { swipeUtility?.id ?? swipeAlbum?.id }
+    var swipeSourceTitle: String { swipeUtility.map { L10n.key($0.title) } ?? swipeAlbum?.title ?? L10n.key(swipeMode.rawValue) }
+    var swipeUpdatesForLibraryChanges: Bool { swipeCollectionKey != nil || swipeMode.updatesForLibraryChanges }
+    var swipeUtilityEmptyMessage: String {
+        switch swipeUtility {
+        case .category(.capturedByMe): return L10n.text("Mark your photos in Collection → Utilities → Captured by Me.")
+        case .category(.recentlyViewed): return L10n.text("Photos you open in Keepora appear here.")
+        case .category(.recentlyShared): return L10n.text("Photos you share in Keepora appear here.")
+        default: return L10n.text("New matches appear here automatically. Saved progress stays checked.")
+        }
+    }
+    func utilitySwipeIDs(_ source: SwipeUtilitySource) -> [String] {
+        switch source {
+        case .similarShots: return SwipeUtilitySource.uniqueIDs(similarShots.groups.flatMap { $0.assets.map(\.localIdentifier) })
+        case .category(let kind): return utilities.ids(for: kind)
+        }
+    }
     @Published private(set) var dayScope = OnThisDayScope()
     @Published private(set) var libraryChangeRevision = 0
     @Published private(set) var deletionRevision = 0
@@ -2496,6 +2533,7 @@ private final class PhotoLibrary: ObservableObject {
     func chooseSwipeMode(_ mode: SwipeReviewMode) {
         guard preferencesLoaded else { return }
         swipeMode = mode
+        swipeUtility = nil; swipeUtilitySnapshot = []
         swipeAlbum = nil; swipeAlbumUnavailable = false
         refresh()
     }
@@ -2503,14 +2541,23 @@ private final class PhotoLibrary: ObservableObject {
     func chooseSwipeAlbum(_ album: BrowsableAlbum) {
         guard preferencesLoaded, album.collection.assetCollectionSubtype != .smartAlbumAllHidden else { return }
         swipeMode = .all
+        swipeUtility = nil; swipeUtilitySnapshot = []
         swipeAlbum = album; swipeAlbumUnavailable = false
+        refresh()
+    }
+
+    func chooseSwipeUtility(_ source: SwipeUtilitySource) {
+        guard preferencesLoaded, hasAccess else { return }
+        swipeMode = .all
+        swipeAlbum = nil; swipeAlbumUnavailable = false
+        swipeUtility = source; swipeUtilitySnapshot = []
         refresh()
     }
 
     private func needsReview(_ asset: PHAsset, memberIDs: Set<String>? = nil) -> Bool {
         guard !asset.isHidden, swipeMode.includes(asset) else { return false }
-        if let album = swipeAlbum {
-            return AlbumSwipeReviewPolicy.needsReview(id: asset.localIdentifier, albumID: album.id,
+        if let key = swipeCollectionKey {
+            return AlbumSwipeReviewPolicy.needsReview(id: asset.localIdentifier, albumID: key,
                 memberIDs: memberIDs ?? albumMemberIDs, removed: decisions[asset.localIdentifier] == LibrarySection.removed.rawValue, history: albumReviews)
         }
         if swipeMode.usesDateScope {
@@ -2532,9 +2579,11 @@ private final class PhotoLibrary: ObservableObject {
         let deletionsAtStart = deletionRevision
         let mode = swipeMode
         let sourceAlbumID = swipeAlbum?.id
+        let sourceUtility = swipeUtility
+        let sourceKey = swipeCollectionKey
         dayScope = OnThisDayScope()
         let scope = dayScope
-        let preserveVisibleQueue = hasLoadedSnapshot && displayedQueueMode == mode && displayedQueueAlbumID == sourceAlbumID &&
+        let preserveVisibleQueue = hasLoadedSnapshot && displayedQueueMode == mode && displayedQueueSourceID == sourceKey &&
             displayedQueueAuthorization == status && (!mode.usesDateScope || displayedQueueScope == scope)
         dayReviews = scope.retainedHistory(dayReviews)
         authorization = status
@@ -2579,7 +2628,15 @@ private final class PhotoLibrary: ObservableObject {
             // A fresh launch has no destination and correctly opens the chooser.
             await refreshRecentAlbum()
             guard !Task.isCancelled, generation == refreshGeneration else { return }
-            await worker.reset(generation: generation, mode: mode, scope: scope, albumID: sourceAlbumID)
+            if let sourceUtility {
+                switch sourceUtility {
+                case .similarShots: await similarShots.restore()
+                case .category: await utilities.restore()
+                }
+            }
+            guard !Task.isCancelled, generation == refreshGeneration else { return }
+            let utilityIDs = sourceUtility.map { utilitySwipeIDs($0) }
+            await worker.reset(generation: generation, mode: mode, scope: scope, albumID: sourceAlbumID, assetIDs: utilityIDs)
             let resolved = await worker.resolvedAlbum()
             guard !Task.isCancelled, generation == refreshGeneration else { return }
             if sourceAlbumID != nil {
@@ -2618,7 +2675,8 @@ private final class PhotoLibrary: ObservableObject {
             hasMorePages = more
             libraryHasMedia = !first.entries.isEmpty
             displayedQueueMode = mode; displayedQueueScope = scope; displayedQueueAuthorization = status
-            displayedQueueAlbumID = sourceAlbumID
+            displayedQueueSourceID = sourceKey
+            swipeUtilitySnapshot = Set(utilityIDs ?? [])
             LaunchDiagnostics.mark("First bounded Photos page published")
             hasLoadedSnapshot = true
             isLoading = pending.isEmpty && more
@@ -2712,7 +2770,7 @@ private final class PhotoLibrary: ObservableObject {
         let day = swipeMode.reviewKey(for: dayScope, captureDate: asset.creationDate).map { key in
             DayReviewUndo(key: key, wasReviewed: dayReviews[key]?.contains(id) ?? false)
         }
-        let album = swipeAlbum.map { DayReviewUndo(key: $0.id, wasReviewed: albumReviews[$0.id]?.contains(id) ?? false) }
+        let album = swipeCollectionKey.map { DayReviewUndo(key: $0, wasReviewed: albumReviews[$0]?.contains(id) ?? false) }
         lastAction = .review(id: id, decision: decisions[id], date: decisionDates[id],
                              addedAlbum: addedAlbumForReview.removeValue(forKey: id), day: day, album: album)
         if let album { albumReviews[album.key, default: []].insert(id) }
@@ -3159,6 +3217,7 @@ private struct SwipeModesSheet: View {
     let selected: SwipeReviewMode
     let choose: (SwipeReviewMode) -> Void
     let chooseAlbum: (BrowsableAlbum) -> Void
+    let chooseUtility: (SwipeUtilitySource) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -3176,19 +3235,19 @@ private struct SwipeModesSheet: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text(L10n.text("Albums")).font(.title3.weight(.semibold))
                         NavigationLink {
-                            SwipeAlbumPicker(library: library, choose: chooseAlbum)
+                            SwipeAlbumPicker(library: library, choose: chooseAlbum, chooseUtility: chooseUtility)
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "rectangle.stack").font(.title2).foregroundStyle(.mint)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(L10n.text("Choose Album")).font(.headline).foregroundStyle(.primary)
-                                    Text(library.swipeAlbum?.title ?? L10n.text("Swipe through one album."))
+                                    Text(library.swipeCollectionKey == nil ? L10n.text("Swipe through one album.") : library.swipeSourceTitle)
                                         .font(.caption).foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                                 Spacer(minLength: 4)
-                                Image(systemName: library.swipeAlbum == nil ? "chevron.right" : "checkmark.circle.fill")
-                                    .foregroundStyle(library.swipeAlbum == nil ? Color.secondary : .mint)
+                                Image(systemName: library.swipeCollectionKey == nil ? "chevron.right" : "checkmark.circle.fill")
+                                    .foregroundStyle(library.swipeCollectionKey == nil ? Color.secondary : .mint)
                             }
                             .padding(16).frame(maxWidth: .infinity, alignment: .leading)
                             .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 20))
@@ -3216,7 +3275,7 @@ private struct SwipeModesSheet: View {
     }
 
     private func modeTile(_ mode: SwipeReviewMode) -> some View {
-        let active = library.swipeAlbum == nil && mode == selected
+        let active = library.swipeCollectionKey == nil && mode == selected
         return Button { choose(mode) } label: {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -3247,6 +3306,7 @@ private struct SwipeAlbumPicker: View {
     @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let choose: (BrowsableAlbum) -> Void
+    let chooseUtility: (SwipeUtilitySource) -> Void
     @State private var groups = AlbumGroups()
     @State private var loaded = false
     @State private var search = ""
@@ -3257,20 +3317,46 @@ private struct SwipeAlbumPicker: View {
         return query.isEmpty ? albums : albums.filter { $0.title.localizedStandardContains(query) }
     }
 
+    private var utilitySources: [SwipeUtilitySource] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return SwipeUtilitySource.all.filter { query.isEmpty || L10n.key($0.title).localizedStandardContains(query) }
+    }
+
     var body: some View {
         let _ = appLanguageLocale
         List {
+            if !utilitySources.isEmpty {
+                Section(L10n.text("Utilities")) {
+                    ForEach(utilitySources) { source in
+                        Button { chooseUtility(source) } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: source.symbol).font(.title2).foregroundStyle(.mint)
+                                    .frame(width: 56, height: 56)
+                                    .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+                                Text(L10n.key(source.title)).foregroundStyle(.primary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 8)
+                                if library.swipeUtility == source {
+                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.mint)
+                                }
+                            }.contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).disabled(!library.hasAccess)
+                        .accessibilityAddTraits(library.swipeUtility == source ? .isSelected : [])
+                    }
+                }
+            }
             if loaded {
-                Section { Text(L10n.text("Progress is saved per album. Recently Removed items stay out of review."))
+                Section { Text(L10n.text("Progress is saved for each collection. Recently Removed items stay out of review."))
                     .font(.footnote).foregroundStyle(.secondary) }
                 albumSection(L10n.text("Albums"), albums: matches(groups.user))
                 albumSection(L10n.text("From Photos"), albums: matches(groups.system))
             }
         }
         .overlay {
-            if !loaded { ProgressView(L10n.text("Loading albums…")) }
-            else if matches(groups.user).isEmpty && matches(groups.system).isEmpty {
-                ContentUnavailableView(L10n.text("No albums available"), systemImage: "rectangle.stack")
+            if !loaded && utilitySources.isEmpty { ProgressView(L10n.text("Loading albums…")) }
+            else if loaded && utilitySources.isEmpty && matches(groups.user).isEmpty && matches(groups.system).isEmpty {
+                ContentUnavailableView(L10n.text("No matching items"), systemImage: "rectangle.stack")
             }
         }
         .navigationTitle(L10n.text("Choose Album")).navigationBarTitleDisplayMode(.inline)
@@ -3452,6 +3538,15 @@ struct ContentView: View {
             guard library.hasAccess, let ids = event.userInfo?["ids"] as? [String] else { return }
             library.utilities.activity(.recentlyShared, ids: ids)
         }
+        .onReceive(library.utilities.$revision) { _ in
+            guard let source = library.swipeUtility, case .category = source else { return }
+            if Set(library.utilitySwipeIDs(source)) != library.swipeUtilitySnapshot { dayChangeRevision += 1 }
+        }
+        .onReceive(library.similarShots.$groups) { groups in
+            guard library.swipeUtility == .similarShots else { return }
+            let ids = Set(groups.flatMap { $0.assets.map(\.localIdentifier) })
+            if ids != library.swipeUtilitySnapshot { dayChangeRevision += 1 }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             dayChangeRevision += 1
         }
@@ -3562,13 +3657,17 @@ struct ContentView: View {
         .sheet(isPresented: $showingSwipeModes) {
             SwipeModesSheet(library: library, selected: library.swipeMode, choose: { mode in
                 showingSwipeModes = false
-                guard mode != library.swipeMode || library.swipeAlbum != nil else { return }
+                guard mode != library.swipeMode || library.swipeCollectionKey != nil else { return }
                 offset = .zero; cardZoom = PhotoZoom(); heartFeedback = nil
                 library.chooseSwipeMode(mode)
             }, chooseAlbum: { album in
                 showingSwipeModes = false
                 offset = .zero; cardZoom = PhotoZoom(); heartFeedback = nil
                 library.chooseSwipeAlbum(album)
+            }, chooseUtility: { source in
+                showingSwipeModes = false
+                offset = .zero; cardZoom = PhotoZoom(); heartFeedback = nil
+                library.chooseSwipeUtility(source)
             })
         }
         .fullScreenCover(item: $playing) { selection in VideoPlayback(asset: selection.asset) }
@@ -3612,7 +3711,7 @@ struct ContentView: View {
             Button { showingSwipeModes = true } label: {
                 HStack(spacing: 6) {
                     Text(library.swipeSourceTitle).lineLimit(1).truncationMode(.tail)
-                        .frame(maxWidth: library.swipeAlbum == nil ? nil : 140)
+                        .frame(maxWidth: library.swipeCollectionKey == nil ? nil : 140)
                     Image(systemName: "chevron.down").font(.caption2.weight(.bold))
                 }
                 .font(.subheadline.weight(.medium))
@@ -3701,15 +3800,16 @@ struct ContentView: View {
                     .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: compact)
                 } else if library.isLoading {
                     ProgressView(L10n.text("Loading photos…")).frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if library.swipeAlbum != nil {
+                } else if library.swipeCollectionKey != nil {
                     ContentUnavailableView {
                         Label(library.swipeAlbumUnavailable ? L10n.text("Album unavailable") :
-                            (library.libraryHasMedia ? L10n.text("Album complete") : L10n.text("No photos to review")),
+                            (library.libraryHasMedia ? (library.swipeUtility == nil ? L10n.text("Album complete") : L10n.text("Collection complete")) : L10n.text("No photos to review")),
                             systemImage: library.swipeAlbumUnavailable ? "rectangle.stack.badge.minus" : "checkmark.circle")
                     } description: {
                         Text(library.swipeAlbumUnavailable ? L10n.text("Choose another album or check Photos access.") :
                             (library.libraryHasMedia ? L10n.text("New photos appear here. To review these photos again, use Return to Swipe Queue in Library.") :
-                                L10n.text("New photos in this album will appear here. Originals stay in Apple Photos.")))
+                                (library.swipeUtility == nil ? L10n.text("New photos in this album will appear here. Originals stay in Apple Photos.") :
+                                    library.swipeUtilityEmptyMessage)))
                     } actions: {
                         Button(L10n.text("Choose Album")) { showingSwipeModes = true }
                         if !library.swipeAlbumUnavailable {

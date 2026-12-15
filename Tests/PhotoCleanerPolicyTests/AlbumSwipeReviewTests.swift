@@ -55,4 +55,25 @@ final class AlbumSwipeReviewTests: XCTestCase {
         XCTAssertEqual(history, ["a": ["other"], "c": ["untouched"]])
     }
 
+    func testUtilitiesHaveIndependentStableReviewKeys() {
+        let sources = SwipeUtilitySource.all
+        XCTAssertEqual(sources.count, PhotoUtility.allCases.count + 1)
+        XCTAssertEqual(Set(sources.map(\.id)).count, sources.count)
+        XCTAssertTrue(sources.allSatisfy { $0.id.hasPrefix("keepora-utility/") })
+        let receipt = SwipeUtilitySource.category(.receipts).id
+        let document = SwipeUtilitySource.category(.documents).id
+        var history: [String: Set<String>] = [receipt: ["photo"], "photos-album": ["photo"]]
+        XCTAssertFalse(AlbumSwipeReviewPolicy.needsReview(id: "photo", albumID: receipt,
+            memberIDs: ["photo"], removed: false, history: history))
+        XCTAssertTrue(AlbumSwipeReviewPolicy.needsReview(id: "photo", albumID: document,
+            memberIDs: ["photo"], removed: false, history: history))
+        AlbumSwipeReviewPolicy.restore(["photo"], in: &history)
+        XCTAssertTrue(history.isEmpty)
+    }
+
+    func testSimilarShotsSourceDeduplicatesCardsWithoutChangingOrder() {
+        XCTAssertEqual(SwipeUtilitySource.uniqueIDs(["a", "b", "a", "c", "b"]), ["a", "b", "c"])
+        XCTAssertEqual(SwipeUtilitySource.uniqueIDs([]), [])
+    }
+
 }

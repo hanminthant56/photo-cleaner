@@ -317,3 +317,33 @@ enum AlbumSwipeReviewPolicy {
         memberIDs.contains(id) && !removed && !(history[albumID]?.contains(id) ?? false)
     }
 }
+
+
+/// App-owned review sources use a namespace distinct from PhotoKit album IDs.
+enum SwipeUtilitySource: Hashable, Identifiable {
+    case similarShots
+    case category(PhotoUtility)
+    static var all: [Self] { [.similarShots] + PhotoUtility.allCases.map { .category($0) } }
+    var id: String {
+        switch self {
+        case .similarShots: return "keepora-utility/similar-shots"
+        case .category(let kind): return "keepora-utility/" + kind.rawValue
+        }
+    }
+    var title: String {
+        switch self {
+        case .similarShots: return "Similar Shots"
+        case .category(let kind): return kind.title
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .similarShots: return "square.on.square"
+        case .category(let kind): return kind.symbol
+        }
+    }
+    static func uniqueIDs(_ ids: [String]) -> [String] {
+        var seen: Set<String> = []
+        return ids.filter { seen.insert($0).inserted }
+    }
+}

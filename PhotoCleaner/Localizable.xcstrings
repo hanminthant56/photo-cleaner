@@ -10179,6 +10179,122 @@
           }
         }
       }
+    },
+    "Checking %@ of %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking %@ of %@"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ / %@ စစ်နေသည်"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ / %@ を確認中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在检查 %@ / %@"
+          }
+        }
+      }
+    },
+    "Preparation is paused in Low Power Mode.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparation is paused in Low Power Mode."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အားချွေတာမုဒ်ကြောင့် ခေတ္တရပ်ထားသည်။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "低電力モードのため一時停止中です。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "低电量模式下已暂停。"
+          }
+        }
+      }
+    },
+    "Preparation resumes when your device cools down.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparation resumes when your device cools down."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "စက်အေးသွားလျှင် ဆက်လုပ်မည်။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デバイスが冷めると再開します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设备冷却后会继续。"
+          }
+        }
+      }
+    },
+    "Some photos aren’t available to check yet. Available photos are still included.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some photos aren’t available to check yet. Available photos are still included."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အချို့ပုံများကို စစ်ရန် မရနိုင်သေးပါ။ ရနိုင်သည့်ပုံများကို ဆက်စစ်ထားသည်။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まだ確認できない写真があります。利用できる写真は引き続き表示されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分照片暂时无法检查，可用的照片仍会显示。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

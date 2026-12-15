@@ -222,7 +222,7 @@ struct SimilarShotClusters {
 
 /// Stable app-owned utility keys; these do not claim access to Apple's private
 /// classifications or Photos viewing/sharing history.
-enum PhotoUtility: String, CaseIterable, Identifiable, Codable {
+enum PhotoUtility: String, CaseIterable, Identifiable, Codable, Sendable {
     case receipts, documents, handwriting, qrCodes, recentlyViewed, recentlyShared, capturedByMe
     var id: String { rawValue }
     var title: String {
@@ -437,5 +437,36 @@ enum RewindReminderPolicy {
             result.append(RewindReminderPlan(id: prefix + dayID(day, calendar: calendar), fireDate: fire, route: route))
         }
         return result
+    }
+}
+
+
+struct PhotoPreparationProgress: Equatable, Sendable {
+    var checked = 0
+    var total = 0
+    var unavailable = 0
+}
+
+enum PhotoPreparationPolicy {
+    static func shouldStart(running: Bool, finished: Bool, unavailable: Int, onDemand: Bool,
+                            lastFinished: Date?, now: Date) -> Bool {
+        guard !running else { return false }
+        if !finished { return true }
+        guard onDemand, unavailable > 0 else { return false }
+        return lastFinished.map { now.timeIntervalSince($0) >= 30 } ?? true
+    }
+}
+
+
+/// Background scans can publish after newer activity/correction snapshots.
+/// Accept independent category versions so late results cannot erase a visit.
+struct PhotoUtilitySnapshotVersions {
+    private var versions: [PhotoUtility: Int] = [:]
+    mutating func accept(_ version: Int, for kinds: [PhotoUtility]) -> Set<PhotoUtility> {
+        var accepted: Set<PhotoUtility> = []
+        for kind in kinds where version >= (versions[kind] ?? -1) {
+            versions[kind] = version; accepted.insert(kind)
+        }
+        return accepted
     }
 }

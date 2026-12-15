@@ -38,6 +38,20 @@ private enum AppPreferences {
     static let confirmAlbumAdd = "PhotoCleaner.confirmAlbumAdd.v1"
 }
 
+private enum PhotoPreparationRuntime {
+    static var pauseMessage: String? {
+        if ProcessInfo.processInfo.isLowPowerModeEnabled { return L10n.text("Preparation is paused in Low Power Mode.") }
+        let thermal = ProcessInfo.processInfo.thermalState
+        if thermal == .serious || thermal == .critical { return L10n.text("Preparation resumes when your device cools down.") }
+        return nil
+    }
+    static var canRun: Bool { pauseMessage == nil }
+}
+
+private extension PhotoPreparationProgress {
+    var label: String { total > 0 ? L10n.text("Checking \(checked) of \(total)") : L10n.text("Updating quietly…") }
+}
+
 /// Serializes expensive per-photo analysis across all utilities and Similar Shots.
 private actor PhotoAnalysisGate {
     static let shared = PhotoAnalysisGate()
@@ -243,10 +257,20 @@ private enum UtilityActivity {
 
 private actor PhotoUtilityIndex {
     typealias Snapshot = [PhotoUtility: [String]]
+    struct Update: Sendable {
+        let version: Int
+        let values: Snapshot
+    }
+    struct HistoryUpdate: Sendable {
+        let version: Int
+        let ids: [String]
+    }
+    private var sequence = 0
     private struct Record: Codable {
         let modified: Double
         let captured: Double
         let labels: [String]
+        var analysisVersion: Int? = nil
     }
     private struct State: Codable {
         var records: [String: Record] = [:]
@@ -255,6 +279,8 @@ private actor PhotoUtilityIndex {
         var included: [String: [String: Double]] = [:]
         var excluded: [String: Set<String>] = [:]
     }
+    private var lastProgress = PhotoPreparationProgress()
+    func progressSnapshot() -> PhotoPreparationProgress { lastProgress }
     private var state = State()
     private var loaded = false
     private var saveTask: Task<Void, Never>?
@@ -267,7 +293,11 @@ private actor PhotoUtilityIndex {
         guard !loaded else { return }; loaded = true
         if let url, let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode(State.self, from: data) { state = saved }
     }
-    func snapshot() -> Snapshot {
+    func snapshot() -> Update {
+        sequence += 1
+        return Update(version: sequence, values: currentLists())
+    }
+    private func currentLists() -> Snapshot {
         load()
         var maps: [PhotoUtility: [String: Double]] = [:]
         for (id, record) in state.records where !deleted.contains(id) {
@@ -301,16 +331,17 @@ private actor PhotoUtilityIndex {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
-    func activity(_ kind: PhotoUtility, ids: [String], now: Double) -> [String] {
+    func activity(_ kind: PhotoUtility, ids: [String], now: Double) -> HistoryUpdate {
         load()
-        guard kind == .recentlyViewed || kind == .recentlyShared else { return [] }
+        guard kind == .recentlyViewed || kind == .recentlyShared else { return HistoryUpdate(version: sequence, ids: []) }
         let previous = kind == .recentlyViewed ? state.viewed : state.shared
         let events = UtilityHistoryPolicy.record(previous, ids: ids.filter { !deleted.contains($0) }, at: now)
         if kind == .recentlyViewed { state.viewed = events } else { state.shared = events }
         if kind == .recentlyShared { flush() } else { saveSoon() }
-        return events.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.map(\.key)
+        sequence += 1
+        return HistoryUpdate(version: sequence, ids: events.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.map(\.key))
     }
-    func include(_ assets: [PHAsset], in kind: PhotoUtility) async -> Snapshot {
+    func include(_ assets: [PHAsset], in kind: PhotoUtility) async -> Update {
         let eligible = await self.assets(assets.map(\.localIdentifier))
         load()
         for asset in eligible where !asset.isHidden && !deleted.contains(asset.localIdentifier) {
@@ -319,7 +350,7 @@ private actor PhotoUtilityIndex {
         }
         flush(); return snapshot()
     }
-    func exclude(_ ids: Set<String>, from kind: PhotoUtility) -> Snapshot {
+    func exclude(_ ids: Set<String>, from kind: PhotoUtility) -> Update {
         load()
         if kind == .recentlyViewed {
             for id in ids { state.viewed.removeValue(forKey: id) }
@@ -333,13 +364,13 @@ private actor PhotoUtilityIndex {
         state.excluded[kind.rawValue, default: []].formUnion(ids)
         flush(); return snapshot()
     }
-    func clearHistory(_ kind: PhotoUtility) -> Snapshot {
+    func clearHistory(_ kind: PhotoUtility) -> Update {
         load()
         if kind == .recentlyViewed { state.viewed.removeAll() }
         if kind == .recentlyShared { state.shared.removeAll() }
         flush(); return snapshot()
     }
-    func remove(_ ids: Set<String>) -> Snapshot {
+    func remove(_ ids: Set<String>) -> Update {
         load(); deleted.formUnion(ids)
         for id in ids {
             state.records.removeValue(forKey: id); state.viewed.removeValue(forKey: id); state.shared.removeValue(forKey: id)
@@ -362,10 +393,10 @@ private actor PhotoUtilityIndex {
         }
         return ids.compactMap { found[$0] }
     }
-    private func analyze(_ asset: PHAsset) async throws -> Set<PhotoUtility>? {
+    private func analyze(_ asset: PHAsset) async throws -> (labels: Set<PhotoUtility>, complete: Bool)? {
         guard let image = try await SimilarShotThumbnail().read(asset, targetSize: CGSize(width: 1024, height: 1024)) else { return nil }
         try Task.checkCancellation()
-        return autoreleasepool {
+        return autoreleasepool { () -> (labels: Set<PhotoUtility>, complete: Bool)? in
             let qr = VNDetectBarcodesRequest(); qr.symbologies = [.qr]
             let classifier = VNClassifyImageRequest()
             let rectangles = VNDetectRectanglesRequest()
@@ -373,7 +404,14 @@ private actor PhotoUtilityIndex {
             let regions = VNDetectTextRectanglesRequest()
             let requests: [VNRequest] = [qr, classifier, rectangles, regions]
             for request in requests { request.preferBackgroundProcessing = true }
-            try? VNImageRequestHandler(cgImage: image, options: [:]).perform(requests)
+            let handler = VNImageRequestHandler(cgImage: image, options: [:])
+            var completedRequest = false
+            var allRequestsSucceeded = true
+            for request in requests {
+                if (try? handler.perform([request])) != nil { completedRequest = true }
+                else { allRequestsSucceeded = false }
+            }
+            guard completedRequest else { return nil }
             let labels: [String: Float] = Dictionary((classifier.results ?? []).prefix(12).map { ($0.identifier.lowercased(), $0.confidence) }, uniquingKeysWith: max)
             let textRegions = regions.results ?? []
             let coverage = min(CGFloat(1), textRegions.reduce(CGFloat.zero) { $0 + $1.boundingBox.width * $1.boundingBox.height })
@@ -386,14 +424,16 @@ private actor PhotoUtilityIndex {
                     let desired = ["en-US", "ja-JP", "zh-Hans"].filter { supported.contains($0) }
                     if !desired.isEmpty { text.recognitionLanguages = desired }
                 }
-                try? VNImageRequestHandler(cgImage: image, options: [:]).perform([text])
+                if (try? VNImageRequestHandler(cgImage: image, options: [:]).perform([text])) == nil { allRequestsSucceeded = false }
                 lines = (text.results ?? []).prefix(80).compactMap { $0.topCandidates(1).first?.string }
             }
-            return UtilityClassificationPolicy.categories(lines: lines, textRegions: textRegions.count, coverage: Double(coverage),
+            let categories = UtilityClassificationPolicy.categories(lines: lines, textRegions: textRegions.count, coverage: Double(coverage),
                 pageRectangle: !(rectangles.results ?? []).isEmpty, labels: labels, hasQR: !(qr.results ?? []).isEmpty)
+            return (categories, allRequestsSucceeded && max(image.width, image.height) >= 384)
         }
     }
-    func scan(update: @escaping @Sendable (Snapshot) -> Void) async throws {
+    func scan(update: @escaping @Sendable (Update) -> Void,
+              progress: @escaping @Sendable (PhotoPreparationProgress) -> Void) async throws -> Update {
         load()
         update(snapshot())
         let options = PHFetchOptions()
@@ -402,6 +442,8 @@ private actor PhotoUtilityIndex {
         options.wantsIncrementalChangeDetails = false
         let result = PHAsset.fetchAssets(with: options)
         var present: Set<String> = [], changed = false
+        var status = PhotoPreparationProgress(total: result.count)
+        lastProgress = status; progress(status)
         defer { flush() }
         for index in 0..<result.count {
             try Task.checkCancellation()
@@ -409,24 +451,33 @@ private actor PhotoUtilityIndex {
             let asset = result.object(at: index), id = asset.localIdentifier
             present.insert(id)
             let modified = asset.modificationDate?.timeIntervalSince1970 ?? 0
-            if state.records[id]?.modified != modified && !deleted.contains(id) {
+            if (state.records[id]?.modified != modified || state.records[id]?.analysisVersion != 2) && !deleted.contains(id) {
                 try await Task.sleep(for: .milliseconds(30))
-                let labels = try await PhotoAnalysisGate.shared.perform { try await self.analyze(asset) }
+                let labels = try? await PhotoAnalysisGate.shared.perform { try await self.analyze(asset) }
                 try Task.checkCancellation()
                 if let labels, !deleted.contains(id) {
+                    let previousLabels = Set(state.records[id]?.labels ?? [])
+                    let newLabels = labels.labels.map(\.rawValue)
                     state.records[id] = Record(modified: modified, captured: asset.creationDate?.timeIntervalSince1970 ?? 0,
-                        labels: labels.map(\.rawValue))
-                    changed = true
-                }
+                        labels: newLabels, analysisVersion: labels.complete ? 2 : 0)
+                    if !labels.complete { status.unavailable += 1 }
+                    changed = changed || previousLabels != Set(newLabels)
+                } else { status.unavailable += 1 }
+            }
+            status.checked = index + 1
+            if index % 8 == 0 || index + 1 == result.count {
+                lastProgress = status; progress(status)
+                if changed { update(snapshot()); changed = false; saveSoon() }
             }
             if index % 24 == 0 {
-                if changed { update(snapshot()); changed = false; saveSoon() }
+                saveSoon()
                 try await Task.sleep(for: .milliseconds(10))
             }
         }
         // Remove old automatic labels, never a user's manual ownership/history.
         state.records = state.records.filter { present.contains($0.key) }
-        update(snapshot())
+        lastProgress = status; progress(status)
+        return snapshot()
     }
 }
 
@@ -435,38 +486,54 @@ private final class PhotoUtilitiesModel: ObservableObject {
     @Published private(set) var revision = 0
     @Published private(set) var running = false
     @Published private(set) var finished = false
+    @Published private(set) var progress = PhotoPreparationProgress()
+    private var lastFinished: Date?
     private(set) var lists: PhotoUtilityIndex.Snapshot = [:]
     let worker = PhotoUtilityIndex()
     private var loaded = false
-    private var restoreTask: Task<PhotoUtilityIndex.Snapshot, Never>?
+    private var restoreTask: Task<PhotoUtilityIndex.Update, Never>?
     private var task: Task<Void, Never>?
     private var token = UUID()
     private var removed: Set<String> = []
+    private var versions = PhotoUtilitySnapshotVersions()
     func ids(for kind: PhotoUtility) -> [String] { lists[kind] ?? [] }
-    private func apply(_ snapshot: PhotoUtilityIndex.Snapshot) {
-        lists = snapshot.mapValues { $0.filter { !removed.contains($0) } }; revision += 1
+    private func apply(_ snapshot: PhotoUtilityIndex.Update) {
+        let accepted = versions.accept(snapshot.version, for: PhotoUtility.allCases)
+        for kind in accepted { lists[kind] = (snapshot.values[kind] ?? []).filter { !removed.contains($0) } }
+        if !accepted.isEmpty { revision += 1 }
     }
     func restore() async {
         guard !loaded else { return }
-        let pending: Task<PhotoUtilityIndex.Snapshot, Never>
+        let pending: Task<PhotoUtilityIndex.Update, Never>
         if let restoreTask { pending = restoreTask }
         else { let worker = worker; pending = Task(priority: .utility) { await worker.snapshot() }; restoreTask = pending }
         let value = await pending.value
         guard !loaded else { return }
-        var merged = value
-        for (kind, ids) in lists { merged[kind] = ids }
-        loaded = true; restoreTask = nil; apply(merged)
+        loaded = true; restoreTask = nil; apply(value)
     }
-    func prepare() {
-        guard task == nil, !finished else { return }
+    func prepare(onDemand: Bool = false) {
+        guard PhotoPreparationRuntime.canRun,
+              PhotoPreparationPolicy.shouldStart(running: task != nil, finished: finished, unavailable: progress.unavailable,
+                onDemand: onDemand, lastFinished: lastFinished, now: Date()) else { return }
+        finished = false; progress = PhotoPreparationProgress()
         let id = UUID(); token = id; running = true
+        LaunchDiagnostics.mark("Utility preparation started")
         let worker = worker
         task = Task(priority: .utility) { [weak self] in
             do {
-                try await worker.scan { [weak self] snapshot in
-                    Task { @MainActor [weak self] in guard let self, self.token == id else { return }; self.apply(snapshot) }
-                }
-                guard let self, self.token == id else { return }; self.running = false; self.finished = true; self.task = nil
+                let final = try await worker.scan(update: { [weak self] snapshot in
+                    Task { @MainActor [weak self] in guard let self, self.token == id, self.running else { return }; self.apply(snapshot) }
+                }, progress: { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.token == id, self.running, progress.checked >= self.progress.checked else { return }
+                        self.progress = progress
+                    }
+                })
+                let completedProgress = await worker.progressSnapshot()
+                guard let self, self.token == id else { return }
+                self.progress = completedProgress
+                self.apply(final); self.running = false; self.finished = true; self.lastFinished = Date(); self.task = nil
+                LaunchDiagnostics.mark("Utility preparation finished")
             } catch {
                 guard let self, self.token == id else { return }; self.running = false; self.task = nil
             }
@@ -481,14 +548,16 @@ private final class PhotoUtilitiesModel: ObservableObject {
         let worker = worker
         Task { [weak self] in
             let recent = await worker.activity(kind, ids: ids, now: Date().timeIntervalSince1970)
-            guard let self else { return }; self.lists[kind] = recent.filter { !self.removed.contains($0) }; self.revision += 1
+            guard let self, self.versions.accept(recent.version, for: [kind]).contains(kind) else { return }
+            self.lists[kind] = recent.ids.filter { !self.removed.contains($0) }; self.revision += 1
         }
     }
     func include(_ assets: [PHAsset], in kind: PhotoUtility) async { apply(await worker.include(assets, in: kind)) }
     func exclude(_ ids: Set<String>, from kind: PhotoUtility) async { apply(await worker.exclude(ids, from: kind)) }
     func clearHistory(_ kind: PhotoUtility) async { apply(await worker.clearHistory(kind)) }
     func remove(_ ids: Set<String>) {
-        removed.formUnion(ids); apply(lists)
+        removed.formUnion(ids)
+        lists = lists.mapValues { $0.filter { !removed.contains($0) } }; revision += 1
         Task { [weak self] in guard let self else { return }; self.apply(await self.worker.remove(ids)) }
     }
     func flush() async { await worker.flush() }
@@ -496,6 +565,7 @@ private final class PhotoUtilitiesModel: ObservableObject {
 
 private struct PhotoUtilityPage: View {
     @Environment(\.locale) private var appLanguageLocale
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var library: PhotoLibrary
     @ObservedObject var index: PhotoUtilitiesModel
     let kind: PhotoUtility
@@ -531,8 +601,15 @@ private struct PhotoUtilityPage: View {
             if kind.analyzesPhotos && index.running {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(L10n.text("Updating quietly…")).font(.caption).foregroundStyle(.secondary)
+                    Text(index.progress.label).font(.caption).foregroundStyle(.secondary)
                 }.padding(.horizontal, 16)
+            }
+            if kind.analyzesPhotos, !index.finished, let message = PhotoPreparationRuntime.pauseMessage {
+                Label(message, systemImage: "pause.circle").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
+            }
+            if kind.analyzesPhotos && index.finished && index.progress.unavailable > 0 {
+                Text(L10n.text("Some photos aren’t available to check yet. Available photos are still included."))
+                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
             }
             if !library.hasAccess {
                 ContentUnavailableView(L10n.text("Photo Access"), systemImage: "photo.badge.exclamationmark",
@@ -614,7 +691,12 @@ private struct PhotoUtilityPage: View {
         .sheet(isPresented: $showingPicker, onDismiss: { Task { await refresh() } }) {
             UtilityPhotoPicker(library: library, index: index, kind: kind)
         }
-        .task { await index.restore(); await refresh() }
+        .task(id: "\(scenePhase)-\(library.libraryChangeRevision)") {
+            guard scenePhase == .active, library.hasAccess else { return }
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            await index.restore(); await refresh()
+            if kind.analyzesPhotos { index.prepare(onDemand: true) }
+        }
         .onChange(of: index.revision) { _, _ in
             if !selecting && !busy && selected == nil && !showingPicker && snapshot != index.ids(for: kind) { Task { await refresh() } }
         }
@@ -727,6 +809,8 @@ private final class SimilarShotThumbnail: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<CGImage?, Error>?
     private var request: PHImageRequestID?
+    private var deadline: Task<Void, Never>?
+    private var completed = false
     private var cancelled = false
 
     func read(_ asset: PHAsset, targetSize: CGSize = CGSize(width: 224, height: 224)) async throws -> CGImage? {
@@ -736,29 +820,54 @@ private final class SimilarShotThumbnail: @unchecked Sendable {
                 if cancelled { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
                 self.continuation = continuation
                 lock.unlock()
+                let timeout = Task.detached(priority: .utility) { [self] in
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    finish(nil)
+                }
+                lock.lock()
+                let alreadyCompleted = completed
+                if !alreadyCompleted { deadline = timeout }
+                lock.unlock()
+                if alreadyCompleted { timeout.cancel(); return }
                 let options = PHImageRequestOptions()
                 options.isNetworkAccessAllowed = false
-                options.deliveryMode = .highQualityFormat
+                options.deliveryMode = .fastFormat
                 options.resizeMode = .fast
                 let id = PHImageManager.default().requestImage(for: asset,
                     targetSize: targetSize, contentMode: .aspectFit, options: options) { [self] image, info in
-                    guard (info?[PHImageResultIsDegradedKey] as? Bool) != true else { return }
-                    self.finish(image?.cgImage)
+                    // Fast/local requests may return a degraded image or a
+                    // cloud-only/error callback without a later full image.
+                    // Every terminal path must release the shared analysis gate.
+                    if let image = image?.cgImage { finish(image); return }
+                    let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
+                    let cloudOnly = (info?[PHImageResultIsInCloudKey] as? Bool) == true
+                    let stopped = (info?[PHImageCancelledKey] as? Bool) == true || info?[PHImageErrorKey] != nil
+                    if !degraded || cloudOnly || stopped { finish(nil) }
                 }
-                lock.lock(); request = id; let shouldCancel = cancelled; lock.unlock()
+                lock.lock(); request = id; let shouldCancel = completed || cancelled; lock.unlock()
                 if shouldCancel { PHImageManager.default().cancelImageRequest(id) }
             }
-        } onCancel: { [self] in self.cancel() }
+        } onCancel: { [self] in cancel() }
     }
-
     private func finish(_ image: CGImage?) {
-        lock.lock(); let continuation = self.continuation; self.continuation = nil; lock.unlock()
+        lock.lock()
+        guard !completed else { lock.unlock(); return }
+        completed = true
+        let continuation = self.continuation, request = self.request, deadline = self.deadline
+        self.continuation = nil; self.deadline = nil
+        lock.unlock()
+        deadline?.cancel()
+        if let request { PHImageManager.default().cancelImageRequest(request) }
         continuation?.resume(returning: image)
     }
     private func cancel() {
         lock.lock(); cancelled = true
-        let request = self.request, continuation = self.continuation
-        self.continuation = nil; lock.unlock()
+        guard !completed else { lock.unlock(); return }
+        completed = true
+        let continuation = self.continuation, request = self.request, deadline = self.deadline
+        self.continuation = nil; self.deadline = nil
+        lock.unlock()
+        deadline?.cancel()
         if let request { PHImageManager.default().cancelImageRequest(request) }
         continuation?.resume(throwing: CancellationError())
     }
@@ -767,6 +876,8 @@ private final class SimilarShotThumbnail: @unchecked Sendable {
 /// All Photos enumeration, thumbnail decoding, Vision work and disk I/O stay on
 /// this worker. No scanner is created or awaited by the app's launch refresh.
 private actor SimilarShotScanner {
+    private var lastProgress = PhotoPreparationProgress()
+    func progressSnapshot() -> PhotoPreparationProgress { lastProgress }
     struct Record: Codable {
         let id: String
         let modified: Double
@@ -853,7 +964,8 @@ private actor SimilarShotScanner {
         return (record, observation)
     }
 
-    func scan(seed: [SimilarShotGroup], update: @escaping @Sendable ([SimilarShotGroup], Int, Int) -> Void) async throws -> [SimilarShotGroup] {
+    func scan(seed: [SimilarShotGroup], update: @escaping @Sendable ([SimilarShotGroup], Int, Int) -> Void,
+              progress: @escaping @Sendable (PhotoPreparationProgress) -> Void) async throws -> [SimilarShotGroup] {
         loadRecords()
         let options = PHFetchOptions()
         options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
@@ -878,6 +990,8 @@ private actor SimilarShotScanner {
         var bands: [UInt64: Set<String>] = [:]
         for record in records.values { for key in SimilarShotCandidatePolicy.bandKeys(record.hash) { bands[key, default: []].insert(record.id) } }
         var changed = false
+        var status = PhotoPreparationProgress(total: total)
+        lastProgress = status; progress(status)
         for index in 0..<total {
             try Task.checkCancellation()
             // Throttle even unavailable/cloud-only previews, not just matches.
@@ -889,8 +1003,14 @@ private actor SimilarShotScanner {
             let record: Record
             if let cached = records[id], cached.modified == modified(asset) { record = cached }
             else {
-                guard let (analyzed, observation) = try await PhotoAnalysisGate.shared.perform({ try await self.makeRecord(asset) }) else { continue }
-                record = analyzed; observations[id] = observation
+                let analyzed = try? await PhotoAnalysisGate.shared.perform { try await self.makeRecord(asset) }
+                try Task.checkCancellation()
+                guard let (fresh, observation) = analyzed else {
+                    status.checked = index + 1; status.unavailable += 1
+                    if index % 8 == 0 || index + 1 == total { lastProgress = status; progress(status) }
+                    continue
+                }
+                record = fresh; observations[id] = observation
             }
             // Bound comparison cost and memory: coarse visual fingerprints find
             // candidates, then Vision verifies the closest few. No all-pairs scan.
@@ -927,11 +1047,14 @@ private actor SimilarShotScanner {
                 }
             }
             if observations.count > 128 { observations.removeAll(keepingCapacity: true) }
-            if changed && (index % 24 == 0 || index + 1 == total) {
+            status.checked = index + 1
+            if index % 8 == 0 || index + 1 == total { lastProgress = status; progress(status) }
+            if changed && (index % 8 == 0 || index + 1 == total) {
                 current = groups(); update(current, index + 1, total); changed = false
             }
         }
         current = groups()
+        lastProgress = status; progress(status)
         return current
     }
 }
@@ -941,6 +1064,8 @@ private final class SimilarShotsModel: ObservableObject {
     @Published var groups: [SimilarShotGroup] = []
     @Published private(set) var running = false
     @Published private(set) var finished = false
+    @Published private(set) var progress = PhotoPreparationProgress()
+    private var lastFinished: Date?
     private let worker = SimilarShotScanner()
     private var task: Task<Void, Never>?
     private var restoreTask: Task<[SimilarShotGroup], Never>?
@@ -969,20 +1094,32 @@ private final class SimilarShotsModel: ObservableObject {
             return assets.count > 1 ? SimilarShotGroup(id: group.id, assets: assets) : nil
         }
     }
-    func prepare() {
-        guard task == nil, !finished else { return }
+    func prepare(onDemand: Bool = false) {
+        guard PhotoPreparationRuntime.canRun,
+              PhotoPreparationPolicy.shouldStart(running: task != nil, finished: finished, unavailable: progress.unavailable,
+                onDemand: onDemand, lastFinished: lastFinished, now: Date()) else { return }
+        finished = false; progress = PhotoPreparationProgress()
         let id = UUID(); token = id; running = true
+        LaunchDiagnostics.mark("Similar Shots preparation started")
         let seed = groups, worker = worker
         task = Task(priority: .utility) { [weak self] in
             do {
-                let result = try await worker.scan(seed: seed) { [weak self] groups, _, _ in
+                let result = try await worker.scan(seed: seed, update: { [weak self] groups, _, _ in
                     Task { @MainActor [weak self] in
-                        guard let self, self.token == id else { return }
+                        guard let self, self.token == id, self.running else { return }
                         self.groups = self.filtered(groups)
                     }
-                }
+                }, progress: { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.token == id, self.running, progress.checked >= self.progress.checked else { return }
+                        self.progress = progress
+                    }
+                })
+                let completedProgress = await worker.progressSnapshot()
                 guard let self, self.token == id else { return }
-                self.groups = self.filtered(result); self.running = false; self.finished = true; self.task = nil
+                self.progress = completedProgress
+                self.groups = self.filtered(result); self.running = false; self.finished = true; self.lastFinished = Date(); self.task = nil
+                LaunchDiagnostics.mark("Similar Shots preparation finished")
             } catch {
                 guard let self, self.token == id else { return }
                 self.running = false; self.task = nil
@@ -1235,8 +1372,15 @@ private struct SimilarShotsPage: View {
                 if scan.running {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(L10n.text("Updating quietly…")).font(.caption).foregroundStyle(.secondary)
+                        Text(scan.progress.label).font(.caption).foregroundStyle(.secondary)
                     }
+                }
+                if !scan.finished, let message = PhotoPreparationRuntime.pauseMessage {
+                    Label(message, systemImage: "pause.circle").font(.caption).foregroundStyle(.secondary)
+                }
+                if scan.finished && scan.progress.unavailable > 0 {
+                    Text(L10n.text("Some photos aren’t available to check yet. Available photos are still included."))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 if displayedGroups.isEmpty {
                     ContentUnavailableView {
@@ -1289,11 +1433,13 @@ private struct SimilarShotsPage: View {
         .navigationBarBackButtonHidden(busy)
         .onChange(of: library.deletionRevision) { old, _ in removeDeleted(library.deletedIDs(since: old)) }
         .navigationTitle(L10n.text("Similar Shots")).navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .sheet(item: $selected) { AlbumPhotoPreview(library: library, asset: $0.asset) }
-        .task {
-            await scan.restore()
-            syncGroups()
+        .task(id: "\(scenePhase)-\(library.libraryChangeRevision)") {
+            guard scenePhase == .active, library.hasAccess else { return }
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            await scan.restore(); syncGroups(); scan.prepare(onDemand: true)
         }
         .onReceive(scan.$groups) { groups in
             // Keep the grid still while the user selects or inspects a photo.
@@ -3066,8 +3212,10 @@ private final class PhotoLibrary: ObservableObject {
             guard !Task.isCancelled, generation == refreshGeneration else { return }
             if let sourceUtility {
                 switch sourceUtility {
-                case .similarShots: await similarShots.restore()
-                case .category: await utilities.restore()
+                case .similarShots: await similarShots.restore(); similarShots.prepare(onDemand: true)
+                case .category(let kind):
+                    await utilities.restore()
+                    if kind.analyzesPhotos { utilities.prepare(onDemand: true) }
                 }
             }
             guard !Task.isCancelled, generation == refreshGeneration else { return }

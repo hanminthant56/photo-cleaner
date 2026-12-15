@@ -3163,6 +3163,7 @@ private struct AlbumPhotoPreview: View {
     @State private var reconciling = false
     @State private var error: String?
     @State private var pageDrag: CGFloat = 0
+    @State private var returnDrag: CGSize = .zero
     @State private var zoom = PhotoZoom()
     @State private var pinching = false
     @State private var pinchEnded = Date.distantPast
@@ -3186,6 +3187,7 @@ private struct AlbumPhotoPreview: View {
         guard !items.isEmpty else { return [] }
         return Array(items[max(0, currentIndex - 1)...min(items.count - 1, currentIndex + 1)])
     }
+    private var chromeOpacity: Double { max(0, 1 - Double(returnDrag.height / 100)) }
     private var position: String {
         guard current != nil else { return "" }
         return L10n.text("\(currentIndex + 1) of \(items.count)") + (hasMore ? "+" : "")
@@ -3197,12 +3199,13 @@ private struct AlbumPhotoPreview: View {
             VStack(spacing: 12) {
                 if let current {
                     PhotoDateHeader(library: library, asset: current) { infoTarget = MediaSelection(asset: current) }
-                        .id(current.localIdentifier).disabled(!canInteract)
+                        .id(current.localIdentifier).disabled(!canInteract || returnDrag.height > 0)
+                        .opacity(chromeOpacity)
                     pager
                     HStack(spacing: 8) {
                         Text(position).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         if fetching { ProgressView().controlSize(.small) }
-                    }
+                    }.opacity(chromeOpacity)
                     HStack(spacing: 12) {
                         Button(action: toggleFavorite) {
                             Image(systemName: library.isFavorite(current) ? "heart.fill" : "heart")
@@ -3216,6 +3219,7 @@ private struct AlbumPhotoPreview: View {
                             albumsChanged: { Task { await reconcileSource() } }, removedFromAlbum: removeItems)
                             .id(current.localIdentifier).disabled(updating || reconciling)
                     }
+                    .opacity(chromeOpacity).allowsHitTesting(returnDrag.height == 0)
                 } else {
                     ProgressView(L10n.text("Loading photos…")).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -3232,12 +3236,12 @@ private struct AlbumPhotoPreview: View {
         }
         .onDisappear { visible = false }
         .onChange(of: currentID) { _, _ in
-            zoom = PhotoZoom(); pinching = false
+            zoom = PhotoZoom(); pinching = false; returnDrag = .zero
             if let current { UtilityActivity.recordView(current) }
             Task { await prefetch() }
         }
         .onChange(of: canInteract) { _, ready in
-            if !ready { pageDrag = 0 }
+            if !ready { pageDrag = 0; returnDrag = .zero }
             if ready && !pendingRemovals.isEmpty {
                 let ids = pendingRemovals; pendingRemovals.removeAll(); removeItems(ids)
             }
@@ -3264,13 +3268,16 @@ private struct AlbumPhotoPreview: View {
                         livePlaybackEnabled: active && canInteract && !pinching) {
                         if active && canInteract { playing = MediaSelection(asset: asset) }
                     }
+                    .scaleEffect(active && !reduceMotion ? max(0.75, 1 - returnDrag.height / 1800) : 1)
+                    .offset(active && !reduceMotion ? returnDrag : .zero)
                     .offset(x: CGFloat((indices[asset.localIdentifier] ?? 0) - currentIndex) * geometry.size.width + pageDrag)
                     .allowsHitTesting(active && canInteract).accessibilityHidden(!active)
                     .transition(.identity)
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
-            .clipped().contentShape(Rectangle())
+            .clipShape(PhotoPagerVisibleArea(downwardExtension: reduceMotion ? 0 : max(0, returnDrag.height)))
+            .contentShape(Rectangle())
             .simultaneousGesture(pageGesture(size: geometry.size))
             .simultaneousGesture(TapGesture(count: 2).onEnded { toggleFavorite() })
             .overlay {
@@ -3279,12 +3286,12 @@ private struct AlbumPhotoPreview: View {
                         pinching = false; pinchEnded = Date()
                         withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)) { zoom = PhotoZoom() }
                     } else {
-                        pinching = true; pageDrag = 0
+                        pinching = true; pageDrag = 0; returnDrag = .zero
                         zoom.magnify(motion.scale, anchor: motion.anchor, in: geometry.size, translation: motion.translation)
                     }
                 }
             }
-            .onChange(of: geometry.size) { old, new in zoom.resize(from: old, to: new); pageDrag = 0 }
+            .onChange(of: geometry.size) { old, new in zoom.resize(from: old, to: new); pageDrag = 0; returnDrag = .zero }
             .accessibilityAction(named: Text(L10n.text("Next item"))) { pageBy(1) }
             .accessibilityAction(named: Text(L10n.text("Previous item"))) { pageBy(-1) }
             .accessibilityAction(named: Text(L10n.text("Close photo viewer"))) { if canInteract { dismiss() } }
@@ -3296,7 +3303,13 @@ private struct AlbumPhotoPreview: View {
                 guard canInteract, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
                 Task { await PhotoAnalysisGate.shared.yieldToInteraction() }
                 if zoom.scale > 1.01 { zoom.pan(value.translation, in: size); return }
+                if value.translation.height > abs(value.translation.width) {
+                    pageDrag = 0
+                    returnDrag = CGSize(width: value.translation.width * 0.35, height: value.translation.height)
+                    return
+                }
                 guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                returnDrag = .zero
                 let x = value.translation.width
                 let edge = (currentIndex == 0 && x > 0) || (currentIndex == items.count - 1 && x < 0)
                 pageDrag = edge ? x * 0.2 : x
@@ -3305,9 +3318,16 @@ private struct AlbumPhotoPreview: View {
                 guard canInteract, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
                 if zoom.scale > 1.01 { zoom.finishPan(); return }
                 let x = value.translation.width
-                if abs(x) > abs(value.translation.height), abs(x) > 45 || abs(value.predictedEndTranslation.width) > size.width * 0.3 {
+                if value.translation.height > abs(x),
+                   value.translation.height > 72 || (value.translation.height > 20 && value.predictedEndTranslation.height > 150) {
+                    dismiss()
+                } else if abs(x) > abs(value.translation.height), abs(x) > 45 || abs(value.predictedEndTranslation.width) > size.width * 0.3 {
                     pageBy(x < 0 ? 1 : -1)
-                } else { withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.92)) { pageDrag = 0 } }
+                } else {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.92)) {
+                        pageDrag = 0; returnDrag = .zero
+                    }
+                }
             }
     }
     private func pageBy(_ step: Int) {
@@ -3315,7 +3335,7 @@ private struct AlbumPhotoPreview: View {
         let next = currentIndex + step
         withAnimation(reduceMotion ? nil : .interactiveSpring(response: 0.28, dampingFraction: 0.92, blendDuration: 0.08)) {
             if items.indices.contains(next) { currentID = items[next].localIdentifier }
-            pageDrag = 0
+            pageDrag = 0; returnDrag = .zero
         }
         if step > 0 { Task { await prefetch() } }
     }
@@ -3348,7 +3368,7 @@ private struct AlbumPhotoPreview: View {
             items.removeAll { fresh.contains($0.localIdentifier) }
             indices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.localIdentifier, $0.offset) })
             if indices[currentID] == nil, !items.isEmpty { currentID = items[min(oldIndex, items.count - 1)].localIdentifier }
-            pageDrag = 0; zoom = PhotoZoom()
+            pageDrag = 0; returnDrag = .zero; zoom = PhotoZoom()
         }
         if items.isEmpty && !hasMore { dismiss() }
         else { Task { await prefetch() } }

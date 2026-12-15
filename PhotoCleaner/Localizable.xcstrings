@@ -8758,6 +8758,209 @@
           }
         }
       }
+    },
+    "Swipe through one album.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Swipe through one album."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အယ်လ်ဘမ်တစ်ခုမှ ပုံများကို စစ်ရန်။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アルバム内の写真をスワイプ。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滑动整理一个相簿。"
+          }
+        }
+      }
+    },
+    "Progress is saved per album. Recently Removed items stay out of review.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Progress is saved per album. Recently Removed items stay out of review."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အယ်လ်ဘမ်တစ်ခုချင်းစီ၏ စစ်ပြီးမှုကို မှတ်ထားသည်။ ဖယ်ထားသည့်ပုံများ မပါဝင်ပါ။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "進行状況はアルバムごとに保存されます。削除待ちの項目は表示されません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按相簿保存进度。待删除的项目不会参与整理。"
+          }
+        }
+      }
+    },
+    "Album unavailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Album unavailable"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အယ်လ်ဘမ် မရနိုင်ပါ"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アルバムを表示できません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相簿不可用"
+          }
+        }
+      }
+    },
+    "Album complete": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Album complete"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အယ်လ်ဘမ် စစ်ပြီးပါပြီ"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アルバムの確認完了"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相簿已整理完毕"
+          }
+        }
+      }
+    },
+    "No photos to review": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No photos to review"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "စစ်ရန် ပုံမရှိပါ"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認する写真はありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有待整理的照片"
+          }
+        }
+      }
+    },
+    "Choose another album or check Photos access.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose another album or check Photos access."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အခြားအယ်လ်ဘမ် ရွေးပါ သို့မဟုတ် ပုံအသုံးပြုခွင့် စစ်ပါ။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "別のアルバムを選ぶか、写真へのアクセス権を確認してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选择其他相簿或检查照片访问权限。"
+          }
+        }
+      }
+    },
+    "New photos in this album will appear here. Originals stay in Apple Photos.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New photos in this album will appear here. Originals stay in Apple Photos."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ဤအယ်လ်ဘမ်သို့ ပုံအသစ်ထည့်လျှင် ဤနေရာတွင် ပေါ်မည်။ မူရင်းပုံများ Apple Photos တွင် ရှိနေမည်။"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このアルバムに追加された新しい写真はここに表示されます。元の写真はAppleの「写真」に残ります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此相簿中的新照片会显示在这里。原件保留在 Apple 照片中。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

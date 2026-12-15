@@ -297,3 +297,13 @@ enum UtilityHistoryPolicy {
         }.prefix(max(0, limit)).map { ($0.key, $0.value) })
     }
 }
+
+
+/// Album progress is independent of whole-library decisions, except staged
+/// removals. Membership is checked before undo/restore may reinsert a card.
+enum AlbumSwipeReviewPolicy {
+    static func needsReview(id: String, albumID: String, memberIDs: Set<String>, removed: Bool,
+                            history: [String: Set<String>]) -> Bool {
+        memberIDs.contains(id) && !removed && !(history[albumID]?.contains(id) ?? false)
+    }
+}

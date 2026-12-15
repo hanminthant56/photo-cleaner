@@ -3187,7 +3187,6 @@ private struct AlbumPhotoPreview: View {
         guard !items.isEmpty else { return [] }
         return Array(items[max(0, currentIndex - 1)...min(items.count - 1, currentIndex + 1)])
     }
-    private var chromeOpacity: Double { max(0, 1 - Double(returnDrag.height / 100)) }
     private var position: String {
         guard current != nil else { return "" }
         return L10n.text("\(currentIndex + 1) of \(items.count)") + (hasMore ? "+" : "")
@@ -3200,12 +3199,11 @@ private struct AlbumPhotoPreview: View {
                 if let current {
                     PhotoDateHeader(library: library, asset: current) { infoTarget = MediaSelection(asset: current) }
                         .id(current.localIdentifier).disabled(!canInteract || returnDrag.height > 0)
-                        .opacity(chromeOpacity)
                     pager
                     HStack(spacing: 8) {
                         Text(position).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         if fetching { ProgressView().controlSize(.small) }
-                    }.opacity(chromeOpacity)
+                    }
                     HStack(spacing: 12) {
                         Button(action: toggleFavorite) {
                             Image(systemName: library.isFavorite(current) ? "heart.fill" : "heart")
@@ -3219,15 +3217,21 @@ private struct AlbumPhotoPreview: View {
                             albumsChanged: { Task { await reconcileSource() } }, removedFromAlbum: removeItems)
                             .id(current.localIdentifier).disabled(updating || reconciling)
                     }
-                    .opacity(chromeOpacity).allowsHitTesting(returnDrag.height == 0)
+                    .allowsHitTesting(returnDrag.height == 0)
                 } else {
                     ProgressView(L10n.text("Loading photos…")).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .padding()
             .background(Color.black.ignoresSafeArea())
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() }.disabled(!canInteract) } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() }.disabled(!canInteract || returnDrag.height > 0) } }
         }
+        // Move the complete panel, including NavigationStack's toolbar and its
+        // safe-area background. The photo keeps its layout inside that panel.
+        .background(Color.black.ignoresSafeArea())
+        .scaleEffect(reduceMotion ? 1 : max(0.75, 1 - returnDrag.height / 1800))
+        .offset(reduceMotion ? .zero : returnDrag)
+        .presentationBackground(.clear)
         .preferredColorScheme(.dark)
         .onAppear {
             visible = true
@@ -3268,15 +3272,13 @@ private struct AlbumPhotoPreview: View {
                         livePlaybackEnabled: active && canInteract && !pinching) {
                         if active && canInteract { playing = MediaSelection(asset: asset) }
                     }
-                    .scaleEffect(active && !reduceMotion ? max(0.75, 1 - returnDrag.height / 1800) : 1)
-                    .offset(active && !reduceMotion ? returnDrag : .zero)
                     .offset(x: CGFloat((indices[asset.localIdentifier] ?? 0) - currentIndex) * geometry.size.width + pageDrag)
                     .allowsHitTesting(active && canInteract).accessibilityHidden(!active)
                     .transition(.identity)
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
-            .clipShape(PhotoPagerVisibleArea(downwardExtension: reduceMotion ? 0 : max(0, returnDrag.height)))
+            .clipped()
             .contentShape(Rectangle())
             .simultaneousGesture(pageGesture(size: geometry.size))
             .simultaneousGesture(TapGesture(count: 2).onEnded { toggleFavorite() })
@@ -3298,7 +3300,7 @@ private struct AlbumPhotoPreview: View {
         }
     }
     private func pageGesture(size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 12)
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .onChanged { value in
                 guard canInteract, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
                 Task { await PhotoAnalysisGate.shared.yieldToInteraction() }

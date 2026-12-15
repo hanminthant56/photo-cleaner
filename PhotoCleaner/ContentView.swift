@@ -3325,6 +3325,12 @@ private struct SwipeAlbumPicker: View {
     var body: some View {
         let _ = appLanguageLocale
         List {
+            if loaded {
+                Section { Text(L10n.text("Progress is saved for each collection. Recently Removed items stay out of review."))
+                    .font(.footnote).foregroundStyle(.secondary) }
+                albumSection(L10n.text("Albums"), albums: matches(groups.user))
+                albumSection(L10n.text("From Photos"), albums: matches(groups.system))
+            }
             if !utilitySources.isEmpty {
                 Section(L10n.text("Utilities")) {
                     ForEach(utilitySources) { source in
@@ -3345,12 +3351,6 @@ private struct SwipeAlbumPicker: View {
                         .accessibilityAddTraits(library.swipeUtility == source ? .isSelected : [])
                     }
                 }
-            }
-            if loaded {
-                Section { Text(L10n.text("Progress is saved for each collection. Recently Removed items stay out of review."))
-                    .font(.footnote).foregroundStyle(.secondary) }
-                albumSection(L10n.text("Albums"), albums: matches(groups.user))
-                albumSection(L10n.text("From Photos"), albums: matches(groups.system))
             }
         }
         .overlay {

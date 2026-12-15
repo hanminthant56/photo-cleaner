@@ -3232,6 +3232,14 @@ private struct SwipeModesSheet: View {
                 VStack(alignment: .leading, spacing: 24) {
                     Text(L10n.text("Choose what to review. Your swipe actions stay the same."))
                         .font(.subheadline).foregroundStyle(.secondary)
+                    ForEach(SwipeModeGroup.allCases) { group in
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(L10n.key(group.rawValue)).font(.title3.weight(.semibold))
+                            LazyVGrid(columns: columns, spacing: 12) {
+                                ForEach(group.modes) { mode in modeTile(mode) }
+                            }
+                        }
+                    }
                     VStack(alignment: .leading, spacing: 12) {
                         Text(L10n.text("Albums")).font(.title3.weight(.semibold))
                         NavigationLink {
@@ -3254,14 +3262,6 @@ private struct SwipeModesSheet: View {
                             .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.08)))
                         }
                         .buttonStyle(.plain)
-                    }
-                    ForEach(SwipeModeGroup.allCases) { group in
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text(L10n.key(group.rawValue)).font(.title3.weight(.semibold))
-                            LazyVGrid(columns: columns, spacing: 12) {
-                                ForEach(group.modes) { mode in modeTile(mode) }
-                            }
-                        }
                     }
                 }
                 .padding(20)

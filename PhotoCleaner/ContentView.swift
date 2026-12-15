@@ -2007,8 +2007,8 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
                         LazyVStack(alignment: .leading, spacing: 28) {
                             AlbumCarouselSection(library: library, title: L10n.text("Albums"), albums: groups.user, coverRevision: coverRevision)
                             AlbumCarouselSection(library: library, title: L10n.text("From Photos"), albums: groups.system.filter { $0.collection.assetCollectionSubtype != .smartAlbumFavorites }, coverRevision: coverRevision, sourceType: .smartAlbum)
-                            CollectionUtilitiesSection(library: library)
                             MonthCollectionsSection(library: library, isActive: isActive)
+                            CollectionUtilitiesSection(library: library)
                             librarySection
                             Label(L10n.text("Hidden and Recently Deleted are managed in Apple Photos."), systemImage: "lock")
                                 .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 24)

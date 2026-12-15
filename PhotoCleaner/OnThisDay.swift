@@ -358,3 +358,39 @@ enum CollectionQueueReturnPolicy {
         AlbumSwipeReviewPolicy.restore(ids, in: &dayReviews)
     }
 }
+
+
+/// Gregorian capture months, with timezone-aware exclusive end boundaries.
+struct PhotoMonth: Hashable, Identifiable {
+    let year: Int
+    let month: Int
+    init?(year: Int, month: Int) {
+        guard (1...9999).contains(year), (1...12).contains(month) else { return nil }
+        self.year = year; self.month = month
+    }
+    init?(containing date: Date, timeZone: TimeZone = .current) {
+        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = timeZone
+        let parts = calendar.dateComponents([.era, .year, .month], from: date)
+        guard parts.era == 1, let year = parts.year, let month = parts.month else { return nil }
+        self.init(year: year, month: month)
+    }
+    var id: String { String(format: "keepora-month/%04d-%02d", year, month) }
+    func interval(timeZone: TimeZone = .current) -> DateInterval {
+        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = timeZone
+        let start = calendar.date(from: DateComponents(year: year, month: month, day: 1))!
+        return DateInterval(start: start, end: calendar.date(byAdding: .month, value: 1, to: start)!)
+    }
+}
+
+enum SwipeAlbumCategory: String, CaseIterable, Identifiable {
+    case albums = "Albums", fromPhotos = "From Photos", utilities = "Utilities", months = "Months"
+    var id: String { rawValue }
+    var symbol: String {
+        switch self {
+        case .albums: return "rectangle.stack"
+        case .fromPhotos: return "photo.on.rectangle"
+        case .utilities: return "square.grid.2x2"
+        case .months: return "calendar"
+        }
+    }
+}

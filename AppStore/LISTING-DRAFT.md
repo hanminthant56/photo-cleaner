@@ -15,7 +15,8 @@ Make room for the memories you want to keep.
 Review your photos and videos one card at a time. Swipe to keep items, set others aside for deletion, or add them to an album. Nothing is permanently deleted by a swipe: deleting originals requires confirmation.
 
 - Organize real Apple Photos albums and manage photos in more than one album.
-- Choose an album or utility collection for swipe review, with progress saved separately for each source.
+- Choose an album, utility collection or capture month for swipe review, with progress saved separately for each source.
+- Browse your memories by month and year, with empty months skipped automatically.
 - Double-tap to update Favorites, with favorite protection before deleting.
 - Revisit photos from this date across the years or the previous seven days.
 - Review Similar Shots prepared on your device, without pressing a Scan button. First-time matches appear as background preparation finds them; saved matches are ready for later visits. Locally unavailable iCloud previews may be skipped.

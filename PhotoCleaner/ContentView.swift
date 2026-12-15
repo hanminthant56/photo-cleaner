@@ -3162,6 +3162,11 @@ private struct AlbumPhotoPreview: View {
     @State private var busy = false
     @State private var reconciling = false
     @State private var error: String?
+    private enum DragAxis: Equatable { case undecided, horizontal, downward }
+    @State private var dragAxis = DragAxis.undecided
+    @State private var closing = false
+    @State private var panelHeight: CGFloat = 600
+    @State private var panelOpacity: Double = 1
     @State private var pageDrag: CGFloat = 0
     @State private var returnDrag: CGSize = .zero
     @State private var zoom = PhotoZoom()
@@ -3182,10 +3187,13 @@ private struct AlbumPhotoPreview: View {
     }
     private var currentIndex: Int { indices[currentID] ?? 0 }
     private var current: PHAsset? { items.indices.contains(currentIndex) ? items[currentIndex] : nil }
-    private var canInteract: Bool { !busy && !updating && !reconciling && infoTarget == nil && playing == nil }
+    private var canInteract: Bool { !closing && !busy && !updating && !reconciling && infoTarget == nil && playing == nil }
     private var nearby: [PHAsset] {
         guard !items.isEmpty else { return [] }
         return Array(items[max(0, currentIndex - 1)...min(items.count - 1, currentIndex + 1)])
+    }
+    private var panelScale: CGFloat {
+        reduceMotion ? 1 : 1 - min(max(0, returnDrag.height) / max(panelHeight, 1), 1) * 0.08
     }
     private var position: String {
         guard current != nil else { return "" }
@@ -3215,7 +3223,7 @@ private struct AlbumPhotoPreview: View {
                         LibraryMediaActionBar(library: library, assets: [current], manageMemberships: true, sourceAlbum: sourceAlbum,
                             busyChanged: { busy = $0 }, deleted: removeItems,
                             albumsChanged: { Task { await reconcileSource() } }, removedFromAlbum: removeItems)
-                            .id(current.localIdentifier).disabled(updating || reconciling)
+                            .id(current.localIdentifier).disabled(updating || reconciling || closing)
                     }
                     .allowsHitTesting(returnDrag.height == 0)
                 } else {
@@ -3224,13 +3232,20 @@ private struct AlbumPhotoPreview: View {
             }
             .padding()
             .background(Color.black.ignoresSafeArea())
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() }.disabled(!canInteract || returnDrag.height > 0) } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { closeViewer() }.disabled(!canInteract || returnDrag.height > 0) } }
         }
         // Move the complete panel, including NavigationStack's toolbar and its
         // safe-area background. The photo keeps its layout inside that panel.
         .background(Color.black.ignoresSafeArea())
-        .scaleEffect(reduceMotion ? 1 : max(0.75, 1 - returnDrag.height / 1800))
+        .background {
+            GeometryReader { geometry in
+                Color.clear.onAppear { panelHeight = geometry.size.height }
+                    .onChange(of: geometry.size.height) { _, height in panelHeight = height }
+            }
+        }
+        .scaleEffect(panelScale)
         .offset(reduceMotion ? .zero : returnDrag)
+        .opacity(panelOpacity)
         .presentationBackground(.clear)
         .preferredColorScheme(.dark)
         .onAppear {
@@ -3245,7 +3260,7 @@ private struct AlbumPhotoPreview: View {
             Task { await prefetch() }
         }
         .onChange(of: canInteract) { _, ready in
-            if !ready { pageDrag = 0; returnDrag = .zero }
+            if !ready && !closing { pageDrag = 0; returnDrag = .zero; dragAxis = .undecided }
             if ready && !pendingRemovals.isEmpty {
                 let ids = pendingRemovals; pendingRemovals.removeAll(); removeItems(ids)
             }
@@ -3257,7 +3272,7 @@ private struct AlbumPhotoPreview: View {
         .onChange(of: library.authorization) { _, _ in dismiss() }
         .sheet(item: $infoTarget) { PhotoInformation(library: library, asset: $0.asset) }
         .fullScreenCover(item: $playing) { VideoPlayback(asset: $0.asset) }
-        .interactiveDismissDisabled(!canInteract)
+        .interactiveDismissDisabled(true)
         .alert(L10n.text("Couldn’t Update Favorite"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button(L10n.text("OK"), role: .cancel) { error = nil }
         } message: { Text(error ?? "") }
@@ -3288,49 +3303,71 @@ private struct AlbumPhotoPreview: View {
                         pinching = false; pinchEnded = Date()
                         withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)) { zoom = PhotoZoom() }
                     } else {
-                        pinching = true; pageDrag = 0; returnDrag = .zero
+                        pinching = true; pageDrag = 0; returnDrag = .zero; dragAxis = .undecided
                         zoom.magnify(motion.scale, anchor: motion.anchor, in: geometry.size, translation: motion.translation)
                     }
                 }
             }
-            .onChange(of: geometry.size) { old, new in zoom.resize(from: old, to: new); pageDrag = 0; returnDrag = .zero }
+            .onChange(of: geometry.size) { old, new in zoom.resize(from: old, to: new); if !closing { pageDrag = 0; returnDrag = .zero; dragAxis = .undecided } }
             .accessibilityAction(named: Text(L10n.text("Next item"))) { pageBy(1) }
             .accessibilityAction(named: Text(L10n.text("Previous item"))) { pageBy(-1) }
-            .accessibilityAction(named: Text(L10n.text("Close photo viewer"))) { if canInteract { dismiss() } }
+            .accessibilityAction(named: Text(L10n.text("Close photo viewer"))) { if canInteract { closeViewer() } }
         }
     }
     private func pageGesture(size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+        DragGesture(minimumDistance: 8, coordinateSpace: .global)
             .onChanged { value in
                 guard canInteract, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
                 Task { await PhotoAnalysisGate.shared.yieldToInteraction() }
                 if zoom.scale > 1.01 { zoom.pan(value.translation, in: size); return }
-                if value.translation.height > abs(value.translation.width) {
-                    pageDrag = 0
-                    returnDrag = CGSize(width: value.translation.width * 0.35, height: value.translation.height)
-                    return
+                let x = value.translation.width, y = value.translation.height
+                // Keep one direction for this gesture rather than switching
+                // between paging and dismissal during a slow diagonal drag.
+                if dragAxis == .undecided {
+                    if y > abs(x) * 1.1 { dragAxis = .downward }
+                    else if abs(x) > abs(y) * 1.1 { dragAxis = .horizontal }
                 }
-                guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                returnDrag = .zero
-                let x = value.translation.width
-                let edge = (currentIndex == 0 && x > 0) || (currentIndex == items.count - 1 && x < 0)
-                pageDrag = edge ? x * 0.2 : x
+                if dragAxis == .downward {
+                    pageDrag = 0
+                    returnDrag = y > 0 ? CGSize(width: x * 0.25, height: y) : .zero
+                } else if dragAxis == .horizontal {
+                    let edge = (currentIndex == 0 && x > 0) || (currentIndex == items.count - 1 && x < 0)
+                    pageDrag = edge ? x * 0.2 : x
+                }
             }
             .onEnded { value in
                 guard canInteract, !pinching, Date().timeIntervalSince(pinchEnded) > 0.12 else { return }
+                let axis = dragAxis; dragAxis = .undecided
                 if zoom.scale > 1.01 { zoom.finishPan(); return }
                 let x = value.translation.width
-                if value.translation.height > abs(x),
-                   value.translation.height > 72 || (value.translation.height > 20 && value.predictedEndTranslation.height > 150) {
-                    dismiss()
-                } else if abs(x) > abs(value.translation.height), abs(x) > 45 || abs(value.predictedEndTranslation.width) > size.width * 0.3 {
+                if axis == .downward {
+                    if PhotoViewerDismissalPolicy.shouldDismiss(horizontal: Double(x),
+                        vertical: Double(value.translation.height), predictedVertical: Double(value.predictedEndTranslation.height),
+                        viewportHeight: Double(panelHeight)) {
+                        closeViewer()
+                    } else { settleDrag() }
+                } else if axis == .horizontal, abs(x) > 45 || abs(value.predictedEndTranslation.width) > size.width * 0.3 {
                     pageBy(x < 0 ? 1 : -1)
-                } else {
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.92)) {
-                        pageDrag = 0; returnDrag = .zero
-                    }
-                }
+                } else { settleDrag() }
             }
+    }
+    private func settleDrag() {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.9)) {
+            pageDrag = 0; returnDrag = .zero
+        }
+    }
+    private func closeViewer() {
+        guard canInteract else { return }
+        closing = true
+        // Finish the panel's motion before removing the full-screen host. This
+        // avoids handing off mid-drag to an unrelated system cover transition.
+        withAnimation(.easeOut(duration: reduceMotion ? 0.15 : 0.28), completionCriteria: .removed) {
+            if reduceMotion { panelOpacity = 0 }
+            else { returnDrag = CGSize(width: returnDrag.width, height: max(panelHeight, 600) + 160) }
+        } completion: {
+            var transaction = Transaction(); transaction.disablesAnimations = true
+            withTransaction(transaction) { dismiss() }
+        }
     }
     private func pageBy(_ step: Int) {
         guard canInteract, !pinching else { return }

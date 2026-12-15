@@ -480,3 +480,18 @@ struct PhotoUtilitySnapshotVersions {
         return accepted
     }
 }
+
+
+/// A small exploratory drag stays open; a deliberate pull or substantial
+/// downward flick closes. Reversing direction cancels even a longer pull.
+enum PhotoViewerDismissalPolicy {
+    static func shouldDismiss(horizontal: Double, vertical: Double, predictedVertical: Double, viewportHeight: Double) -> Bool {
+        guard horizontal.isFinite, vertical.isFinite, predictedVertical.isFinite,
+              vertical > abs(horizontal) else { return false }
+        let height = viewportHeight.isFinite && viewportHeight > 0 ? viewportHeight : 600
+        let distance = max(140, min(260, height * 0.25))
+        let deliberatePull = vertical >= distance && predictedVertical >= vertical * 0.7
+        let downwardFlick = vertical >= 80 && predictedVertical - vertical >= 120 && predictedVertical >= height * 0.5
+        return deliberatePull || downwardFlick
+    }
+}

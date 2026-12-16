@@ -2366,6 +2366,26 @@ private actor AlbumContentsPager {
         cursor = end
         return (assets, cursor < result.count)
     }
+    func reload(in album: PHAssetCollection?, month: PhotoMonth?, depth: Int,
+                excluding removed: Set<String>) async -> AlbumViewerPage {
+        var current: PHAssetCollection?
+        if let album {
+            current = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [album.localIdentifier], options: nil).firstObject
+            guard let current, current.assetCollectionSubtype != .smartAlbumAllHidden else {
+                return AlbumViewerPage(assets: [], hasMore: false)
+            }
+        }
+        var refreshed: [PHAsset] = []
+        repeat {
+            let page = next(in: current, month: month, excluding: removed)
+            refreshed.append(contentsOf: page.assets)
+            if !page.hasMore || refreshed.count >= depth {
+                return AlbumViewerPage(assets: refreshed, hasMore: page.hasMore)
+            }
+            await Task.yield()
+        } while true
+    }
+
     func currentMembers(_ assets: [PHAsset], in album: PHAssetCollection) -> Set<String> {
         let current = PHAsset.fetchAssets(in: album, options: nil)
         return Set(assets.filter { current.index(of: $0) != NSNotFound }.map(\.localIdentifier))
@@ -3059,7 +3079,7 @@ private struct AlbumContentsPage: View {
     @State private var busy = false
     @State private var visible = true
     @State private var excludedFromPager: Set<String> = []
-    @State private var monthNeedsReload = false
+    @State private var gridNeedsReload = false
     private var title: String { month?.title ?? album?.title ?? L10n.text("All Photos") }
     private var chosen: [PHAsset] { assets.filter { checked.contains($0.localIdentifier) } }
 
@@ -3114,25 +3134,24 @@ private struct AlbumContentsPage: View {
         }
         .onChange(of: library.deletionRevision) { old, _ in removeItemsFromGrid(library.deletedIDs(since: old)) }
         .onChange(of: library.libraryChangeRevision) { _, _ in
-            if month != nil { monthNeedsReload = true; Task { await reloadMonthIfNeeded() } }
+            gridNeedsReload = true; Task { await reloadGridIfNeeded() }
         }
-        .onChange(of: loading) { _, value in if !value { Task { await reloadMonthIfNeeded() } } }
-        .onChange(of: selecting) { _, value in if !value { Task { await reloadMonthIfNeeded() } } }
-        .onChange(of: busy) { _, value in if !value { Task { await reloadMonthIfNeeded() } } }
+        .onChange(of: loading) { _, value in if !value { Task { await reloadGridIfNeeded() } } }
+        .onChange(of: selecting) { _, value in if !value { Task { await reloadGridIfNeeded() } } }
+        .onChange(of: busy) { _, value in if !value { Task { await reloadGridIfNeeded() } } }
         .onAppear {
             visible = true
-            Task { await reloadMonthIfNeeded(); if assets.isEmpty && hasMore { await loadMore() } }
+            Task { await reloadGridIfNeeded(); if assets.isEmpty && hasMore { await loadMore() } }
         }
         .onDisappear { visible = false }
         .toolbar(.visible, for: .navigationBar)
         .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .refreshable {
-            guard !loading else { return }
-            pager = AlbumContentsPager(); assets = []; hasMore = true; checked = []; excludedFromPager = []
-            await loadMore()
+            gridNeedsReload = true
+            await reloadGridIfNeeded()
         }
-        .fullScreenCover(item: $selected, onDismiss: { Task { await reconcileMembership(); await reloadMonthIfNeeded() } }) { selection in
+        .fullScreenCover(item: $selected, onDismiss: { Task { await reconcileMembership(); await reloadGridIfNeeded() } }) { selection in
             AlbumPhotoPreview(library: library, index: AlbumViewerIndex(assets), initialID: selection.id, slots: viewerSlots, hasMore: hasMore,
                 sourceAlbum: album?.collection, sourceRemoved: removeItemsFromGrid, loadMore: {
                     await loadMore()
@@ -3141,11 +3160,30 @@ private struct AlbumContentsPage: View {
         }
     }
 
-    @MainActor private func reloadMonthIfNeeded() async {
-        guard month != nil, monthNeedsReload, visible, !loading, !busy, !selecting, selected == nil, library.hasAccess else { return }
-        monthNeedsReload = false
-        pager = AlbumContentsPager(); assets = []; hasMore = true; checked = []; excludedFromPager = []
-        await loadMore()
+    private var canReplaceGrid: Bool {
+        visible && !busy && !selecting && selected == nil && library.hasAccess
+    }
+
+    @MainActor private func reloadGridIfNeeded() async {
+        guard gridNeedsReload, canReplaceGrid, !loading else { return }
+        loading = true
+        defer { loading = false }
+        // Refill the already loaded depth off the main thread. Keep the old
+        // thumbnails and scroll anchor until the entire replacement is ready.
+        let replacement = AlbumContentsPager()
+        let revision = library.libraryChangeRevision
+        let depth = max(64, assets.count)
+        let removed = album == nil && month == nil
+            ? Set(library.decisions.compactMap { $0.value == LibrarySection.removed.rawValue ? $0.key : nil })
+            : Set<String>()
+        let page = await replacement.reload(in: album?.collection, month: month, depth: depth, excluding: removed)
+        guard revision == library.libraryChangeRevision, canReplaceGrid else { return }
+        pager = replacement
+        assets = page.assets
+        hasMore = page.hasMore
+        excludedFromPager.removeAll()
+        checked.removeAll()
+        gridNeedsReload = false
     }
 
     private func albumCell(_ asset: PHAsset) -> some View {
@@ -3520,6 +3558,7 @@ private final class PhotoLibrary: ObservableObject {
     @Published private(set) var hasLoadedSnapshot = false
     @Published private(set) var libraryHasMedia = false
     private var refreshTask: Task<Void, Never>?
+    private var refreshingRevision = 0
     private var refreshGeneration = UUID()
     private var preferencesLoaded = false
     @Published private(set) var swipeMode: SwipeReviewMode = .all
@@ -3534,7 +3573,6 @@ private final class PhotoLibrary: ObservableObject {
     private var displayedQueueSourceID: String?
     var swipeCollectionKey: String? { swipeMonth?.id ?? swipeUtility?.id ?? swipeAlbum?.id }
     var swipeSourceTitle: String { swipeMonth?.title ?? swipeUtility.map { L10n.key($0.title) } ?? swipeAlbum?.title ?? L10n.key(swipeMode.rawValue) }
-    var swipeUpdatesForLibraryChanges: Bool { swipeCollectionKey != nil || swipeMode.updatesForLibraryChanges }
     var swipeUtilityEmptyMessage: String {
         switch swipeUtility {
         case .category(.cameraPhotos): return L10n.text("Photos with camera metadata appear here automatically.")
@@ -3663,11 +3701,17 @@ private final class PhotoLibrary: ObservableObject {
 
     func refresh(synchronizeEdits: Bool = false) {
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        if synchronizeEdits && status == authorization && refreshTask != nil && dayScope == OnThisDayScope() { return }
+        if synchronizeEdits && status == authorization && refreshTask != nil &&
+            refreshingRevision == libraryChangeRevision && dayScope == OnThisDayScope() { return }
+        refreshingRevision = libraryChangeRevision
         refreshTask?.cancel(); refreshTask = nil
         pageTask?.cancel(); pageTask = nil
         for task in collectionTasks.values { task.cancel() }
-        collectionTasks.removeAll(); readyCollections.removeAll()
+        collectionTasks.removeAll()
+        // Keep a visible review grid mounted while its replacement is fetched.
+        if synchronizeEdits, status == authorization, let requestedCollection {
+            readyCollections.formIntersection([requestedCollection])
+        } else { readyCollections.removeAll() }
         refreshGeneration = UUID()
         let generation = refreshGeneration
         let metadataAtStart = metadataRevision
@@ -3783,7 +3827,7 @@ private final class PhotoLibrary: ObservableObject {
             reviewRevision += 1
             refreshTask = nil
             ensureQueueBuffer()
-            if let requestedCollection { prepareCollection(requestedCollection) }
+            if let requestedCollection { prepareCollection(requestedCollection, force: synchronizeEdits) }
         }
     }
 
@@ -3827,13 +3871,13 @@ private final class PhotoLibrary: ObservableObject {
 
     func collectionReady(_ section: LibrarySection) -> Bool { readyCollections.contains(section) }
 
-    func prepareCollection(_ section: LibrarySection) {
+    func prepareCollection(_ section: LibrarySection, force: Bool = false) {
         requestedCollection = section == .all ? nil : section
         for other in Array(collectionTasks.keys) where other != section {
             collectionTasks.removeValue(forKey: other)?.cancel()
         }
         guard section != .all, preferencesLoaded, refreshTask == nil, hasAccess,
-              !readyCollections.contains(section), collectionTasks[section] == nil else { return }
+              force || !readyCollections.contains(section), collectionTasks[section] == nil else { return }
         let generation = refreshGeneration
         let worker = pager
         let ids = decisions.compactMap { $0.value == section.rawValue ? $0.key : nil }
@@ -4629,7 +4673,6 @@ struct ContentView: View {
     @State private var inspectedSection: LibrarySection = .kept
     @State private var viewedID: String?
     @StateObject private var photoSlots = PhotoSlotFrames()
-    @StateObject private var swipeSlots = PhotoSlotFrames()
     @StateObject private var swipeSharing = MediaSharePreparation()
     @State private var albumTarget: MediaSelection?
     @State private var mainInfoTarget: MediaSelection?
@@ -4644,6 +4687,8 @@ struct ContentView: View {
     @State private var photoActionError: String?
     @State private var wasBackgrounded = false
     @State private var dayChangeRevision = 0
+    @State private var appliedLibraryRevision = 0
+    @State private var appliedDayRevision = 0
     @State private var similarEnvironmentRevision = 0
     @State private var showingSwipeModes = false
     @State private var isAwaitingQueueReturn = false
@@ -4731,18 +4776,20 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             dayChangeRevision += 1
         }
-        .task(id: "\(library.libraryChangeRevision)-\(dayChangeRevision)") {
-            guard library.swipeUpdatesForLibraryChanges, appTab == .swipe, scenePhase == .active,
-                  library.libraryChangeRevision > 0 || dayChangeRevision > 0 else { return }
+        .task(id: "\(library.libraryChangeRevision)-\(dayChangeRevision)-\(scenePhase)") {
+            guard scenePhase == .active, library.hasAccess,
+                  library.libraryChangeRevision != appliedLibraryRevision || dayChangeRevision != appliedDayRevision else { return }
             do {
-                try await Task.sleep(for: .milliseconds(750))
-                while isAwaitingQueueReturn || isDismissing || isSavingAlbum || isUpdatingFavorite || isUndoing || cardPinching || offset != .zero ||
+                // Coalesce bursts from a single Photos edit in every source, including All Photos.
+                try await Task.sleep(for: .milliseconds(80))
+                while library.isReturningCollection || isAwaitingQueueReturn || isDismissing || isSavingAlbum || isUpdatingFavorite || isUndoing || cardPinching || offset != .zero ||
                       albumTarget != nil || mainInfoTarget != nil || playing != nil || showingSwipeModes || showingSettings || swipeSharing.isPreparing || swipeSharing.payload != nil {
-                    try await Task.sleep(for: .milliseconds(200))
+                    try await Task.sleep(for: .milliseconds(80))
                 }
             } catch { return }
-            guard library.swipeUpdatesForLibraryChanges, appTab == .swipe, scenePhase == .active else { return }
-            library.refresh()
+            guard !Task.isCancelled, scenePhase == .active,
+                  library.libraryChangeRevision != appliedLibraryRevision || dayChangeRevision != appliedDayRevision else { return }
+            synchronizePhotos()
         }
         .task(id: "reminder-\(reminders.pendingOpen?.id.uuidString ?? "none")-\(scenePhase)-\(library.hasLoadedSnapshot)-\(library.hasAccess)") {
             guard let request = reminders.pendingOpen, scenePhase == .active else { return }
@@ -4764,7 +4811,7 @@ struct ContentView: View {
             if tab == .swipe {
                 switchSection(.all)
                 if let asset = library.pending.first { UtilityActivity.recordView(asset) }
-                if library.swipeUpdatesForLibraryChanges { dayChangeRevision += 1 }
+                if library.swipeCollectionKey != nil || library.swipeMode.usesDateScope { dayChangeRevision += 1 }
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -4776,7 +4823,7 @@ struct ContentView: View {
                 library.flushPendingWrites()
             } else if phase == .active && wasBackgrounded {
                 wasBackgrounded = false
-                library.refresh(synchronizeEdits: true)
+                synchronizePhotos()
             }
         }
         .background(ShakeUndoReceiver(enabled: !library.isReturningCollection && !isAwaitingQueueReturn && appTab == .swipe && section == .all && inspected == nil && albumTarget == nil && mainInfoTarget == nil && playing == nil && !showingSwipeModes && !showingSettings && !swipeSharing.isPreparing && swipeSharing.payload == nil && !isDismissing && !isUpdatingFavorite && !isSavingAlbum && !isUndoing && scenePhase == .active) {
@@ -4793,6 +4840,12 @@ struct ContentView: View {
             .presentationDetents([.large])
             .preferredColorScheme(.dark)
         }
+    }
+
+    private func synchronizePhotos() {
+        appliedLibraryRevision = library.libraryChangeRevision
+        appliedDayRevision = dayChangeRevision
+        library.refresh(synchronizeEdits: true)
     }
 
     private var mainContent: some View {
@@ -4891,19 +4944,23 @@ struct ContentView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                TabPageTitle(title: L10n.text("Swipe"))
-                if library.swipeMode == .weekAgo {
-                    Text(library.dayScope.previousWeekLabel)
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                } else if library.swipeMode == .onThisDay {
-                    let captureDate = library.pending.first?.creationDate
-                    let year = captureDate.map { library.dayScope.calendar.component(.year, from: $0) } ?? library.dayScope.year
-                    Text("\(library.dayScope.displayDate) · \(String(year))")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
+        VStack(alignment: .leading, spacing: 3) {
+            swipeHeaderControls
+            if let asset = library.pending.first {
+                SwipeCaptureDate(date: asset.creationDate, scope: library.dayScope, week: library.swipeMode == .weekAgo)
+                    .equatable()
+            } else if library.swipeMode == .weekAgo {
+                Text(library.dayScope.previousWeekLabel).font(.caption).foregroundStyle(.secondary)
+            } else if library.swipeMode == .onThisDay {
+                Text(library.dayScope.displayDate).font(.caption).foregroundStyle(.secondary)
             }
+        }
+        .padding(.horizontal, 8)
+    }
+
+    private var swipeHeaderControls: some View {
+        HStack(spacing: 12) {
+            TabPageTitle(title: L10n.text("Swipe"))
             Spacer(minLength: 0)
             Button { showingSwipeModes = true } label: {
                 HStack(spacing: 6) {
@@ -4921,7 +4978,6 @@ struct ContentView: View {
             .accessibilityHint(L10n.text("Choose how to review your photos"))
             collectionMenu
         }
-        .padding(.horizontal, 8)
     }
 
     private var collectionMenu: some View {
@@ -5059,31 +5115,8 @@ struct ContentView: View {
             }
         }
         .frame(width: size.width, height: size.height)
-        // Track the stationary deck, never the card's live swipe offset.
-        .background(GeometryReader { geometry in
-            Color.clear.onChange(of: geometry.frame(in: .global), initial: true) { _, frame in
-                swipeSlots.viewport = frame
-                if let id = library.pending.first?.localIdentifier {
-                    swipeSlots.frames = [id: frame]
-                }
-            }
-        })
         .coordinateSpace(name: "swipeDeck")
         .accessibilityElement(children: .contain)
-    }
-
-    private func inspectSwipeCard(_ asset: PHAsset) {
-        guard canChooseSwipeMode, inspected == nil, !showingSwipeModes,
-              albumTarget == nil, mainInfoTarget == nil, playing == nil,
-              Date().timeIntervalSince(cardPinchEnded) > 0.12,
-              library.pending.first?.localIdentifier == asset.localIdentifier else { return }
-        swipeSlots.frames = [asset.localIdentifier: swipeSlots.viewport]
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            inspectedSection = .all
-            inspected = MediaSelection(asset: asset)
-        }
     }
 
     private var swipeCardInteractive: Bool {
@@ -5103,8 +5136,6 @@ struct ContentView: View {
             zoom: front ? cardZoom : PhotoZoom(),
             favorite: library.isFavorite(asset),
             livePlaybackEnabled: front && swipeCardPinchEnabled && !cardPinching,
-            isPreviewing: inspectedSection == .all && inspected?.id == asset.localIdentifier,
-            preview: { inspectSwipeCard(asset) },
             favoriteTap: { toggleFavorite(asset) },
             play: { playing = MediaSelection(asset: asset) }
         )
@@ -5228,7 +5259,6 @@ struct ContentView: View {
     private func mediaCard(asset: PHAsset, depth: Int, size: CGSize) -> some View {
         swipeCardGestures(asset: asset, depth: depth, size: size)
             .accessibilityAction(named: Text(L10n.text("Reset zoom"))) { withAnimation { cardZoom = PhotoZoom() } }
-            .accessibilityAction(.default) { inspectSwipeCard(asset) }
             .accessibilityAction(named: Text(library.isFavorite(asset) ? L10n.text("Remove from Favorites") : L10n.text("Add to Favorites"))) { toggleFavorite(asset) }
             .accessibilityAction(named: Text(L10n.text("Share"))) { if canChooseSwipeMode { swipeSharing.prepare([asset]) } }
             .accessibilityAction(named: Text(L10n.text("Add to album"))) { openAlbums(for: asset) }
@@ -5386,7 +5416,7 @@ struct ContentView: View {
         if let selection = similar?.selection ?? inspected {
             CollectionDetail(library: library, section: similar == nil ? inspectedSection : .kept,
                 initialID: selection.id,
-                slots: similar?.slots ?? (inspectedSection == .all ? swipeSlots : photoSlots),
+                slots: similar?.slots ?? photoSlots,
                 screenInsets: window.safeAreaInsets, album: similar?.album,
                 onPage: { id in
                     if similar != nil { similarViewer.pageID = id }
@@ -6168,6 +6198,35 @@ private struct PhotoZoom {
     }
 }
 
+private struct SwipeCaptureDate: View, Equatable {
+    @Environment(\.locale) private var locale
+    let date: Date?
+    let scope: OnThisDayScope
+    let week: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.date == rhs.date && lhs.scope == rhs.scope && lhs.week == rhs.week
+    }
+
+    var body: some View {
+        let _ = locale
+        let label = Text(verbatim: scope.captureLabel(date)).fontWeight(.medium)
+        Group {
+            if week {
+                let range = Text(verbatim: "(\(scope.previousWeekLabel))").foregroundStyle(.secondary)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { label; range }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 2) { label; range }
+                }
+            } else { label }
+        }
+        .font(.caption)
+        .foregroundStyle(.white.opacity(0.75))
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct MediaCard: View {
     @Environment(\.locale) private var appLanguageLocale
     let asset: PHAsset
@@ -6175,8 +6234,6 @@ private struct MediaCard: View {
     var zoom = PhotoZoom()
     var favorite = false
     var livePlaybackEnabled = true
-    let isPreviewing: Bool
-    let preview: () -> Void
     let favoriteTap: () -> Void
     let play: () -> Void
 
@@ -6188,18 +6245,9 @@ private struct MediaCard: View {
                 .frame(width: size.width, height: size.height)
                 .scaleEffect(zoom.scale)
                 .offset(zoom.offset)
-                .opacity(isPreviewing ? 0 : 1)
                 .contentShape(Rectangle())
-                .simultaneousGesture(
-                    TapGesture(count: 2).exclusively(before: TapGesture())
-                        .onEnded { tap in
-                            switch tap {
-                            case .first: favoriteTap()
-                            case .second: preview()
-                            }
-                        }
-                )
-            if asset.mediaType == .video && !isPreviewing {
+                .simultaneousGesture(TapGesture(count: 2).onEnded { favoriteTap() })
+            if asset.mediaType == .video {
                 Button(action: play) {
                     Image(systemName: "play.fill")
                         .font(.system(size: 26, weight: .semibold))
@@ -6727,6 +6775,7 @@ private struct CollectionDetail: View {
     @State private var viewerVisible = true
     @State private var albumRemovedIDs: Set<String> = []
     @State private var albumPendingRemovals: Set<String> = []
+    @State private var albumRefreshNeeded = false
     @State private var playing: MediaSelection?
     @State private var infoTarget: MediaSelection?
     @State private var confirmation: MediaSelection?
@@ -6768,9 +6817,6 @@ private struct CollectionDetail: View {
         let index: AlbumViewerIndex
         if let album {
             index = album.index
-        } else if section == .all {
-            // Previewing the top card never consumes or reorders the swipe queue.
-            index = AlbumViewerIndex(Array(library.pending.prefix(1)))
         } else { index = AlbumViewerIndex(library.items(in: section)) }
         _items = State(initialValue: index.assets)
         _itemIndices = State(initialValue: index.positions)
@@ -6892,15 +6938,16 @@ private struct CollectionDetail: View {
             let ids = library.deletedIDs(since: old)
             if albumCanUpdate { removeAlbumItems(ids) } else { albumPendingRemovals.formUnion(ids) }
         }
+        .onChange(of: library.libraryChangeRevision) { _, _ in
+            if album != nil { albumRefreshNeeded = true }
+        }
+        .task(id: albumRefreshKey) { await refreshViewerPhotos() }
         .onChange(of: albumCanUpdate) { _, ready in
             if ready && !albumPendingRemovals.isEmpty {
                 let ids = albumPendingRemovals; albumPendingRemovals.removeAll(); removeAlbumItems(ids)
             }
         }
-        .onChange(of: library.pending.first?.localIdentifier) { _, id in
-            if section == .all && id != currentID && !closing { onClose() }
-        }
-        .onChange(of: library.authorization) { _, _ in if album != nil || section == .all { onClose() } }
+        .onChange(of: library.authorization) { _, _ in if album != nil { onClose() } }
         .sheet(item: $infoTarget) { PhotoInformation(library: library, asset: $0.asset) }
         .sheet(item: $queueReturn, onDismiss: {
             if let request = confirmedReturn {
@@ -7263,6 +7310,29 @@ private struct CollectionDetail: View {
                 .buttonStyle(.plain).accessibilityLabel(L10n.text("Play video"))
             }
         }
+    }
+
+    private var albumRefreshKey: Int? {
+        guard albumRefreshNeeded, albumCanUpdate, dragAxis == nil, !pinching,
+              !albumFetching, !selectingAlbumAction else { return nil }
+        return library.libraryChangeRevision
+    }
+
+    private var selectingAlbumAction: Bool {
+        albumSelection != nil || confirmation != nil || sharing.isPreparing
+    }
+
+    @MainActor private func refreshViewerPhotos() async {
+        guard let revision = albumRefreshKey, library.hasAccess else { return }
+        let ids = items.map(\.localIdentifier)
+        let refreshed = await library.utilities.worker.assets(ids)
+        guard !Task.isCancelled, albumRefreshKey == revision, library.hasAccess else { return }
+        albumRefreshNeeded = false
+        let remaining = Set(refreshed.map(\.localIdentifier))
+        let missing = Set(ids).subtracting(remaining)
+        // Preserve the viewing order even when Photos changes album membership.
+        if !missing.isEmpty { removeAlbumItems(missing) }
+        if items.map(\.localIdentifier) == refreshed.map(\.localIdentifier) { items = refreshed }
     }
 
     private var albumInteractionBusy: Bool { albumBusy || albumReconciling }

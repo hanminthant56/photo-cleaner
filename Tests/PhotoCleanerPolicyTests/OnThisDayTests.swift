@@ -8,6 +8,25 @@ final class OnThisDayTests: XCTestCase {
         OnThisDayScope(now: date("2026-12-10T12:00:00Z"), timeZone: utc)
     }
 
+    func testSwipeCaptureLabelUsesPhotoDateAndLocalYear() {
+        let zone = TimeZone(secondsFromGMT: 9 * 3600)!
+        let today = OnThisDayScope(now: date("2026-12-16T03:00:00Z"), timeZone: zone)
+        let capture = date("2023-12-31T15:00:00Z")
+        let january = OnThisDayScope(now: date("2024-01-01T00:00:00Z"), timeZone: zone)
+        XCTAssertEqual(today.captureLabel(capture), "\(january.displayDate) · 2024")
+        XCTAssertEqual(today.captureLabel(nil), L10n.text("Date unavailable"))
+    }
+
+    func testWeekRewindIncludesCaptureDateAndKeepsRangeStable() {
+        let today = OnThisDayScope(now: date("2026-12-16T12:00:00Z"), timeZone: utc)
+        let first = date("2026-12-09T00:00:00Z")
+        let last = date("2026-12-15T23:59:59Z")
+        XCTAssertEqual(today.previousWeek.start, first)
+        XCTAssertTrue(today.matchesPreviousWeek(last))
+        XCTAssertNotEqual(today.captureLabel(first), today.captureLabel(last))
+        XCTAssertFalse(today.previousWeekLabel.isEmpty)
+    }
+
     func testMatchingUsesMonthAndDayAcrossCaptureYears() {
         let scope = december2026()
         for year in [1980, 2001, 2025, 2026] {

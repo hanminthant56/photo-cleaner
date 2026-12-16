@@ -17,7 +17,6 @@ enum SwipeReviewMode: String, CaseIterable, Identifiable {
     case weekAgo = "Week Rewind"
     var id: String { rawValue }
     var usesDateScope: Bool { self == .onThisDay || self == .weekAgo }
-    var updatesForLibraryChanges: Bool { self != .all }
     var group: SwipeModeGroup { usesDateScope ? .revisit : .browse }
     var symbol: String {
         switch self {
@@ -122,6 +121,12 @@ struct OnThisDayScope: Equatable {
 
     var key: String { String(format: "%04d-%02d-%02d", year, month, day) }
     var yearPrefix: String { String(format: "%04d-", year) }
+    func captureLabel(_ date: Date?) -> String {
+        guard let date else { return L10n.text("Date unavailable") }
+        let capture = OnThisDayScope(now: date, timeZone: timeZone)
+        return "\(capture.displayDate) · \(capture.year)"
+    }
+
     var displayDate: String {
         let formatter = DateFormatter()
         formatter.locale = L10n.locale

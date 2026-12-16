@@ -7966,6 +7966,17 @@ private struct AlbumAddConfirmation: View {
     }
 }
 
+// Keep the row padding inside the button so the margins and spacer accept taps.
+private struct AlbumRowLabel: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .contentShape(Rectangle())
+    }
+}
+
 private struct AlbumPicker: View {
     @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
@@ -8069,8 +8080,12 @@ private struct AlbumPicker: View {
                 }
                 Section {
                     Button { title = ""; creating = true } label: {
-                        Label(L10n.text("New Album"), systemImage: "plus").foregroundStyle(.mint).padding(.vertical, 8)
-                    }.buttonStyle(.plain)
+                        Label(L10n.text("New Album"), systemImage: "plus")
+                            .foregroundStyle(.mint)
+                            .modifier(AlbumRowLabel())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowInsets(EdgeInsets())
                 }
                 Section(manageMemberships ? L10n.text("Other Albums") : L10n.text("Albums")) {
                     ForEach(availableAlbums, id: \.localIdentifier) { album in
@@ -8080,8 +8095,11 @@ private struct AlbumPicker: View {
                                 Text(album.localizedTitle ?? L10n.text("Untitled Album")).foregroundStyle(.primary)
                                 Spacer()
                                 Image(systemName: "plus").font(.caption).foregroundStyle(.mint)
-                            }.padding(.vertical, 10)
-                        }.buttonStyle(.plain)
+                            }
+                            .modifier(AlbumRowLabel())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowInsets(EdgeInsets())
                     }
                     if availableAlbums.isEmpty && !isLoading {
                         Text(L10n.text("Create an album to add your items.")).font(.subheadline).foregroundStyle(.secondary)

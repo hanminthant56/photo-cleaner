@@ -732,3 +732,13 @@ Vision generates feature prints on demand for plausible pairs. Only a small roll
 Preview loading and Vision can overlap across the two scanners. Vision stays serialized. The lower priority scanner waits briefly only under contention. Utilities also skip a second large QR check when the first already used that size.
 
 For device validation, compare the Xcode debug lines “Utilities finished” and “Similar Shots finished” on first launch, unchanged relaunch, a single edit and an interrupted scan. They report aggregate work counts and elapsed time from launch. Check unavailable iCloud previews separately. A zero count for a stage means no new work in that stage, even if metadata validation is still running.
+
+### Automatic and on-demand recognition
+
+On battery, the normal automatic pass prepares Smart Albums, Camera Photos and Similar Shots. Opening Receipts or Documents in Collection or Swipe enables shared document detection and OCR. QR Codes enables barcode detection and Handwriting enables handwriting classification. Leaving the advanced album pauses its outstanding work on battery. Results, manual corrections and pending text checks are retained. Other advanced categories can remain incomplete until opened or charged, including their contributions to search.
+
+Charging or running on external power with a full battery enables all checks. When only advanced work remains, Keepora requests a background processing opportunity on external power. iOS controls grant timing, and Low Power Mode, thermal limits, permissions and unavailable local previews still apply. No preference switches or new permissions are required.
+
+The recognition cache stores per-photo completion flags separately from Smart Album progress. A legacy version 3 entry with no flags represents the former combined scanner. Pending text candidates are honored independently. Debug log flags are 0 for quick only, 1 for document and receipt recognition, 2 for QR codes, 4 for handwriting and 7 for all three checks.
+
+Device checks should cover launch on battery, opening each advanced source in both tabs, changing albums during OCR, switching tabs, a full-screen preview, unplugging mid-scan, relaunch with pending text checks, and an iOS background grant. Confirm cached matches stay visible and a battery-only quick pass logs zero detailed checks.

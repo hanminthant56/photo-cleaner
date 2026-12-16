@@ -503,6 +503,7 @@ struct PhotoPreparationProgress: Equatable, Sendable {
     var total = 0
     var unavailable = 0
     var pendingDetails = 0
+    var advancedRemaining = false
 }
 
 enum PhotoPreparationPolicy {
@@ -655,5 +656,41 @@ enum UtilityAlbumOrder {
         }
         output.append(contentsOf: additions.dropFirst(next))
         return output
+    }
+}
+
+/// Smart Albums and camera metadata are always eligible. These bits represent
+/// only additional work, so finishing a quick pass never marks it completed.
+struct AdvancedChecks: OptionSet, Sendable {
+    let rawValue: Int
+    static let text = Self(rawValue: 1)
+    static let qr = Self(rawValue: 2)
+    static let handwriting = Self(rawValue: 4)
+    static let all: Self = [.text, .qr, .handwriting]
+
+    static func required(for kind: PhotoUtility?) -> Self {
+        switch kind {
+        case .receipts, .documents: return .text
+        case .qrCodes: return .qr
+        case .handwriting: return .handwriting
+        default: return []
+        }
+    }
+
+    static func requested(charging: Bool, foreground: Bool, source: SwipeUtilitySource?) -> Self {
+        if charging { return .all }
+        guard foreground, case .category(let kind) = source else { return [] }
+        return required(for: kind)
+    }
+
+    /// Existing v3 records with no mask were created by the combined scanner.
+    static func cached(currentVersion: Bool, mask: Int?) -> Self {
+        guard currentVersion else { return [] }
+        return mask.map { Self(rawValue: $0) } ?? .all
+    }
+
+    func covers(_ kind: PhotoUtility) -> Bool {
+        let required = Self.required(for: kind)
+        return !required.isEmpty && contains(required)
     }
 }

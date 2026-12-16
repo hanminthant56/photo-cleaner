@@ -1504,12 +1504,24 @@ private actor SimilarShotScanner {
         guard authorization == .authorized || authorization == .limited else { return [] }
         guard let url = Self.cacheURL("groups"), let data = try? Data(contentsOf: url),
               let saved = try? JSONDecoder().decode([SavedGroup].self, from: data) else { return [] }
-        return saved.compactMap { group in
-            let expected = Dictionary(group.members.map { ($0.id, $0.modified) }, uniquingKeysWith: { first, _ in first })
-            let result = PHAsset.fetchAssets(withLocalIdentifiers: Array(expected.keys), options: nil)
-            var assets: [PHAsset] = []
+        // Resolve many groups per PhotoKit request while still checking each
+        // member's modification date and current visibility on every restore.
+        let ids = Array(Set(saved.flatMap { $0.members.map(\.id) }))
+        var available: [String: PHAsset] = [:]
+        for start in stride(from: 0, to: ids.count, by: 256) {
+            guard !Task.isCancelled else { return [] }
+            let batch = Array(ids[start..<min(start + 256, ids.count)])
+            let result = PHAsset.fetchAssets(withLocalIdentifiers: batch, options: nil)
             result.enumerateObjects { asset, _, _ in
-                if !asset.isHidden, expected[asset.localIdentifier] == (asset.modificationDate?.timeIntervalSince1970 ?? 0) { assets.append(asset) }
+                if !asset.isHidden { available[asset.localIdentifier] = asset }
+            }
+        }
+        return saved.compactMap { group in
+            var seen = Set<String>()
+            var assets = group.members.compactMap { member -> PHAsset? in
+                guard seen.insert(member.id).inserted, let asset = available[member.id],
+                      modified(asset) == member.modified else { return nil }
+                return asset
             }
             assets.sort { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
             return assets.count > 1 ? SimilarShotGroup(id: assets.map(\.localIdentifier).min()!, assets: assets) : nil
@@ -1604,9 +1616,13 @@ private actor SimilarShotScanner {
             }.sorted { ($0.assets.first?.creationDate ?? .distantPast) > ($1.assets.first?.creationDate ?? .distantPast) }
         }
         var current = seed
-        // Persist partial progress too, so leaving the app never loses found matches.
+        // A complete feature archive is expensive to serialize. Bound periodic
+        // writes by elapsed time, even during a fast pass over cached records.
+        let clock = ContinuousClock()
+        var nextSave = clock.now.advanced(by: .seconds(15))
         defer {
-            current = groups(); save(current)
+            if !completed { current = groups() }
+            save(current)
             saveCheckpoint(completed ? nil : cursor)
         }
         update(current, start, total)
@@ -1618,6 +1634,13 @@ private actor SimilarShotScanner {
         lastProgress = status; progress(status)
         for index in start..<total {
             try Task.checkCancellation()
+            if clock.now >= nextSave {
+                try await PhotoAnalysisGate.shared.waitForIdle()
+                current = groups()
+                save(current)
+                saveCheckpoint(cursor)
+                nextSave = clock.now.advanced(by: .seconds(15))
+            }
             if index % 16 == 0 { await Task.yield() }
             if ProcessInfo.processInfo.isLowPowerModeEnabled || ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical {
                 throw CancellationError()
@@ -1631,7 +1654,6 @@ private actor SimilarShotScanner {
                 guard let (fresh, observation) = analyzed else {
                     status.checked = index + 1; status.unavailable += 1
                     cursor.lastID = id; cursor.captured = asset.creationDate?.timeIntervalSince1970; cursor.unavailable = status.unavailable
-                    if index % 24 == 0 { current = groups(); save(current); saveCheckpoint(cursor) }
                     if index % 8 == 0 || index + 1 == total { lastProgress = status; progress(status) }
                     continue
                 }
@@ -1674,7 +1696,6 @@ private actor SimilarShotScanner {
             if observations.count > 128 { observations.removeAll(keepingCapacity: true) }
             status.checked = index + 1
             cursor.lastID = id; cursor.captured = asset.creationDate?.timeIntervalSince1970; cursor.unavailable = status.unavailable
-            if index % 24 == 0 { current = groups(); save(current); saveCheckpoint(cursor) }
             if index % 8 == 0 || index + 1 == total { lastProgress = status; progress(status) }
             if changed && (index % 8 == 0 || index + 1 == total) {
                 current = groups(); update(current, index + 1, total); changed = false
@@ -1821,6 +1842,15 @@ enum UtilityBackgroundWork {
     private static var closing: Task<Void, Never>?
     private static var similar: SimilarShotsModel { .shared }
     private static var utilities: PhotoUtilitiesModel { .shared }
+
+    static func restoreCollections() async {
+        // Independent cache actors can publish as soon as each is ready.
+        // Keep expensive Vision work behind the existing shared gate.
+        let index = utilities
+        async let cachedAlbums: Void = index.restore()
+        await similar.restore()
+        await cachedAlbums
+    }
     private static var hasAccess: Bool {
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         return status == .authorized || status == .limited
@@ -1865,7 +1895,7 @@ enum UtilityBackgroundWork {
     private static func begin(_ id: UUID, grant: Grant) {
         run = Run(id: id, grant: grant)
         let operation = Task { @MainActor in
-            await similar.restore(); await utilities.restore()
+            await restoreCollections()
             let success = await prepareUntilFinished()
             await finish(id, success: success)
         }
@@ -1912,7 +1942,7 @@ enum UtilityBackgroundWork {
         }
         var allowRetry = true
         while !Task.isCancelled && hasAccess && PhotoPreparationRuntime.canRun {
-            await similar.restore(); await utilities.restore()
+            await restoreCollections()
             similar.prepare(allowRetry: allowRetry); utilities.prepare(allowRetry: allowRetry)
             allowRetry = false
             do {
@@ -5269,8 +5299,7 @@ struct ContentView: View {
         .task(id: "similar-\(scenePhase)-\(library.hasLoadedSnapshot)-\(library.authorization.rawValue)-\(library.libraryChangeRevision)-\(similarEnvironmentRevision)") {
             guard scenePhase == .active, library.hasAccess, library.hasLoadedSnapshot else { return }
             await UtilityBackgroundWork.enterForeground()
-            await library.similarShots.restore()
-            await library.utilities.restore()
+            await UtilityBackgroundWork.restoreCollections()
             do {
                 await Task.yield()
                 while isDismissing || isSavingAlbum || isUpdatingFavorite || cardPinching || offset != .zero || playing != nil || inspected != nil || similarViewer.session != nil {

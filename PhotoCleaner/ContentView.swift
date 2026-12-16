@@ -58,22 +58,76 @@ private actor PhotoAnalysisGate {
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private let clock = ContinuousClock()
     private var interactionUntil: ContinuousClock.Instant?
+    private var page: (owner: UUID, source: SwipeUtilitySource)?
+    private var swipe: SwipeUtilitySource?
+    private var charging = false
+    func setCharging(_ value: Bool) { charging = value }
+    var canAccelerate: Bool { charging && viewing.isEmpty && ProcessInfo.processInfo.thermalState == .nominal }
+    private var viewing = Set<UUID>()
+    private var focus: SwipeUtilitySource? { page?.source ?? swipe }
+
+    func showPage(_ source: SwipeUtilitySource?, owner: UUID) {
+        if let source { page = (owner, source) }
+        else if page?.owner == owner { page = nil }
+    }
+    func setSwipe(_ source: SwipeUtilitySource?) { swipe = source }
+    func setViewer(_ id: UUID, active: Bool) {
+        if active { viewing.insert(id) } else { viewing.remove(id) }
+        yieldToInteraction()
+    }
+    func focusedCategory() -> PhotoUtility? {
+        if case .category(let kind) = focus, kind.analyzesPhotos { return kind }
+        return nil
+    }
+    func waitForIdle() async throws {
+        while let until = interactionUntil, clock.now < until {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try Task.checkCancellation()
+    }
     func yieldToInteraction() { interactionUntil = clock.now.advanced(by: .milliseconds(600)) }
-    func perform<T>(_ operation: @Sendable () async throws -> T) async throws -> T {
+    func perform<T>(similar: Bool = false, _ operation: @Sendable () async throws -> T) async throws -> T {
+        // Pace the less relevant worker outside the shared Vision slot.
+        let competing = similar ? focusedCategory() != nil : focus == .similarShots
+        if competing || !viewing.isEmpty {
+            try await Task.sleep(for: .milliseconds(viewing.isEmpty ? 180 : 350))
+        }
+        try await waitForIdle()
         if occupied { await withCheckedContinuation { waiters.append($0) } }
         else { occupied = true }
         defer {
             if waiters.isEmpty { occupied = false }
             else { waiters.removeFirst().resume() }
         }
-        while let until = interactionUntil, clock.now < until {
-            try await Task.sleep(for: .milliseconds(120))
-        }
+        try await waitForIdle()
         if ProcessInfo.processInfo.thermalState == .fair {
             try await Task.sleep(for: .milliseconds(60))
         }
         try Task.checkCancellation()
         return try await operation()
+    }
+}
+
+private struct AnalysisPowerMonitor: ViewModifier {
+    func body(content: Content) -> some View {
+        content.onAppear {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            update()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryStateDidChangeNotification)) { _ in update() }
+    }
+    @MainActor private func update() {
+        let state = UIDevice.current.batteryState
+        Task { await PhotoAnalysisGate.shared.setCharging(state == .charging || state == .full) }
+    }
+}
+
+private struct AnalysisFocus: ViewModifier {
+    let source: SwipeUtilitySource?
+    @State private var owner = UUID()
+    func body(content: Content) -> some View {
+        content.onAppear { Task { await PhotoAnalysisGate.shared.showPage(source, owner: owner) } }
+            .onDisappear { Task { await PhotoAnalysisGate.shared.showPage(nil, owner: owner) } }
     }
 }
 
@@ -273,6 +327,136 @@ private enum UtilityActivity {
     }
 }
 
+/// Vision runs synchronously. Isolate it from the actor serving gallery pages,
+/// corrections and searches, even while text recognition is in progress.
+private actor UtilityRecognition {
+    private lazy var albumModel: MLModel? = {
+        guard let url = Bundle.main.url(forResource: "AlbumEvidence", withExtension: "mlmodelc") else { return nil }
+        let config = MLModelConfiguration()
+        config.computeUnits = .cpuOnly // A 16 x 8 projection costs less than scheduling GPU work.
+        return try? MLModel(contentsOf: url, configuration: config)
+    }()
+
+    private func predict(_ labels: [String: Float]) -> Set<PhotoUtility> {
+        let values = SmartTopics.evidence(labels)
+        guard values.contains(where: { $0 > 0 }) else { return [] }
+        do {
+            if let model = albumModel {
+                let input = try MLMultiArray(shape: [16], dataType: .double)
+                for (i, value) in values.enumerated() { input[i] = NSNumber(value: value) }
+                let features = try MLDictionaryFeatureProvider(dictionary: ["evidence": MLFeatureValue(multiArray: input)])
+                let output = try model.prediction(from: features)
+                if let scores = output.featureValue(for: "scores")?.multiArrayValue, scores.count == PhotoUtility.smart.count {
+                    return Set(PhotoUtility.smart.enumerated().compactMap { i, kind in
+                        scores[i].doubleValue >= 0.5 ? kind : nil
+                    })
+                }
+            }
+        } catch { LaunchDiagnostics.mark("Album model unavailable") }
+        return Set(PhotoUtility.smart.enumerated().compactMap { i, kind in
+            values[2 * i] >= 0.5 ? kind : nil
+        })
+    }
+
+    struct Analysis: Sendable {
+        var labels: Set<PhotoUtility>
+        let terms: [String]
+        let smartComplete: Bool
+        let utilityComplete: Bool
+        var pendingText: TextCandidate? = nil
+    }
+
+    private lazy var recognitionLanguages: [String] = {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        let supported = (try? request.supportedRecognitionLanguages()) ?? []
+        return ["ja-JP", "zh-Hans", "zh-Hant", "en-US"].filter { supported.contains($0) }
+    }()
+
+    /// A small preview can suggest a document, but accurate text recognition
+    /// needs the larger local image. Persist geometry, never recognized text.
+    struct TextCandidate: Codable, Sendable {
+        let regions: Int
+        let coverage: Double
+        let page: Bool
+    }
+
+    func refine(_ asset: PHAsset, candidate: TextCandidate, retryQR: Bool) async throws -> Analysis? {
+        guard let sample = try await SimilarShotThumbnail().read(asset, forRecognition: true) else { return nil }
+        try Task.checkCancellation()
+        return autoreleasepool {
+            let text = VNRecognizeTextRequest()
+            text.recognitionLevel = .accurate
+            text.usesLanguageCorrection = true
+            text.automaticallyDetectsLanguage = true
+            text.preferBackgroundProcessing = true
+            if !recognitionLanguages.isEmpty { text.recognitionLanguages = recognitionLanguages }
+            let handler = VNImageRequestHandler(cgImage: sample.pixels, orientation: sample.orientation, options: [:])
+            let qr = VNDetectBarcodesRequest()
+            qr.symbologies = [.qr, .microQR]
+            qr.preferBackgroundProcessing = true
+            var requests: [VNRequest] = [text]
+            if retryQR { requests.append(qr) }
+            var complete = !sample.degraded
+            do { try handler.perform(requests) } catch { complete = false }
+            let lines = (text.results ?? []).prefix(160).compactMap { $0.topCandidates(1).first?.string }
+            let labels = UtilityClassificationPolicy.categories(lines: lines, textRegions: candidate.regions,
+                coverage: candidate.coverage, pageRectangle: candidate.page, labels: [:], hasQR: !(qr.results ?? []).isEmpty)
+            let terms = labels.contains(.receipts) ? PhotoConceptQuery.receiptConcepts(lines).sorted() : []
+            return Analysis(labels: labels, terms: terms, smartComplete: false, utilityComplete: complete)
+        }
+    }
+
+    func analyze(_ asset: PHAsset, utilities: Bool, smart: Bool, fullQR: Bool) async throws -> Analysis? {
+        guard let sample = try await SimilarShotThumbnail().read(asset, forRecognition: true, previewSide: utilities ? (fullQR ? 1600 : 896) : 512) else { return nil }
+        try Task.checkCancellation()
+        return autoreleasepool { () -> Analysis? in
+            let qr = VNDetectBarcodesRequest(); qr.symbologies = [.qr, .microQR]
+            let classifier = VNClassifyImageRequest()
+            let faces = VNDetectFaceRectanglesRequest()
+            let rectangles = VNDetectRectanglesRequest()
+            rectangles.maximumObservations = 1; rectangles.minimumConfidence = 0.65; rectangles.minimumSize = 0.3
+            let regions = VNDetectTextRectanglesRequest()
+            var requests: [VNRequest] = [classifier]
+            if utilities { requests += [qr, rectangles, regions] }
+            if smart { requests.append(faces) }
+            for request in requests { request.preferBackgroundProcessing = true }
+            let handler = VNImageRequestHandler(cgImage: sample.pixels, orientation: sample.orientation, options: [:])
+            var failed = Set<ObjectIdentifier>()
+            do { try handler.perform(requests) }
+            catch {
+                // Isolate failed requests so one error cannot suppress the other albums.
+                for request in requests where request.results == nil {
+                    do { try handler.perform([request]) }
+                    catch { failed.insert(ObjectIdentifier(request)) }
+                }
+            }
+            let classified = !failed.contains(ObjectIdentifier(classifier))
+            var labels = Dictionary((classifier.results ?? []).prefix(20).map {
+                ($0.identifier.lowercased().replacingOccurrences(of: " ", with: "_"), $0.confidence)
+            }, uniquingKeysWith: max)
+            if faces.results?.contains(where: { $0.confidence > 0.7 }) == true { labels["face"] = 1 }
+            let terms = Set(labels.filter { $0.value >= 0.20 }.keys.flatMap { PhotoConceptQuery.tokens($0) })
+            var result = Analysis(labels: smart ? predict(labels) : [], terms: terms.sorted(),
+                                  smartComplete: classified && !sample.degraded && !failed.contains(ObjectIdentifier(faces)),
+                                  utilityComplete: false)
+            guard utilities else { return result }
+            let textRegions = regions.results ?? []
+            let coverage = min(CGFloat(1), textRegions.reduce(CGFloat.zero) { $0 + $1.boundingBox.width * $1.boundingBox.height })
+            let page = !(rectangles.results ?? []).isEmpty
+            let needsText = !textRegions.isEmpty || asset.mediaSubtypes.contains(.photoScreenshot) || page || labels.keys.contains {
+                $0.contains("text") || $0.contains("document") || $0.contains("receipt") || $0.contains("handwrit")
+            }
+            result.labels.formUnion(UtilityClassificationPolicy.categories(lines: [], textRegions: textRegions.count,
+                coverage: Double(coverage), pageRectangle: page, labels: labels, hasQR: !(qr.results ?? []).isEmpty))
+            let complete = !sample.degraded && failed.subtracting([ObjectIdentifier(faces)]).isEmpty
+            let pending = needsText && complete ? TextCandidate(regions: textRegions.count, coverage: Double(coverage), page: page) : nil
+            return Analysis(labels: result.labels, terms: result.terms, smartComplete: result.smartComplete,
+                            utilityComplete: complete, pendingText: pending)
+        }
+    }
+}
+
 private actor PhotoUtilityIndex {
     typealias Snapshot = [PhotoUtility: [String]]
     struct Update: Sendable {
@@ -288,6 +472,7 @@ private actor PhotoUtilityIndex {
         let modified: Double
         let captured: Double
         var labels: [String]
+        var pendingText: UtilityRecognition.TextCandidate? = nil
         var terms: [String]? = nil
         var smartVersion: Int? = nil
         var analysisVersion: Int? = nil
@@ -300,10 +485,16 @@ private actor PhotoUtilityIndex {
         var included: [String: [String: Double]] = [:]
         var excluded: [String: Set<String>] = [:]
     }
+    private let recognition = UtilityRecognition()
     private let smartVersion = 1
     private let recognitionVersion = 3
     private var lastProgress = PhotoPreparationProgress()
     func progressSnapshot() -> PhotoPreparationProgress { lastProgress }
+    private struct History: Codable {
+        var viewed: [String: Double]
+        var shared: [String: Double]
+    }
+    private var historyURL: URL? { url?.deletingLastPathComponent().appendingPathComponent("Keepora-history-v1.json") }
     private var state = State()
     private var loaded = false
     private var saveTask: Task<Void, Never>?
@@ -315,15 +506,51 @@ private actor PhotoUtilityIndex {
     private func load() {
         guard !loaded else { return }; loaded = true
         if let url, let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode(State.self, from: data) { state = saved }
+        // Older versions stored history only inside the full recognition index.
+        if let historyURL, let data = try? Data(contentsOf: historyURL),
+           let recent = try? JSONDecoder().decode(History.self, from: data) {
+            state.viewed = recent.viewed
+            state.shared = recent.shared
+        }
         // Ownership marks are not evidence of camera metadata. Retire the old
         // category without converting those selections into automatic matches.
         let hadOwnershipMarks = state.included.removeValue(forKey: "capturedByMe") != nil
         let hadOwnershipExclusions = state.excluded.removeValue(forKey: "capturedByMe") != nil
         if hadOwnershipMarks || hadOwnershipExclusions { flush() }
     }
+    private var publishedLists: Snapshot = [:]
+    private var edits: [PhotoUtility: Set<String>] = [:]
+
     func snapshot() -> Update {
         sequence += 1
-        return Update(version: sequence, values: currentLists())
+        publishedLists = currentLists()
+        edits.removeAll()
+        return Update(version: sequence, values: publishedLists)
+    }
+
+    private func categories(_ record: Record?) -> Set<PhotoUtility> {
+        guard let record else { return [] }
+        var kinds = Set(record.labels.compactMap(PhotoUtility.init(rawValue:)))
+        if record.cameraPhoto == true { kinds.insert(.cameraPhotos) }
+        return kinds
+    }
+
+    private func publishEdits() -> Update {
+        for (kind, ids) in edits {
+            let key = kind.rawValue
+            let current = publishedLists[kind] ?? []
+            let merged = UtilityAlbumOrder.merging(current, changed: ids) { id in
+                if deleted.contains(id) { return nil }
+                if let manual = state.included[key]?[id] { return manual }
+                guard state.excluded[key]?.contains(id) != true, let record = state.records[id] else { return nil }
+                let matches = kind == .cameraPhotos ? record.cameraPhoto == true : record.labels.contains(key)
+                return matches ? record.captured : nil
+            }
+            publishedLists[kind] = merged
+        }
+        edits.removeAll()
+        sequence += 1
+        return Update(version: sequence, values: publishedLists)
     }
     private func currentLists() -> Snapshot {
         load()
@@ -357,7 +584,16 @@ private actor PhotoUtilityIndex {
             await self?.flush()
         }
     }
+    private func saveHistory() {
+        // Swiping through photos changes at most 400 history entries. Don't
+        // serialize every photo's recognition data on each card transition.
+        guard loaded, let historyURL,
+              let data = try? JSONEncoder().encode(History(viewed: state.viewed, shared: state.shared)) else { return }
+        try? FileManager.default.createDirectory(at: historyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: historyURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
     func flush() {
+        saveHistory()
         guard loaded, let url, let data = try? JSONEncoder().encode(state) else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -368,9 +604,11 @@ private actor PhotoUtilityIndex {
         let previous = kind == .recentlyViewed ? state.viewed : state.shared
         let events = UtilityHistoryPolicy.record(previous, ids: ids.filter { !deleted.contains($0) }, at: now)
         if kind == .recentlyViewed { state.viewed = events } else { state.shared = events }
-        if kind == .recentlyShared { flush() } else { saveSoon() }
+        saveHistory()
         sequence += 1
-        return HistoryUpdate(version: sequence, ids: events.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.map(\.key))
+        let ordered = events.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.map(\.key)
+        publishedLists[kind] = ordered
+        return HistoryUpdate(version: sequence, ids: ordered)
     }
     func include(_ assets: [PHAsset], in kind: PhotoUtility) async -> Update {
         guard kind != .cameraPhotos else { return snapshot() }
@@ -409,7 +647,7 @@ private actor PhotoUtilityIndex {
             for key in Array(state.included.keys) { state.included[key]?.removeValue(forKey: id) }
             for key in Array(state.excluded.keys) { state.excluded[key]?.remove(id) }
         }
-        saveSoon(); return snapshot()
+        saveHistory(); saveSoon(); return snapshot()
     }
     /// Resolve only the visible page against current Photos permission/hidden state.
     func assets(_ ids: [String]) async -> [PHAsset] {
@@ -425,34 +663,6 @@ private actor PhotoUtilityIndex {
         }
         return ids.compactMap { found[$0] }
     }
-    private lazy var albumModel: MLModel? = {
-        guard let url = Bundle.main.url(forResource: "AlbumEvidence", withExtension: "mlmodelc") else { return nil }
-        let config = MLModelConfiguration()
-        config.computeUnits = .cpuOnly // A 16 x 8 projection costs less than scheduling GPU work.
-        return try? MLModel(contentsOf: url, configuration: config)
-    }()
-
-    private func predict(_ labels: [String: Float]) -> Set<PhotoUtility> {
-        let values = SmartTopics.evidence(labels)
-        guard values.contains(where: { $0 > 0 }) else { return [] }
-        do {
-            if let model = albumModel {
-                let input = try MLMultiArray(shape: [16], dataType: .double)
-                for (i, value) in values.enumerated() { input[i] = NSNumber(value: value) }
-                let features = try MLDictionaryFeatureProvider(dictionary: ["evidence": MLFeatureValue(multiArray: input)])
-                let output = try model.prediction(from: features)
-                if let scores = output.featureValue(for: "scores")?.multiArrayValue, scores.count == PhotoUtility.smart.count {
-                    return Set(PhotoUtility.smart.enumerated().compactMap { i, kind in
-                        scores[i].doubleValue >= 0.5 ? kind : nil
-                    })
-                }
-            }
-        } catch { LaunchDiagnostics.mark("Album model unavailable") }
-        return Set(PhotoUtility.smart.enumerated().compactMap { i, kind in
-            values[2 * i] >= 0.5 ? kind : nil
-        })
-    }
-
     private lazy var vocabulary = NLEmbedding.wordEmbedding(for: .english)
     func search(_ text: String) -> [String] {
         load()
@@ -498,76 +708,6 @@ private actor PhotoUtilityIndex {
         return matches.map(\.id)
     }
 
-    private struct Analysis {
-        var labels: Set<PhotoUtility>
-        let terms: [String]
-        let smartComplete: Bool
-        let utilityComplete: Bool
-    }
-
-    private lazy var recognitionLanguages: [String] = {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        let supported = (try? request.supportedRecognitionLanguages()) ?? []
-        return ["ja-JP", "zh-Hans", "zh-Hant", "en-US"].filter { supported.contains($0) }
-    }()
-
-    private func analyze(_ asset: PHAsset, utilities: Bool, smart: Bool) async throws -> Analysis? {
-        guard let sample = try await SimilarShotThumbnail().read(asset, forRecognition: true, compact: !utilities) else { return nil }
-        try Task.checkCancellation()
-        return autoreleasepool { () -> Analysis? in
-            let qr = VNDetectBarcodesRequest(); qr.symbologies = [.qr, .microQR]
-            let classifier = VNClassifyImageRequest()
-            let faces = VNDetectFaceRectanglesRequest()
-            let rectangles = VNDetectRectanglesRequest()
-            rectangles.maximumObservations = 1; rectangles.minimumConfidence = 0.65; rectangles.minimumSize = 0.3
-            let regions = VNDetectTextRectanglesRequest()
-            var requests: [VNRequest] = [classifier]
-            if utilities { requests += [qr, rectangles, regions] }
-            if smart { requests.append(faces) }
-            for request in requests { request.preferBackgroundProcessing = true }
-            let handler = VNImageRequestHandler(cgImage: sample.pixels, orientation: sample.orientation, options: [:])
-            var failed = Set<ObjectIdentifier>()
-            do { try handler.perform(requests) }
-            catch {
-                // Isolate failed requests so one error cannot suppress the other albums.
-                for request in requests where request.results == nil {
-                    do { try handler.perform([request]) }
-                    catch { failed.insert(ObjectIdentifier(request)) }
-                }
-            }
-            let classified = !failed.contains(ObjectIdentifier(classifier))
-            var labels = Dictionary((classifier.results ?? []).prefix(20).map {
-                ($0.identifier.lowercased().replacingOccurrences(of: " ", with: "_"), $0.confidence)
-            }, uniquingKeysWith: max)
-            if faces.results?.contains(where: { $0.confidence > 0.7 }) == true { labels["face"] = 1 }
-            let terms = Set(labels.filter { $0.value >= 0.20 }.keys.flatMap { PhotoConceptQuery.tokens($0) })
-            var result = Analysis(labels: smart ? predict(labels) : [], terms: terms.sorted(),
-                                  smartComplete: classified && !sample.degraded && !failed.contains(ObjectIdentifier(faces)),
-                                  utilityComplete: false)
-            guard utilities else { return result }
-            let textRegions = regions.results ?? []
-            let coverage = min(CGFloat(1), textRegions.reduce(CGFloat.zero) { $0 + $1.boundingBox.width * $1.boundingBox.height })
-            var lines: [String] = []
-            let page = !(rectangles.results ?? []).isEmpty
-            if !textRegions.isEmpty || asset.mediaSubtypes.contains(.photoScreenshot) || page || labels.keys.contains(where: {
-                $0.contains("text") || $0.contains("document") || $0.contains("receipt") || $0.contains("handwrit")
-            }) {
-                if Task.isCancelled { return nil }
-                let text = VNRecognizeTextRequest()
-                text.recognitionLevel = .accurate; text.usesLanguageCorrection = true
-                text.automaticallyDetectsLanguage = true; text.preferBackgroundProcessing = true
-                if !recognitionLanguages.isEmpty { text.recognitionLanguages = recognitionLanguages }
-                do { try handler.perform([text]) } catch { failed.insert(ObjectIdentifier(text)) }
-                lines = (text.results ?? []).prefix(160).compactMap { $0.topCandidates(1).first?.string }
-            }
-            result.labels.formUnion(UtilityClassificationPolicy.categories(lines: lines, textRegions: textRegions.count,
-                coverage: Double(coverage), pageRectangle: page, labels: labels, hasQR: !(qr.results ?? []).isEmpty))
-            let searchTerms = result.labels.contains(.receipts) ? terms.union(PhotoConceptQuery.receiptConcepts(lines)) : terms
-            return Analysis(labels: result.labels, terms: searchTerms.sorted(), smartComplete: result.smartComplete,
-                            utilityComplete: !sample.degraded && failed.subtracting([ObjectIdentifier(faces)]).isEmpty)
-        }
-    }
     private static func cameraMetadata(_ asset: PHAsset, needed: Bool) async -> Bool? {
         guard needed, !Task.isCancelled else { return nil }
         if asset.mediaSubtypes.contains(.photoScreenshot) { return false }
@@ -591,7 +731,21 @@ private actor PhotoUtilityIndex {
         var status = PhotoPreparationProgress(total: result.count)
         lastProgress = status; progress(status)
         defer { flush() }
-        for index in 0..<result.count {
+        var schedule = UtilityScanSchedule(count: result.count)
+        var focus: PhotoUtility?
+        var accelerate = false
+        while true {
+            if schedule.visited % 32 == 0 || schedule.remainingDetails > 0 {
+                focus = await PhotoAnalysisGate.shared.focusedCategory()
+                accelerate = await PhotoAnalysisGate.shared.canAccelerate
+            }
+            guard let job = schedule.next(focus: focus, charging: accelerate) else { break }
+            let index: Int
+            let refining: Bool
+            switch job {
+            case .preview(let value): index = value; refining = false
+            case .detail(let value): index = value; refining = true
+            }
             try Task.checkCancellation()
             if ProcessInfo.processInfo.isLowPowerModeEnabled || ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical { throw CancellationError() }
             let asset = result.object(at: index), id = asset.localIdentifier
@@ -599,72 +753,99 @@ private actor PhotoUtilityIndex {
             let modified = asset.modificationDate?.timeIntervalSince1970 ?? 0
             let captured = asset.creationDate?.timeIntervalSince1970 ?? 0
             var unavailable = false
+            let original = state.records[id]
             if state.records[id]?.modified != modified {
                 changed = changed || !(state.records[id]?.labels.isEmpty ?? true) || state.records[id]?.cameraPhoto == true
                 state.records[id] = Record(modified: modified, captured: captured, labels: [])
             }
-            let needsCamera = state.records[id]?.cameraPhoto == nil && !deleted.contains(id)
-            let needsUtility = state.records[id]?.analysisVersion != recognitionVersion
-            let needsSmart = state.records[id]?.smartVersion != smartVersion
-            if needsCamera || needsUtility || needsSmart {
-                // Metadata uses ImageIO properties only. Vision still has one shared slot.
-                async let metadata = Self.cameraMetadata(asset, needed: needsCamera)
-                if (needsUtility || needsSmart) && !deleted.contains(id) {
-                    let analysis = try? await PhotoAnalysisGate.shared.perform {
-                        try await self.analyze(asset, utilities: needsUtility, smart: needsSmart)
+            if refining {
+                if let candidate = state.records[id]?.pendingText, !deleted.contains(id) {
+                    let retryQR = state.records[id]?.labels.contains(PhotoUtility.qrCodes.rawValue) != true
+                    let refined = try? await PhotoAnalysisGate.shared.perform {
+                        try await self.recognition.refine(asset, candidate: candidate, retryQR: retryQR)
                     }
                     try Task.checkCancellation()
-                    if let analysis, !deleted.contains(id), var record = state.records[id] {
-                        let old = Set(record.labels.compactMap(PhotoUtility.init(rawValue:)))
-                        var next = old.filter { kind in
-                            kind.isSmart ? !(needsSmart && analysis.smartComplete) : !(needsUtility && analysis.utilityComplete)
-                        }
-                        next.formUnion(analysis.labels)
-                        record.labels = next.map(\.rawValue).sorted()
-                        if needsSmart {
-                            if analysis.smartComplete {
-                                record.smartVersion = smartVersion
-                                record.terms = analysis.terms
-                            } else {
-                                record.terms = Set((record.terms ?? []) + analysis.terms).sorted()
-                                unavailable = true
-                            }
-                        }
-                        if needsUtility {
-                            if !needsSmart, analysis.labels.contains(.receipts) {
-                                record.terms = Set((record.terms ?? []) + analysis.terms).sorted()
-                            }
-                            if analysis.utilityComplete { record.analysisVersion = recognitionVersion }
-                            else { unavailable = true }
-                        }
+                    if let refined, !deleted.contains(id), var record = state.records[id] {
+                        record.labels = Set(record.labels + refined.labels.map(\.rawValue)).sorted()
+                        record.terms = Set((record.terms ?? []) + refined.terms).sorted()
+                        if refined.utilityComplete { record.pendingText = nil }
                         state.records[id] = record
-                        changed = changed || old != next || needsSmart
-                        if !next.subtracting(published).isEmpty {
-                            published.formUnion(next)
-                            update(snapshot())
-                            changed = false
-                            lastPublication = Date()
-                        }
-                    } else { unavailable = true }
+                        changed = changed || !refined.labels.isEmpty
+                    }
                 }
-                let camera = await metadata
-                if needsCamera {
+            } else {
+                let needsCamera = state.records[id]?.cameraPhoto == nil && !deleted.contains(id)
+                let needsUtility = state.records[id]?.analysisVersion != recognitionVersion
+                let needsSmart = state.records[id]?.smartVersion != smartVersion
+                if (needsCamera || needsUtility || needsSmart) && !deleted.contains(id) {
+                    try await PhotoAnalysisGate.shared.waitForIdle()
+                    focus = await PhotoAnalysisGate.shared.focusedCategory()
+                    let fullQR = focus == .qrCodes
+                    // One metadata request overlaps Vision without decoding an original.
+                    async let metadata = Self.cameraMetadata(asset, needed: needsCamera)
+                    if needsUtility || needsSmart {
+                        let analysis = try? await PhotoAnalysisGate.shared.perform {
+                            try await self.recognition.analyze(asset, utilities: needsUtility, smart: needsSmart, fullQR: fullQR)
+                        }
+                        try Task.checkCancellation()
+                        if let analysis, !deleted.contains(id), var record = state.records[id] {
+                            let old = Set(record.labels.compactMap(PhotoUtility.init(rawValue:)))
+                            var next = old.filter { kind in
+                                kind.isSmart ? !(needsSmart && analysis.smartComplete) : !(needsUtility && analysis.utilityComplete)
+                            }
+                            next.formUnion(analysis.labels)
+                            record.labels = next.map(\.rawValue).sorted()
+                            if needsSmart {
+                                record.terms = Set((record.terms ?? []) + analysis.terms).sorted()
+                                if analysis.smartComplete { record.smartVersion = smartVersion }
+                            }
+                            if needsUtility && analysis.utilityComplete {
+                                record.analysisVersion = recognitionVersion
+                                record.pendingText = analysis.pendingText
+                            }
+                            state.records[id] = record
+                            changed = changed || old != next || needsSmart
+                        }
+                    }
+                    let camera = await metadata
                     try Task.checkCancellation()
-                    if !deleted.contains(id), let camera {
-                        changed = changed || ((state.records[id]?.cameraPhoto == true) != camera)
+                    if needsCamera, !deleted.contains(id), let camera {
+                        changed = changed || camera
                         state.records[id]?.cameraPhoto = camera
-                    } else { unavailable = true }
+                    }
+                }
+            }
+            if let record = state.records[id], !deleted.contains(id) {
+                if !refining && record.pendingText != nil {
+                    schedule.deferDetail(index)
+                } else {
+                    unavailable = record.pendingText != nil || record.cameraPhoto == nil ||
+                        record.analysisVersion != recognitionVersion || record.smartVersion != smartVersion
+                }
+                if original?.labels != record.labels || original?.cameraPhoto != record.cameraPhoto || original?.captured != record.captured {
+                    let before = categories(original)
+                    let labels = categories(record)
+                    let affected = original?.captured == record.captured ? before.symmetricDifference(labels) : before.union(labels)
+                    for kind in affected { edits[kind, default: []].insert(id) }
+                    changed = changed || !affected.isEmpty
+                    if !labels.isSubset(of: published) {
+                        published.formUnion(labels)
+                        update(publishEdits())
+                        changed = false
+                        lastPublication = Date()
+                    }
                 }
             }
             if unavailable { status.unavailable += 1 }
-            status.checked = index + 1
+            status.checked = schedule.visited - schedule.remainingDetails
+            status.pendingDetails = schedule.remainingDetails
             let now = Date()
-            if index < 4 || now.timeIntervalSince(lastReport) >= 0.5 {
+            if schedule.visited < 4 || now.timeIntervalSince(lastReport) >= 0.5 {
                 lastReport = now
                 lastProgress = status; progress(status)
             }
             if changed && now.timeIntervalSince(lastPublication) >= 2 {
-                update(snapshot()); changed = false; lastPublication = now
+                update(publishEdits()); changed = false; lastPublication = now
             }
             if now.timeIntervalSince(lastCheckpoint) >= 15 {
                 flush(); lastCheckpoint = now
@@ -684,7 +865,10 @@ private final class PhotoUtilitiesModel: ObservableObject {
     @Published private(set) var revision = 0
     @Published private(set) var running = false
     @Published private(set) var finished = false
-    @Published private(set) var progress = PhotoPreparationProgress()
+    let progressUpdates = CurrentValueSubject<PhotoPreparationProgress, Never>(PhotoPreparationProgress())
+    private(set) var progress = PhotoPreparationProgress() {
+        didSet { if oldValue != progress { progressUpdates.send(progress) } }
+    }
     private var lastFinished: Date?
     private var invalidatedDuringRun = false
     private(set) var lists: PhotoUtilityIndex.Snapshot = [:]
@@ -699,7 +883,10 @@ private final class PhotoUtilitiesModel: ObservableObject {
     func ids(for kind: PhotoUtility) -> [String] { lists[kind] ?? [] }
     private func apply(_ snapshot: PhotoUtilityIndex.Update) {
         let accepted = versions.accept(snapshot.version, for: PhotoUtility.allCases)
-        for kind in accepted { lists[kind] = (snapshot.values[kind] ?? []).filter { !removed.contains($0) } }
+        for kind in accepted {
+            let ids = snapshot.values[kind] ?? []
+            lists[kind] = removed.isEmpty ? ids : ids.filter { !removed.contains($0) }
+        }
         if !accepted.isEmpty { revision += 1 }
     }
     func restore() async {
@@ -782,14 +969,18 @@ private final class PhotoUtilitiesModel: ObservableObject {
 private struct SmartScanStatus: View {
     @ObservedObject var index: PhotoUtilitiesModel
 
+    @State private var progress = PhotoPreparationProgress()
+
     var body: some View {
         VStack(spacing: 6) {
             if index.running {
                 HStack(spacing: 8) {
-                    if index.progress.total > 0 {
-                        ProgressView(value: Double(index.progress.checked), total: Double(index.progress.total))
+                    if progress.total > 0 {
+                        ProgressView(value: Double(progress.checked), total: Double(progress.total))
                             .progressViewStyle(.circular).controlSize(.small).tint(.mint)
-                        Text(L10n.text("Checked \(index.progress.checked) of \(index.progress.total) photos"))
+                        Text(progress.pendingDetails > 0 && progress.checked + progress.pendingDetails == progress.total
+                            ? L10n.text("Text checks remaining: \(progress.pendingDetails)")
+                            : L10n.text("Checked \(progress.checked) of \(progress.total) photos"))
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     } else {
                         ProgressView().controlSize(.small)
@@ -800,11 +991,12 @@ private struct SmartScanStatus: View {
             if !index.finished, let message = PhotoPreparationRuntime.pauseMessage {
                 Label(message, systemImage: "pause.circle").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
             }
-            if index.finished && index.progress.unavailable > 0 {
+            if index.finished && progress.unavailable > 0 {
                 Text(L10n.text("Some photos aren’t available to check yet. Available photos are still included."))
                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
             }
         }
+        .onReceive(index.progressUpdates) { progress = $0 }
     }
 }
 
@@ -924,6 +1116,7 @@ private struct PhotoUtilityPage: View {
                     .disabled(busy || (!selecting && assets.isEmpty))
             }
         }
+        .modifier(AnalysisFocus(source: kind.map(SwipeUtilitySource.category)))
         .navigationTitle(L10n.key(kind?.title ?? "Smart Albums")).navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .navigationBarBackButtonHidden(busy)
@@ -946,10 +1139,11 @@ private struct PhotoUtilityPage: View {
             guard scenePhase == .active, library.hasAccess else { return }
             await index.restore(); await refresh()
         }
-        .onChange(of: index.revision) { _, _ in
-            guard !selecting, !busy, selected == nil, !showingPicker else { return }
+        .task(id: index.revision) {
+            guard ready, !selecting, !busy, selected == nil, !showingPicker else { return }
             if let kind, snapshot == index.ids(for: kind) { return }
-            Task { await refresh() }
+            do { try await PhotoAnalysisGate.shared.waitForIdle() } catch { return }
+            await refresh(preserveVisible: true)
         }
         .onChange(of: selecting) { _, value in if !value { Task { await refresh() } } }
         .onChange(of: selected?.id) { _, value in if value == nil { Task { await refresh() } } }
@@ -965,22 +1159,29 @@ private struct PhotoUtilityPage: View {
         .onChange(of: library.deletionRevision) { old, _ in removeDeleted(library.deletedIDs(since: old)) }
         .onDisappear { generation = UUID() }
     }
-    private func refresh() async {
+    private func refresh(preserveVisible: Bool = false) async {
         guard library.hasAccess, !ready || (!selecting && !busy && selected == nil && !showingPicker) else { return }
         let token = UUID(); generation = token
-        if let kind { snapshot = index.ids(for: kind) }
+        let incoming: [String]
+        if let kind { incoming = index.ids(for: kind) }
         else {
             let results = await index.worker.search(query)
             guard generation == token, !Task.isCancelled, !selecting, selected == nil, library.hasAccess else { return }
-            snapshot = results
+            incoming = results
         }
-        let end = min(max(64, cursor), snapshot.count)
-        let desired = Array(snapshot.prefix(end))
+        let order: [String]
+        if preserveVisible && !revalidate && !assets.isEmpty {
+            order = UtilityScanSchedule.stableOrder(visible: assets.map(\.localIdentifier), incoming: incoming)
+        } else { order = incoming }
+        let end = min(max(64, cursor), order.count)
+        let desired = Array(order.prefix(end))
         let available = revalidate ? [] : assets
         let known = Dictionary(available.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
         let missing = desired.filter { known[$0] == nil }
         let loadedAssets = await index.worker.assets(missing)
-        guard generation == token else { return }
+        guard generation == token, !Task.isCancelled, library.hasAccess, !selecting,
+              selected == nil, !showingPicker, !busy else { return }
+        snapshot = order
         let found = Dictionary(loadedAssets.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
         assets = desired.compactMap { found[$0] ?? known[$0] }; cursor = end; ready = true; revalidate = false
     }
@@ -1093,8 +1294,8 @@ private final class SimilarShotThumbnail: @unchecked Sendable {
     private var completed = false
     private var cancelled = false
 
-    func read(_ asset: PHAsset, forRecognition: Bool = false, compact: Bool = false) async throws -> Sample? {
-        let side: CGFloat = forRecognition ? (compact ? 512 : 1600) : 224
+    func read(_ asset: PHAsset, forRecognition: Bool = false, previewSide: CGFloat = 1600) async throws -> Sample? {
+        let side: CGFloat = forRecognition ? previewSide : 224
         let targetSize = CGSize(width: side, height: side)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -1425,7 +1626,7 @@ private actor SimilarShotScanner {
             let record: Record
             if let cached = records[id], cached.modified == modified(asset) { record = cached }
             else {
-                let analyzed = try? await PhotoAnalysisGate.shared.perform { try await self.makeRecord(asset) }
+                let analyzed = try? await PhotoAnalysisGate.shared.perform(similar: true) { try await self.makeRecord(asset) }
                 try Task.checkCancellation()
                 guard let (fresh, observation) = analyzed else {
                     status.checked = index + 1; status.unavailable += 1
@@ -2092,6 +2293,7 @@ private struct SimilarShotsPage: View {
         }
         .navigationBarBackButtonHidden(busy)
         .onChange(of: library.deletionRevision) { old, _ in removeDeleted(library.deletedIDs(since: old)) }
+        .modifier(AnalysisFocus(source: .similarShots))
         .navigationTitle(L10n.text("Similar Shots")).navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
@@ -5794,6 +5996,10 @@ struct ContentView: View {
                 .tabItem { Label(L10n.text("Collection"), systemImage: "rectangle.stack.fill") }
                 .tag(AppTab.collection)
         }
+        .modifier(AnalysisPowerMonitor())
+        .task(id: appTab == .swipe ? library.swipeUtility : nil) {
+            await PhotoAnalysisGate.shared.setSwipe(appTab == .swipe ? library.swipeUtility : nil)
+        }
         .tint(.mint)
     }
 
@@ -7100,6 +7306,7 @@ private struct PhotoGridClip: Shape {
 }
 
 private struct CollectionDetail: View {
+    @State private var viewerID = UUID()
     @Environment(\.locale) private var appLanguageLocale
     @ObservedObject var library: PhotoLibrary
     let section: LibrarySection
@@ -7270,10 +7477,14 @@ private struct CollectionDetail: View {
         detailContent
         .onAppear {
             viewerVisible = true
+            Task { await PhotoAnalysisGate.shared.setViewer(viewerID, active: true) }
             if let current { UtilityActivity.recordView(current) }
             if albumHasMore { Task { await prefetchAlbum() } }
         }
-        .onDisappear { viewerVisible = false }
+        .onDisappear {
+            viewerVisible = false
+            Task { await PhotoAnalysisGate.shared.setViewer(viewerID, active: false) }
+        }
         .onChange(of: library.deletionRevision) { old, _ in
             guard album != nil else { return }
             let ids = library.deletedIDs(since: old)

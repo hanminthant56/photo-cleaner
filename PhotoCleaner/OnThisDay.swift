@@ -492,6 +492,7 @@ struct PhotoPreparationProgress: Equatable, Sendable {
     var checked = 0
     var total = 0
     var unavailable = 0
+    var pendingDetails = 0
 }
 
 enum PhotoPreparationPolicy {
@@ -575,5 +576,74 @@ struct PhotoConceptQuery {
             if tags.contains(word) { return total + 3 }
             return total + (tags.isDisjoint(with: related[word] ?? []) ? 0 : 1)
         }
+    }
+}
+
+/// Keep detailed work moving even if a user stays in a quick album all day.
+/// Indices refer to one immutable PHFetchResult. Only pending flags persist.
+struct UtilityScanSchedule {
+    enum Job: Equatable {
+        case preview(Int)
+        case detail(Int)
+    }
+    let count: Int
+    private(set) var visited = 0
+    private var pending: [Int] = []
+    private var head = 0
+    private var previewsSinceDetail = 0
+    var remainingDetails: Int { pending.count - head }
+
+    init(count: Int) { self.count = count }
+
+    mutating func deferDetail(_ index: Int) { pending.append(index) }
+
+    static func stableOrder(visible: [String], incoming: [String]) -> [String] {
+        let available = Set(incoming)
+        let shown = Set(visible)
+        return visible.filter { available.contains($0) } + incoming.filter { !shown.contains($0) }
+    }
+
+    mutating func next(focus: PhotoUtility?, charging: Bool = false) -> Job? {
+        let stride: Int
+        switch focus {
+        case .receipts, .documents, .handwriting: stride = 1
+        case .none: stride = charging ? 3 : 6
+        default: stride = 16
+        }
+        if remainingDetails > 0 && (visited == count || previewsSinceDetail >= stride) {
+            let index = pending[head]
+            head += 1
+            if head == pending.count { pending.removeAll(keepingCapacity: true); head = 0 }
+            previewsSinceDetail = 0
+            return .detail(index)
+        }
+        guard visited < count else { return nil }
+        previewsSinceDetail += 1
+        visited += 1
+        return .preview(visited - 1)
+    }
+}
+
+enum UtilityAlbumOrder {
+    /// Existing IDs outside the batch are already in capture order.
+    static func merging(_ current: [String], changed: Set<String>,
+                        date: (String) -> Double?) -> [String] {
+        func earlier(_ a: String, _ b: String) -> Bool {
+            let lhs = date(a) ?? 0, rhs = date(b) ?? 0
+            return lhs == rhs ? a < b : lhs > rhs
+        }
+        let additions = changed.filter { date($0) != nil }.sorted(by: earlier)
+        var output: [String] = []
+        output.reserveCapacity(current.count + additions.count)
+        var next = 0
+        for id in current where !changed.contains(id) {
+            while next < additions.count && earlier(additions[next], id) {
+                output.append(additions[next])
+                next += 1
+            }
+            output.append(id)
+        }
+        output.append(contentsOf: additions.dropFirst(next))
+        return output
     }
 }

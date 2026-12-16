@@ -10672,6 +10672,35 @@
           }
         }
       }
+    },
+    "Text checks remaining: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Text checks remaining: %@"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "စာသားစစ်ဆေးရန် ကျန်သည် - %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "残りのテキスト確認件数：%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "剩余文字检查数：%@"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

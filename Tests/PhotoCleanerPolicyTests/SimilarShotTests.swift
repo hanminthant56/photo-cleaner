@@ -1,7 +1,26 @@
 import XCTest
+import Foundation
 @testable import PhotoCleanerPolicies
 
 final class SimilarShotTests: XCTestCase {
+    func testOnlyCompletedUnchangedComparisonsCanBeReused() {
+        let saved = Data([1, 2])
+        XCTAssertTrue(SimilarShotCandidatePolicy.canReuse(previous: saved, current: saved, groupIntact: true))
+        XCTAssertFalse(SimilarShotCandidatePolicy.canReuse(previous: saved, current: Data([1, 3]), groupIntact: true))
+        XCTAssertFalse(SimilarShotCandidatePolicy.canReuse(previous: saved, current: saved, groupIntact: false))
+        XCTAssertFalse(SimilarShotCandidatePolicy.canReuse(previous: nil, current: saved, groupIntact: true))
+        XCTAssertFalse(SimilarShotCandidatePolicy.canReuse(previous: nil, current: nil, groupIntact: true))
+    }
+
+    func testRestoredPairMustStillExistAfterLibraryChanges() {
+        var clusters = SimilarShotClusters([["a", "b"], ["c", "d"]])
+        XCTAssertTrue(clusters.containsPair("a", "b"))
+        XCTAssertFalse(clusters.containsPair("a", "c"))
+        XCTAssertFalse(clusters.containsPair("missing", "other"))
+        clusters.link("b", "c")
+        XCTAssertTrue(clusters.containsPair("a", "d"))
+    }
+
     func testCandidateFilterRequiresComparableContentAndGeometry() {
         XCTAssertTrue(SimilarShotCandidatePolicy.accepts(hash: 0, ratio: 0.75, screenshot: false,
             otherHash: 0xFFFF, otherRatio: 0.76, otherScreenshot: false))

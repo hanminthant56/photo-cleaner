@@ -3,7 +3,7 @@ import os
 import UserNotifications
 import UIKit
 
-/// Diagnostic messages contain timings only, never photo identifiers or metadata.
+/// Diagnostics contain timings and aggregate work counts, never photo identifiers or metadata.
 enum LaunchDiagnostics {
 #if DEBUG
     private static let logger = Logger(subsystem: "com.hanminthant.photocleaner", category: "Startup")

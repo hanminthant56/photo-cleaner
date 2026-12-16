@@ -722,3 +722,13 @@ Accurate text checks are interleaved with previews. Opening Receipts, Handwritin
 Gallery and search requests use a separate actor from Vision. Batch results merge into affected lists, and loaded gallery items keep their relative order while new results arrive. Reopening restores normal capture or relevance order. Progress changes only update the status view. Recent activity writes a small protected history file. Older index-only history is read automatically on first use.
 
 On a Mac, run `swift test` and build the iOS target. On a device compare time to first match, time to complete, frame hitches and energy for a fresh scan and a cached relaunch. Include a screenshot-heavy library, small QR codes, interrupted OCR, low power, limited Photos access and switching from a Smart Album to Receipts mid-scan. Check that manual corrections and recent history survive relaunch.
+
+### Reducing total scan work
+
+Similar Shots now stores a compact fingerprint per accessible photo, plus a digest of the ranked candidates it successfully compared. The 2,048-item window limits comparisons. It no longer limits how many fingerprints survive the next scan. The first pass after updating can reuse hashes from the previous cache but must fill any missing fingerprints. A pass still visits Photos metadata to detect changes.
+
+Vision generates feature prints on demand for plausible pairs. Only a small rolling set of previews and feature prints stays in memory. Candidate changes, edits, failed checks and missing saved pairs require revalidation. The stored digest uses candidate identifiers and modification times, and never leaves the device. Unlike a fixed-size feature cache, the lightweight index grows with the photo count.
+
+Preview loading and Vision can overlap across the two scanners. Vision stays serialized. The lower priority scanner waits briefly only under contention. Utilities also skip a second large QR check when the first already used that size.
+
+For device validation, compare the Xcode debug lines “Utilities finished” and “Similar Shots finished” on first launch, unchanged relaunch, a single edit and an interrupted scan. They report aggregate work counts and elapsed time from launch. Check unavailable iCloud previews separately. A zero count for a stage means no new work in that stage, even if metadata validation is still running.

@@ -185,6 +185,11 @@ enum GridSelectionPolicy {
 /// Coarse local-preview matching only proposes candidates; Vision must verify
 /// each proposed pair before it can enter a visible Similar Shots group.
 enum SimilarShotCandidatePolicy {
+    static func canReuse(previous: Data?, current: Data?, groupIntact: Bool) -> Bool {
+        guard let previous, let current else { return false }
+        return groupIntact && previous == current
+    }
+
     static func bandKeys(_ hash: UInt64) -> [UInt64] {
         (0..<8).map { UInt64($0 * 256) | ((hash >> ($0 * 8)) & 255) }
     }
@@ -205,6 +210,11 @@ struct SimilarShotClusters {
             for id in ids.dropFirst() { _ = link(first, id) }
         }
     }
+    func containsPair(_ first: String, _ second: String) -> Bool {
+        guard let group = membership[first] else { return false }
+        return membership[second] == group
+    }
+
     @discardableResult
     mutating func link(_ leftID: String, _ rightID: String) -> Bool {
         guard leftID != rightID else { return false }

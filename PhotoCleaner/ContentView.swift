@@ -9,6 +9,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import Vision
 import CoreML
+import CryptoKit
 import NaturalLanguage
 import BackgroundTasks
 
@@ -89,8 +90,12 @@ private actor PhotoAnalysisGate {
     func perform<T>(similar: Bool = false, _ operation: @Sendable () async throws -> T) async throws -> T {
         // Pace the less relevant worker outside the shared Vision slot.
         let competing = similar ? focusedCategory() != nil : focus == .similarShots
-        if competing || !viewing.isEmpty {
-            try await Task.sleep(for: .milliseconds(viewing.isEmpty ? 180 : 350))
+        if !viewing.isEmpty {
+            try await Task.sleep(for: .milliseconds(350))
+        } else if competing && occupied {
+            // Give a focused album a head start only under contention. A
+            // finished foreground worker must never throttle the remaining one.
+            try await Task.sleep(for: .milliseconds(30))
         }
         try await waitForIdle()
         if occupied { await withCheckedContinuation { waiters.append($0) } }
@@ -379,12 +384,19 @@ private actor UtilityRecognition {
         let regions: Int
         let coverage: Double
         let page: Bool
+        var checkedLargeQR: Bool? = nil
     }
 
     func refine(_ asset: PHAsset, candidate: TextCandidate, retryQR: Bool) async throws -> Analysis? {
+        try await PhotoAnalysisGate.shared.waitForIdle()
         guard let sample = try await SimilarShotThumbnail().read(asset, forRecognition: true) else { return nil }
-        try Task.checkCancellation()
-        return autoreleasepool {
+        return try await PhotoAnalysisGate.shared.perform {
+            await self.recognizeText(sample, candidate: candidate, retryQR: retryQR)
+        }
+    }
+
+    private func recognizeText(_ sample: SimilarShotThumbnail.Sample, candidate: TextCandidate, retryQR: Bool) -> Analysis {
+        autoreleasepool {
             let text = VNRecognizeTextRequest()
             text.recognitionLevel = .accurate
             text.usesLanguageCorrection = true
@@ -409,8 +421,13 @@ private actor UtilityRecognition {
 
     func analyze(_ asset: PHAsset, utilities: Bool, smart: Bool, fullQR: Bool) async throws -> Analysis? {
         guard let sample = try await SimilarShotThumbnail().read(asset, forRecognition: true, previewSide: utilities ? (fullQR ? 1600 : 896) : 512) else { return nil }
-        try Task.checkCancellation()
-        return autoreleasepool { () -> Analysis? in
+        return try await PhotoAnalysisGate.shared.perform {
+            await self.classify(sample, screenshot: asset.mediaSubtypes.contains(.photoScreenshot), utilities: utilities, smart: smart, fullQR: fullQR)
+        }
+    }
+
+    private func classify(_ sample: SimilarShotThumbnail.Sample, screenshot: Bool, utilities: Bool, smart: Bool, fullQR: Bool) -> Analysis {
+        autoreleasepool { () -> Analysis in
             let qr = VNDetectBarcodesRequest(); qr.symbologies = [.qr, .microQR]
             let classifier = VNClassifyImageRequest()
             let faces = VNDetectFaceRectanglesRequest()
@@ -444,13 +461,13 @@ private actor UtilityRecognition {
             let textRegions = regions.results ?? []
             let coverage = min(CGFloat(1), textRegions.reduce(CGFloat.zero) { $0 + $1.boundingBox.width * $1.boundingBox.height })
             let page = !(rectangles.results ?? []).isEmpty
-            let needsText = !textRegions.isEmpty || asset.mediaSubtypes.contains(.photoScreenshot) || page || labels.keys.contains {
+            let needsText = !textRegions.isEmpty || screenshot || page || labels.keys.contains {
                 $0.contains("text") || $0.contains("document") || $0.contains("receipt") || $0.contains("handwrit")
             }
             result.labels.formUnion(UtilityClassificationPolicy.categories(lines: [], textRegions: textRegions.count,
                 coverage: Double(coverage), pageRectangle: page, labels: labels, hasQR: !(qr.results ?? []).isEmpty))
             let complete = !sample.degraded && failed.subtracting([ObjectIdentifier(faces)]).isEmpty
-            let pending = needsText && complete ? TextCandidate(regions: textRegions.count, coverage: Double(coverage), page: page) : nil
+            let pending = needsText && complete ? TextCandidate(regions: textRegions.count, coverage: Double(coverage), page: page, checkedLargeQR: fullQR) : nil
             return Analysis(labels: result.labels, terms: result.terms, smartComplete: result.smartComplete,
                             utilityComplete: complete, pendingText: pending)
         }
@@ -724,13 +741,16 @@ private actor PhotoUtilityIndex {
         options.wantsIncrementalChangeDetails = false
         let result = PHAsset.fetchAssets(with: options)
         var present: Set<String> = [], changed = false
+        var dirty = false
+        var recognitionReads = 0
+        var textReads = 0
         var published = Set<PhotoUtility>()
         var lastPublication = Date()
         var lastCheckpoint = Date()
         var lastReport = Date()
         var status = PhotoPreparationProgress(total: result.count)
         lastProgress = status; progress(status)
-        defer { flush() }
+        defer { if dirty { flush() } }
         var schedule = UtilityScanSchedule(count: result.count)
         var focus: PhotoUtility?
         var accelerate = false
@@ -755,20 +775,21 @@ private actor PhotoUtilityIndex {
             var unavailable = false
             let original = state.records[id]
             if state.records[id]?.modified != modified {
+                dirty = true
                 changed = changed || !(state.records[id]?.labels.isEmpty ?? true) || state.records[id]?.cameraPhoto == true
                 state.records[id] = Record(modified: modified, captured: captured, labels: [])
             }
             if refining {
                 if let candidate = state.records[id]?.pendingText, !deleted.contains(id) {
-                    let retryQR = state.records[id]?.labels.contains(PhotoUtility.qrCodes.rawValue) != true
-                    let refined = try? await PhotoAnalysisGate.shared.perform {
-                        try await self.recognition.refine(asset, candidate: candidate, retryQR: retryQR)
-                    }
+                    let retryQR = candidate.checkedLargeQR != true && state.records[id]?.labels.contains(PhotoUtility.qrCodes.rawValue) != true
+                    textReads += 1
+                    let refined = try? await recognition.refine(asset, candidate: candidate, retryQR: retryQR)
                     try Task.checkCancellation()
                     if let refined, !deleted.contains(id), var record = state.records[id] {
                         record.labels = Set(record.labels + refined.labels.map(\.rawValue)).sorted()
                         record.terms = Set((record.terms ?? []) + refined.terms).sorted()
                         if refined.utilityComplete { record.pendingText = nil }
+                        dirty = true
                         state.records[id] = record
                         changed = changed || !refined.labels.isEmpty
                     }
@@ -784,9 +805,8 @@ private actor PhotoUtilityIndex {
                     // One metadata request overlaps Vision without decoding an original.
                     async let metadata = Self.cameraMetadata(asset, needed: needsCamera)
                     if needsUtility || needsSmart {
-                        let analysis = try? await PhotoAnalysisGate.shared.perform {
-                            try await self.recognition.analyze(asset, utilities: needsUtility, smart: needsSmart, fullQR: fullQR)
-                        }
+                        recognitionReads += 1
+                        let analysis = try? await recognition.analyze(asset, utilities: needsUtility, smart: needsSmart, fullQR: fullQR)
                         try Task.checkCancellation()
                         if let analysis, !deleted.contains(id), var record = state.records[id] {
                             let old = Set(record.labels.compactMap(PhotoUtility.init(rawValue:)))
@@ -803,6 +823,7 @@ private actor PhotoUtilityIndex {
                                 record.analysisVersion = recognitionVersion
                                 record.pendingText = analysis.pendingText
                             }
+                            dirty = true
                             state.records[id] = record
                             changed = changed || old != next || needsSmart
                         }
@@ -811,6 +832,7 @@ private actor PhotoUtilityIndex {
                     try Task.checkCancellation()
                     if needsCamera, !deleted.contains(id), let camera {
                         changed = changed || camera
+                        dirty = true
                         state.records[id]?.cameraPhoto = camera
                     }
                 }
@@ -847,15 +869,20 @@ private actor PhotoUtilityIndex {
             if changed && now.timeIntervalSince(lastPublication) >= 2 {
                 update(publishEdits()); changed = false; lastPublication = now
             }
-            if now.timeIntervalSince(lastCheckpoint) >= 15 {
-                flush(); lastCheckpoint = now
+            if dirty && now.timeIntervalSince(lastCheckpoint) >= 15 {
+                flush(); dirty = false; lastCheckpoint = now
             }
             if index % 32 == 0 { await Task.yield() }
         }
-        // Remove old automatic labels, never a user's manual ownership/history.
-        state.records = state.records.filter { present.contains($0.key) }
+        // Reconcile removals without re-sorting every unchanged album.
+        for id in Set(state.records.keys).subtracting(present) {
+            let removed = state.records.removeValue(forKey: id)
+            for kind in categories(removed) { edits[kind, default: []].insert(id) }
+            dirty = true
+        }
         lastProgress = status; progress(status)
-        return snapshot()
+        LaunchDiagnostics.mark("Utilities finished: \(recognitionReads) preview checks, \(textReads) detailed checks")
+        return publishEdits()
     }
 }
 
@@ -1469,12 +1496,12 @@ private actor SimilarShotScanner {
         let hash: UInt64
         let ratio: Double
         let screenshot: Bool
-        let feature: Data
+        var verified: Data? = nil
+        var matchedID: String? = nil
     }
     private struct SavedMember: Codable { let id: String; let modified: Double }
     private struct SavedGroup: Codable { let members: [SavedMember] }
     private var records: [String: Record] = [:]
-    private var order: [String] = []
     private var loaded = false
     private let recordLimit = 2048
     private static func cacheURL(_ name: String) -> URL? {
@@ -1532,10 +1559,10 @@ private actor SimilarShotScanner {
         guard !loaded else { return }; loaded = true
         guard let url = Self.cacheURL("features"), let data = try? Data(contentsOf: url),
               let saved = try? JSONDecoder().decode([Record].self, from: data) else { return }
-        for record in saved.suffix(recordLimit) { records[record.id] = record; order.append(record.id) }
+        for record in saved { records[record.id] = record }
     }
     func resetCache() {
-        records.removeAll(); order.removeAll(); loaded = false
+        records.removeAll(); previews.removeAll(); observations.removeAll(); loaded = false
         for name in ["groups", "features", "cursor"] {
             if let url = Self.cacheURL(name) { try? FileManager.default.removeItem(at: url) }
         }
@@ -1545,7 +1572,7 @@ private actor SimilarShotScanner {
         guard authorization == .authorized || authorization == .limited else { resetCache(); return }
         let saved = groups.map { SavedGroup(members: $0.assets.map { SavedMember(id: $0.localIdentifier, modified: modified($0)) }) }
         if let url = Self.cacheURL("groups"), let data = try? JSONEncoder().encode(saved) { try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
-        if let url = Self.cacheURL("features"), let data = try? JSONEncoder().encode(order.compactMap { records[$0] }) { try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
+        if let url = Self.cacheURL("features"), let data = try? JSONEncoder().encode(Array(records.values)) { try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
     }
 
     private func fingerprint(_ image: CGImage) -> UInt64? {
@@ -1562,19 +1589,63 @@ private actor SimilarShotScanner {
         }
     }
 
-    private func makeRecord(_ asset: PHAsset) async throws -> (Record, VNFeaturePrintObservation)? {
-        guard let image = try await SimilarShotThumbnail().read(asset)?.pixels, let hash = fingerprint(image) else { return nil }
-        try Task.checkCancellation()
+    // PhotoKit may wait for a local preview. Never hold the shared Vision slot
+    // during I/O. Only the current image and a small rolling preview set stay live.
+    private var previews: [String: CGImage] = [:]
+    private var observations: [String: VNFeaturePrintObservation] = [:]
+
+    private func preview(_ asset: PHAsset) async throws -> CGImage? {
+        let id = asset.localIdentifier
+        if let cached = previews[id] { return cached }
+        try await PhotoAnalysisGate.shared.waitForIdle()
+        guard let image = try await SimilarShotThumbnail().read(asset)?.pixels else { return nil }
+        if previews.count >= 24 { previews.removeAll(keepingCapacity: true) }
+        // PhotoKit fast resizing can return a larger-than-requested image.
+        if image.bytesPerRow * image.height <= 512 * 1024 { previews[id] = image }
+        return image
+    }
+
+    private func observation(_ asset: PHAsset) async throws -> VNFeaturePrintObservation? {
+        let id = asset.localIdentifier
+        if let cached = observations[id] { return cached }
+        guard let image = try await preview(asset) else { return nil }
+        let result = try await PhotoAnalysisGate.shared.perform(similar: true) {
+            try await self.featurePrint(image)
+        }
+        if observations.count >= 128 { observations.removeAll(keepingCapacity: true) }
+        observations[id] = result
+        return result
+    }
+
+    private func featurePrint(_ image: CGImage) throws -> VNFeaturePrintObservation? {
         let request = VNGenerateImageFeaturePrintRequest()
         request.revision = VNGenerateImageFeaturePrintRequestRevision2
         request.preferBackgroundProcessing = true
-        try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-        guard let observation = request.results?.first,
-              let data = try? NSKeyedArchiver.archivedData(withRootObject: observation, requiringSecureCoding: true) else { return nil }
-        let record = Record(id: asset.localIdentifier, modified: modified(asset), hash: hash,
-            ratio: Double(asset.pixelWidth) / Double(max(1, asset.pixelHeight)),
-            screenshot: asset.mediaSubtypes.contains(.photoScreenshot), feature: data)
-        return (record, observation)
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        return request.results?.first
+    }
+
+    // A cached negative is valid only for the exact same ranked candidates.
+    // Stable digests avoid storing eight extra identifiers per library photo.
+    private func comparisonKey(_ candidates: [Record]) -> Data {
+        var digest = SHA256()
+        for candidate in candidates {
+            digest.update(data: Data("\(candidate.id.utf8.count):\(candidate.id):\(candidate.modified.bitPattern);".utf8))
+        }
+        return Data(digest.finalize())
+    }
+
+
+    private func closest(to record: Record, ids: Set<String>) -> [Record] {
+        let eligible = ids.compactMap { records[$0] }.filter {
+            $0.id != record.id && SimilarShotCandidatePolicy.accepts(hash: record.hash, ratio: record.ratio,
+                screenshot: record.screenshot, otherHash: $0.hash, otherRatio: $0.ratio, otherScreenshot: $0.screenshot)
+        }
+        return Array(eligible.sorted { lhs, rhs in
+            let a = (lhs.hash ^ record.hash).nonzeroBitCount
+            let b = (rhs.hash ^ record.hash).nonzeroBitCount
+            return a == b ? lhs.id < rhs.id : a < b
+        }.prefix(8))
     }
 
     func scan(seed: [SimilarShotGroup], update: @escaping @Sendable ([SimilarShotGroup], Int, Int) -> Void,
@@ -1606,6 +1677,7 @@ private actor SimilarShotScanner {
             start = lower // Recheck equal-date ties rather than skipping them.
         }
         var completed = false
+        var present = Set<String>()
         var members: [String: PHAsset] = [:]
         var clusters = SimilarShotClusters(seed.map { $0.assets.map(\.localIdentifier) })
         for group in seed { for asset in group.assets { members[asset.localIdentifier] = asset } }
@@ -1616,19 +1688,45 @@ private actor SimilarShotScanner {
             }.sorted { ($0.assets.first?.creationDate ?? .distantPast) > ($1.assets.first?.creationDate ?? .distantPast) }
         }
         var current = seed
-        // A complete feature archive is expensive to serialize. Bound periodic
+        // The lightweight library index can still be large. Bound periodic
         // writes by elapsed time, even during a fast pass over cached records.
         let clock = ContinuousClock()
         var nextSave = clock.now.advanced(by: .seconds(15))
+        var nextReport = clock.now
+        var nextGroups = clock.now
+        var fingerprintReads = 0
+        var comparisons = 0
         defer {
+            previews.removeAll(); observations.removeAll()
             if !completed { current = groups() }
+            if completed && start == 0 { records = records.filter { present.contains($0.key) } }
             save(current)
             saveCheckpoint(completed ? nil : cursor)
         }
         update(current, start, total)
-        var observations: [String: VNFeaturePrintObservation] = [:]
+        var order: [String] = []
+        var window: [String: PHAsset] = [:]
         var bands: [UInt64: Set<String>] = [:]
-        for record in records.values { for key in SimilarShotCandidatePolicy.bandKeys(record.hash) { bands[key, default: []].insert(record.id) } }
+        func appendToWindow(_ record: Record, _ asset: PHAsset) {
+            order.append(record.id)
+            window[record.id] = asset
+            for key in SimilarShotCandidatePolicy.bandKeys(record.hash) { bands[key, default: []].insert(record.id) }
+            if order.count > recordLimit {
+                let evicted = order.removeFirst()
+                window.removeValue(forKey: evicted)
+                if let previous = records[evicted] {
+                    for key in SimilarShotCandidatePolicy.bandKeys(previous.hash) { bands[key]?.remove(evicted) }
+                }
+            }
+        }
+        // A resumed scan needs the preceding neighbors, not arbitrary records
+        // from a dictionary or assets outside the current Photos permission.
+        for i in max(0, start - recordLimit)..<start {
+            let asset = result.object(at: i)
+            if let cached = records[asset.localIdentifier], cached.modified == modified(asset) {
+                appendToWindow(cached, asset)
+            }
+        }
         var changed = false
         var status = PhotoPreparationProgress(checked: start, total: total, unavailable: cursor.unavailable)
         lastProgress = status; progress(status)
@@ -1646,61 +1744,78 @@ private actor SimilarShotScanner {
                 throw CancellationError()
             }
             let asset = result.object(at: index), id = asset.localIdentifier
-            let record: Record
+            present.insert(id)
+            var record: Record
             if let cached = records[id], cached.modified == modified(asset) { record = cached }
             else {
-                let analyzed = try? await PhotoAnalysisGate.shared.perform(similar: true) { try await self.makeRecord(asset) }
-                try Task.checkCancellation()
-                guard let (fresh, observation) = analyzed else {
+                fingerprintReads += 1
+                guard let image = try await preview(asset), let hash = fingerprint(image) else {
+                    records.removeValue(forKey: id)
                     status.checked = index + 1; status.unavailable += 1
                     cursor.lastID = id; cursor.captured = asset.creationDate?.timeIntervalSince1970; cursor.unavailable = status.unavailable
-                    if index % 8 == 0 || index + 1 == total { lastProgress = status; progress(status) }
+                    if clock.now >= nextReport {
+                        lastProgress = status; progress(status)
+                        nextReport = clock.now.advanced(by: .milliseconds(500))
+                    }
                     continue
                 }
-                record = fresh; observations[id] = observation
+                record = Record(id: id, modified: modified(asset), hash: hash,
+                    ratio: Double(asset.pixelWidth) / Double(max(1, asset.pixelHeight)),
+                    screenshot: asset.mediaSubtypes.contains(.photoScreenshot))
             }
-            // Bound comparison cost and memory: coarse visual fingerprints find
-            // candidates, then Vision verifies the closest few. No all-pairs scan.
+
+            // Keep the same 2,048-photo comparison window and Vision threshold.
+            // Unique photos need only a thumbnail hash, never a feature print.
             var candidateIDs = Set(order.suffix(24))
             for key in SimilarShotCandidatePolicy.bandKeys(record.hash) { candidateIDs.formUnion(bands[key] ?? []) }
-            let candidates = candidateIDs.compactMap { records[$0] }.filter {
-                $0.id != id && SimilarShotCandidatePolicy.accepts(hash: record.hash, ratio: record.ratio, screenshot: record.screenshot,
-                    otherHash: $0.hash, otherRatio: $0.ratio, otherScreenshot: $0.screenshot)
-            }.sorted { ($0.hash ^ record.hash).nonzeroBitCount < ($1.hash ^ record.hash).nonzeroBitCount }.prefix(8)
-            let observation = observations[id] ?? (try? NSKeyedUnarchiver.unarchivedObject(ofClass: VNFeaturePrintObservation.self, from: record.feature))
-            if let observation {
-                for candidate in candidates {
-                    try Task.checkCancellation()
-                    guard let other = observations[candidate.id] ?? (try? NSKeyedUnarchiver.unarchivedObject(ofClass: VNFeaturePrintObservation.self, from: candidate.feature)) else { continue }
-                    var distance: Float = 1
-                    guard (try? observation.computeDistance(&distance, to: other)) != nil, distance <= 0.22 else { continue }
-                    guard let previous = PHAsset.fetchAssets(withLocalIdentifiers: [candidate.id], options: nil).firstObject,
-                          !previous.isHidden, modified(previous) == candidate.modified else { continue }
-                    members[id] = asset; members[candidate.id] = previous
-                    if clusters.link(id, candidate.id) { changed = true }
-                    break
-                }
+            let candidates = closest(to: record, ids: candidateIDs)
+            let key = candidates.isEmpty ? nil : comparisonKey(candidates)
+            let intact = record.matchedID.map { clusters.containsPair(id, $0) } ?? true
+            if candidates.isEmpty {
+                record.verified = nil
+                record.matchedID = nil
+            } else if !SimilarShotCandidatePolicy.canReuse(previous: record.verified, current: key, groupIntact: intact) {
+                record.verified = nil
+                record.matchedID = nil
+                var failed = false
+                comparisons += 1
+                if let currentPrint = try? await observation(asset) {
+                    for candidate in candidates {
+                        try Task.checkCancellation()
+                        guard let previous = window[candidate.id],
+                              let other = try? await observation(previous) else {
+                            failed = true
+                            continue
+                        }
+                        var distance: Float = 1
+                        do { try currentPrint.computeDistance(&distance, to: other) }
+                        catch { failed = true; continue }
+                        guard distance <= 0.22 else { continue }
+                        members[id] = asset; members[candidate.id] = previous
+                        if clusters.link(id, candidate.id) { changed = true }
+                        record.matchedID = candidate.id
+                        failed = false
+                        break
+                    }
+                } else { failed = true }
+                try Task.checkCancellation()
+                if failed { status.unavailable += 1 }
+                else { record.verified = key }
             }
-            if let previous = records[id] {
-                for key in SimilarShotCandidatePolicy.bandKeys(previous.hash) { bands[key]?.remove(id) }
-                order.removeAll { $0 == id }
-            }
-            records[id] = record; order.append(id)
-            for key in SimilarShotCandidatePolicy.bandKeys(record.hash) { bands[key, default: []].insert(id) }
-            while order.count > recordLimit {
-                let evicted = order.removeFirst()
-                if let previous = records.removeValue(forKey: evicted) {
-                    for key in SimilarShotCandidatePolicy.bandKeys(previous.hash) { bands[key]?.remove(evicted) }
-                }
-            }
-            if observations.count > 128 { observations.removeAll(keepingCapacity: true) }
+            records[id] = record
+            appendToWindow(record, asset)
             status.checked = index + 1
             cursor.lastID = id; cursor.captured = asset.creationDate?.timeIntervalSince1970; cursor.unavailable = status.unavailable
-            if index % 8 == 0 || index + 1 == total { lastProgress = status; progress(status) }
-            if changed && (index % 8 == 0 || index + 1 == total) {
+            if clock.now >= nextReport {
+                lastProgress = status; progress(status)
+                nextReport = clock.now.advanced(by: .milliseconds(500))
+            }
+            if changed && clock.now >= nextGroups {
                 current = groups(); update(current, index + 1, total); changed = false
+                nextGroups = clock.now.advanced(by: .seconds(1))
             }
         }
+        LaunchDiagnostics.mark("Similar Shots finished: \(fingerprintReads) fingerprint reads, \(comparisons) candidate sets checked")
         current = groups()
         lastProgress = status; progress(status)
         completed = true

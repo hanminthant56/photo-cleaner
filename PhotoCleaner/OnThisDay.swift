@@ -505,6 +505,7 @@ struct PhotoPreparationProgress: Equatable, Sendable {
     var pendingDetails = 0
     var advancedRemaining = false
     var checkingText = false
+    var advanced = false
 }
 
 enum PhotoPreparationPolicy {
@@ -620,6 +621,34 @@ struct ScanReadAhead<Value: Sendable> {
     }
 }
 
+/// Rebuild work from the current fetch order. A saved array offset would skip
+/// inserted photos and could accidentally reuse results after an edit.
+struct UtilityResumePlan {
+    let checks: AdvancedChecks
+    private(set) var previews: [Int] = []
+    private(set) var details: [Int] = []
+    private(set) var advancedRemaining = false
+
+    mutating func include(_ index: Int, smartReady: Bool, cameraReady: Bool,
+                          completed: AdvancedChecks, pendingText: Bool) {
+        if !smartReady || !cameraReady || !completed.isSuperset(of: checks) {
+            previews.append(index)
+        } else if checks.contains(.text) && pendingText {
+            details.append(index)
+        } else if completed != .all || pendingText {
+            advancedRemaining = true
+        }
+    }
+
+    init(checks: AdvancedChecks) { self.checks = checks }
+
+    func schedule() -> UtilityScanSchedule {
+        var queue = UtilityScanSchedule(count: previews.count)
+        for index in details { queue.deferDetail(index) }
+        return queue
+    }
+}
+
 /// Keep detailed work moving even if a user stays in a quick album all day.
 /// Indices refer to one immutable PHFetchResult. Only pending flags persist.
 struct UtilityScanSchedule {
@@ -633,6 +662,7 @@ struct UtilityScanSchedule {
     private var head = 0
     private var previewsSinceDetail = 0
     var remainingDetails: Int { pending.count - head }
+    var outstanding: Int { count - visited + remainingDetails }
 
     init(count: Int) { self.count = count }
 

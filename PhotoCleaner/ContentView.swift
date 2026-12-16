@@ -91,7 +91,9 @@ private actor PhotoAnalysisGate {
         // Pace the less relevant worker outside the shared Vision slot.
         let competing = similar ? focusedCategory() != nil : focus == .similarShots
         if !viewing.isEmpty {
-            try await Task.sleep(for: .milliseconds(350))
+            // Gestures still pause work via waitForIdle. A stationary
+            // viewer need not add a third of a second to every request.
+            try await Task.sleep(for: .milliseconds(90))
         } else if competing && occupied {
             // Give a focused album a head start only under contention. A
             // finished foreground worker must never throttle the remaining one.
@@ -466,7 +468,7 @@ private actor UtilityRecognition {
     func analyze(_ asset: PHAsset, checks: AdvancedChecks, smart: Bool, prioritizeQR: Bool, timings: UtilityTimings) async throws -> Analysis? {
         // Preserve the smaller shared preview during unattended scans.
         let fullQR = checks.contains(.qr) && (prioritizeQR || !checks.contains(.text))
-        let side: CGFloat = fullQR ? 1600 : (checks.isEmpty ? 512 : 896)
+        let side: CGFloat = fullQR ? 1600 : (checks.isEmpty ? 384 : 896)
         let loading = timings.stamp()
         let preview = try await SimilarShotThumbnail().read(asset, forRecognition: true, previewSide: side)
         timings.record(.thumbnail, from: loading)
@@ -482,18 +484,31 @@ private actor UtilityRecognition {
 
     private func classify(_ sample: SimilarShotThumbnail.Sample, screenshot: Bool, checks: AdvancedChecks, smart: Bool) -> Analysis {
         autoreleasepool { () -> Analysis in
-            let qr = VNDetectBarcodesRequest(); qr.symbologies = [.qr, .microQR]
+            // The common Smart Album pass only allocates subject and face requests.
+            lazy var qr: VNDetectBarcodesRequest = {
+                let request = VNDetectBarcodesRequest()
+                request.symbologies = [.qr, .microQR]
+                return request
+            }()
             let classifier = VNClassifyImageRequest()
             let faces = VNDetectFaceRectanglesRequest()
-            let rectangles = VNDetectRectanglesRequest()
-            rectangles.maximumObservations = 1; rectangles.minimumConfidence = 0.65; rectangles.minimumSize = 0.3
-            let regions = VNDetectTextRectanglesRequest()
+            lazy var rectangles: VNDetectRectanglesRequest = {
+                let request = VNDetectRectanglesRequest()
+                request.maximumObservations = 1
+                request.minimumConfidence = 0.65
+                request.minimumSize = 0.3
+                return request
+            }()
+            lazy var regions = VNDetectTextRectanglesRequest()
             var requests: [VNRequest] = []
             if smart || checks.contains(.text) || checks.contains(.handwriting) { requests.append(classifier) }
             if checks.contains(.qr) { requests.append(qr) }
             if checks.contains(.text) { requests += [rectangles, regions] }
             if smart { requests.append(faces) }
-            for request in requests { request.preferBackgroundProcessing = true }
+            // Allow normal Vision scheduling on a cool device for the
+            // quick pass. Heavy checks keep their low-power scheduling.
+            let background = !checks.isEmpty || ProcessInfo.processInfo.thermalState != .nominal
+            for request in requests { request.preferBackgroundProcessing = background }
             let handler = VNImageRequestHandler(cgImage: sample.pixels, orientation: sample.orientation, options: [:])
             var failed = Set<ObjectIdentifier>()
             do { try handler.perform(requests) }
@@ -514,14 +529,14 @@ private actor UtilityRecognition {
                                   smartComplete: classified && !sample.degraded && !failed.contains(ObjectIdentifier(faces)),
                                   utilityComplete: false)
             guard !checks.isEmpty else { return result }
-            let textRegions = regions.results ?? []
+            let textRegions = checks.contains(.text) ? (regions.results ?? []) : []
             let coverage = min(CGFloat(1), textRegions.reduce(CGFloat.zero) { $0 + $1.boundingBox.width * $1.boundingBox.height })
-            let page = !(rectangles.results ?? []).isEmpty
+            let page = checks.contains(.text) && !(rectangles.results ?? []).isEmpty
             let needsText = !textRegions.isEmpty || screenshot || page || labels.keys.contains {
                 $0.contains("text") || $0.contains("document") || $0.contains("receipt") || $0.contains("handwrit")
             }
             let matches = UtilityClassificationPolicy.categories(lines: [], textRegions: textRegions.count,
-                coverage: Double(coverage), pageRectangle: page, labels: labels, hasQR: !(qr.results ?? []).isEmpty)
+                coverage: Double(coverage), pageRectangle: page, labels: labels, hasQR: checks.contains(.qr) && !(qr.results ?? []).isEmpty)
             result.labels.formUnion(matches.filter { checks.covers($0) })
             let complete = !sample.degraded && failed.subtracting([ObjectIdentifier(faces)]).isEmpty
             let pending = checks.contains(.text) && needsText && complete ? TextCandidate(regions: textRegions.count, coverage: Double(coverage), page: page, checkedLargeQR: checks.contains(.qr)) : nil
@@ -848,14 +863,35 @@ private actor PhotoUtilityIndex {
         var lastPublication = Date()
         var lastCheckpoint = Date()
         var lastReport = Date()
-        var status = PhotoPreparationProgress(total: result.count, checkingText: checks.contains(.text))
+        let timings = UtilityTimings()
+        var plan = UtilityResumePlan(checks: checks)
+        // Validate only PhotoKit identifiers and dates before publishing the
+        // first count. No image reads, Vision requests or old cursor assumptions.
+        for index in 0..<result.count {
+            if index.isMultiple(of: 128) {
+                try Task.checkCancellation()
+                await Task.yield()
+            }
+            let asset = result.object(at: index)
+            let id = asset.localIdentifier
+            present.insert(id)
+            guard !deleted.contains(id) else { continue }
+            let existing = state.records[id]
+            let record = existing?.modified == (asset.modificationDate?.timeIntervalSince1970 ?? 0) ? existing : nil
+            plan.include(index, smartReady: record?.smartVersion == smartVersion,
+                         cameraReady: record?.cameraPhoto != nil, completed: completedChecks(record),
+                         pendingText: record?.pendingText != nil)
+        }
+        var schedule = plan.schedule()
+        var status = PhotoPreparationProgress(checked: result.count - schedule.outstanding,
+            total: result.count, pendingDetails: schedule.remainingDetails,
+            advancedRemaining: plan.advancedRemaining, checkingText: checks.contains(.text), advanced: !checks.isEmpty)
+        LaunchDiagnostics.mark("Utilities resumed with \(status.checked) cached, \(plan.previews.count) previews and \(plan.details.count) queued text checks")
         lastProgress = status; progress(status)
         defer { if dirty { flush() } }
-        let timings = UtilityTimings()
         // Large QR and document previews need a smaller memory budget.
         var pendingReads = ScanReadAhead<PreviewResult>(capacity: checks.isEmpty ? 3 : 2)
         defer { pendingReads.cancel(); timings.report(checked: status.checked) }
-        var schedule = UtilityScanSchedule(count: result.count)
         var focus: PhotoUtility?
         var accelerate = false
         while true {
@@ -867,13 +903,12 @@ private actor PhotoUtilityIndex {
             let index: Int
             let refining: Bool
             switch job {
-            case .preview(let value): index = value; refining = false
+            case .preview(let value): index = plan.previews[value]; refining = false
             case .detail(let value): index = value; refining = true
             }
             try Task.checkCancellation()
             if ProcessInfo.processInfo.isLowPowerModeEnabled || ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical { throw CancellationError() }
             let asset = result.object(at: index), id = asset.localIdentifier
-            present.insert(id)
             let modified = asset.modificationDate?.timeIntervalSince1970 ?? 0
             let captured = asset.creationDate?.timeIntervalSince1970 ?? 0
             var unavailable = false
@@ -901,10 +936,14 @@ private actor PhotoUtilityIndex {
                     }
                 }
             } else {
-                pendingReads.fill(from: index, count: result.count) { position in
-                    preparePreview(position == index ? asset : result.object(at: position), checks: checks, timings: timings)
+                // Read-ahead uses dense queue positions. Detail jobs always
+                // reference the original fetch result, including restored OCR.
+                let slot = schedule.visited - 1
+                pendingReads.fill(from: slot, count: plan.previews.count) { position in
+                    preparePreview(position == slot ? asset : result.object(at: plan.previews[position]),
+                                   checks: checks, timings: timings)
                 }
-                if let task = pendingReads.take(index) {
+                if let task = pendingReads.take(slot) {
                     let prepared = await withTaskCancellationHandler {
                         await task.value
                     } onCancel: { task.cancel() }
@@ -972,11 +1011,11 @@ private actor PhotoUtilityIndex {
                 }
             }
             if unavailable { status.unavailable += 1 }
-            status.checked = schedule.visited - schedule.remainingDetails
+            status.checked = result.count - schedule.outstanding
             status.pendingDetails = schedule.remainingDetails
             if !refining && schedule.visited.isMultiple(of: 250) { timings.report(checked: status.checked) }
             let now = Date()
-            if schedule.visited < 4 || now.timeIntervalSince(lastReport) >= 0.5 {
+            if now.timeIntervalSince(lastReport) >= 0.4 {
                 lastReport = now
                 lastProgress = status; progress(status)
             }
@@ -1234,7 +1273,9 @@ private struct SmartScanStatus: View {
                         ProgressView(value: Double(progress.checked), total: Double(progress.total))
                             .progressViewStyle(.circular).controlSize(.small).tint(.mint)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.text("Checked \(progress.checked) of \(progress.total) photos"))
+                            Text(progress.advanced
+                                ? L10n.text("Advanced scan · \(progress.checked) of \(progress.total)")
+                                : L10n.text("Quick scan · \(progress.checked) of \(progress.total)"))
                             if progress.checkingText {
                                 Text(L10n.text("Queued text checks: \(progress.pendingDetails)"))
                                     .font(.caption2.monospacedDigit())

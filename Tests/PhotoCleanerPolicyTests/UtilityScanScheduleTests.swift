@@ -2,6 +2,41 @@ import XCTest
 @testable import PhotoCleanerPolicies
 
 final class UtilityScanScheduleTests: XCTestCase {
+    func testUnplugAndReconnectRestoresCompletedAndPendingWork() {
+        var quick = UtilityResumePlan(checks: [])
+        var plugged = UtilityResumePlan(checks: .all)
+        for index in 0..<3600 {
+            // 200 completed, 8 waiting only on OCR, and 92 quick-only photos.
+            let completed: AdvancedChecks = index < 208 ? .all : []
+            plugged.include(index, smartReady: index < 300, cameraReady: index < 300,
+                            completed: completed, pendingText: (200..<208).contains(index))
+            quick.include(index, smartReady: index < 300, cameraReady: index < 300,
+                          completed: completed, pendingText: (200..<208).contains(index))
+        }
+        XCTAssertEqual(3600 - quick.schedule().outstanding, 300)
+        XCTAssertTrue(quick.advancedRemaining)
+        XCTAssertTrue(quick.details.isEmpty)
+        var queue = plugged.schedule()
+        XCTAssertEqual(3600 - queue.outstanding, 200)
+        XCTAssertEqual(plugged.previews.first, 208)
+        XCTAssertEqual(plugged.details, Array(200..<208))
+        XCTAssertEqual(queue.next(focus: .receipts), .preview(0))
+        queue.deferDetail(plugged.previews[0])
+        XCTAssertEqual(3600 - queue.outstanding, 200)
+        XCTAssertEqual(queue.next(focus: .receipts), .detail(200))
+        XCTAssertEqual(3600 - queue.outstanding, 201)
+    }
+
+    func testPendingTextOnlyDoesNotRequestAnotherPreview() {
+        var plan = UtilityResumePlan(checks: .text)
+        plan.include(0, smartReady: true, cameraReady: true, completed: .all, pendingText: false)
+        plan.include(1, smartReady: true, cameraReady: true, completed: .text, pendingText: true)
+        var queue = plan.schedule()
+        XCTAssertEqual(queue.next(focus: nil), .detail(1))
+        XCTAssertEqual(queue.outstanding, 0)
+        XCTAssertNil(queue.next(focus: nil))
+    }
+
     func testFocusChangesWithoutRestarting() {
         var queue = UtilityScanSchedule(count: 4)
         XCTAssertEqual(queue.next(focus: .pets), .preview(0))

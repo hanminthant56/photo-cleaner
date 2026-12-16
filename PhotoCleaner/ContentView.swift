@@ -447,15 +447,15 @@ private actor UtilityRecognition {
         let page: Bool
     }
 
-    func refine(_ asset: PHAsset, candidate: TextCandidate) async throws -> Analysis? {
+    func refine(_ asset: PHAsset, candidate: TextCandidate, firstScreen: Bool) async throws -> Analysis? {
         try await PhotoAnalysisGate.shared.waitForIdle()
         guard let sample = try await SimilarShotThumbnail().read(asset, forRecognition: true) else { return nil }
         return try await PhotoAnalysisGate.shared.perform(demand: .advanced(.text)) {
-            await self.recognizeText(sample, candidate: candidate)
+            await self.recognizeText(sample, candidate: candidate, firstScreen: firstScreen)
         }
     }
 
-    private func recognizeText(_ sample: SimilarShotThumbnail.Sample, candidate: TextCandidate) -> Analysis {
+    private func recognizeText(_ sample: SimilarShotThumbnail.Sample, candidate: TextCandidate, firstScreen: Bool) -> Analysis {
         autoreleasepool {
             let text = VNRecognizeTextRequest()
             text.recognitionLevel = .accurate
@@ -464,7 +464,7 @@ private actor UtilityRecognition {
             #endif
             text.usesLanguageCorrection = true
             text.automaticallyDetectsLanguage = true
-            text.preferBackgroundProcessing = true
+            text.preferBackgroundProcessing = !firstScreen || PhotoPreparationRuntime.pacing != .normal
             if !recognitionLanguages.isEmpty { text.recognitionLanguages = recognitionLanguages }
             let handler = VNImageRequestHandler(cgImage: sample.pixels, orientation: sample.orientation, options: ScanImageOptions.options)
             var complete = !sample.degraded
@@ -477,20 +477,14 @@ private actor UtilityRecognition {
         }
     }
 
-    func analyze(_ asset: PHAsset, checks: AdvancedChecks, smart: Bool, prioritizeQR: Bool, timings: UtilityTimings) async throws -> Analysis? {
-        // Only the selected recognition task needs pixels.
-        let fullQR = checks.contains(.qr) && (prioritizeQR || !checks.contains(.text))
-        let side: CGFloat = fullQR ? 1600 : (checks.isEmpty ? 384 : 896)
-        let loading = timings.stamp()
-        let preview = try await SimilarShotThumbnail().read(asset, forRecognition: true, previewSide: side)
-        timings.record(.thumbnail, from: loading)
-        guard let sample = preview else { return nil }
+    func analyze(_ sample: SimilarShotThumbnail.Sample, screenshot: Bool, checks: AdvancedChecks,
+                 smart: Bool, timings: UtilityTimings) async throws -> Analysis {
         let waiting = timings.stamp()
         return try await PhotoAnalysisGate.shared.perform(demand: smart ? .smart : .advanced(checks)) {
             timings.record(.gate, from: waiting)
             let start = timings.stamp()
             defer { timings.record(.vision, from: start) }
-            return await self.classify(sample, screenshot: asset.mediaSubtypes.contains(.photoScreenshot), checks: checks, smart: smart)
+            return await self.classify(sample, screenshot: screenshot, checks: checks, smart: smart)
         }
     }
 
@@ -829,7 +823,7 @@ private actor PhotoUtilityIndex {
     }
 
     private struct PreviewResult: Sendable {
-        let analysis: UtilityRecognition.Analysis?
+        let sample: SimilarShotThumbnail.Sample?
         let camera: Bool?
     }
 
@@ -845,20 +839,22 @@ private actor PhotoUtilityIndex {
         let smart = includeSmart && record?.smartVersion != smartVersion
         let camera = !includeSmart && checks.isEmpty && record?.cameraPhoto == nil
         guard smart || camera || !needed.isEmpty else { return nil }
-        return Task(priority: .utility) { [recognition] in
-            let gate = PhotoAnalysisGate.shared
-            try? await gate.waitForIdle()
+        // Fetch ahead, but only the ordered consumer can enter Vision. A later
+        // photo must not take the slot before the current photo's detailed OCR.
+        return Task(priority: .utility) {
+            try? await PhotoAnalysisGate.shared.waitForIdle()
             guard !Task.isCancelled, PhotoPreparationRuntime.canRun else {
-                return PreviewResult(analysis: nil, camera: nil)
+                return PreviewResult(sample: nil, camera: nil)
             }
-            async let metadata = Self.cameraMetadata(asset, needed: camera, timings: timings)
-            var analysis: UtilityRecognition.Analysis?
-            if smart || !needed.isEmpty {
-                let focus = await gate.focusedCategory()
-                analysis = try? await recognition.analyze(asset, checks: needed, smart: smart,
-                    prioritizeQR: focus == .qrCodes, timings: timings)
+            if camera {
+                let value = await Self.cameraMetadata(asset, needed: true, timings: timings)
+                return PreviewResult(sample: nil, camera: value)
             }
-            return PreviewResult(analysis: analysis, camera: await metadata)
+            let side: CGFloat = smart ? 384 : (needed.contains(.qr) ? 1600 : 896)
+            let loading = timings.stamp()
+            let sample = try? await SimilarShotThumbnail().read(asset, forRecognition: true, previewSide: side)
+            timings.record(.thumbnail, from: loading)
+            return PreviewResult(sample: sample, camera: nil)
         }
     }
 
@@ -877,7 +873,8 @@ private actor PhotoUtilityIndex {
         var dirty = false
         var recognitionReads = 0
         var textReads = 0
-        var published = Set<PhotoUtility>()
+        var publication = MatchPublication()
+        var previewBudget = 12
         var lastPublication = Date()
         var lastCheckpoint = Date()
         var lastReport = Date()
@@ -888,8 +885,14 @@ private actor PhotoUtilityIndex {
         var plan = UtilityResumePlan(checks: checks, smart: demand == .smart)
         var schedule = plan.schedule()
         var status = PhotoPreparationProgress(total: result.count,
-            checkingText: checks.contains(.text), advanced: !checks.isEmpty)
-        defer { if dirty { flush() } }
+            checkingText: checks.contains(.text), advanced: !checks.isEmpty, smart: demand == .smart)
+        defer {
+            // When switching albums, don't block the next first result behind
+            // a full JSON encode. Background expiration still calls pauseAndSave.
+            if dirty {
+                if Task.isCancelled { saveSoon() } else { flush() }
+            }
+        }
         let capacity = PhotoPreparationRuntime.pacing.capacity(metadata: metadata)
         var pendingReads = ScanReadAhead<PreviewResult>(capacity: capacity)
         defer { pendingReads.cancel(); timings.report(checked: status.checked) }
@@ -913,6 +916,9 @@ private actor PhotoUtilityIndex {
                     plan.include(index, smartReady: record?.smartVersion == smartVersion,
                                  cameraReady: !metadata || record?.cameraPhoto != nil, completed: completedChecks(record),
                                  pendingText: record?.pendingText != nil)
+                }
+                if !metadata {
+                    plan.interleaveBursts { result.object(at: $0).creationDate?.timeIntervalSince1970 }
                 }
                 schedule = plan.schedule()
                 status.checked = end - schedule.outstanding
@@ -948,7 +954,7 @@ private actor PhotoUtilityIndex {
                 if let candidate = state.records[id]?.pendingText, !deleted.contains(id) {
                     textReads += 1
                     let detailStart = timings.stamp()
-                    let refined = try? await recognition.refine(asset, candidate: candidate)
+                    let refined = try? await recognition.refine(asset, candidate: candidate, firstScreen: textReads <= 3)
                     timings.record(.detail, from: detailStart)
                     try Task.checkCancellation()
                     if let refined, !deleted.contains(id), var record = state.records[id] {
@@ -979,8 +985,19 @@ private actor PhotoUtilityIndex {
                     let needsSmart = demand == .smart && state.records[id]?.smartVersion != smartVersion
                     if needsUtility || needsSmart {
                         recognitionReads += 1
-                        let analysis = prepared.analysis
-                        if let analysis, !deleted.contains(id), var record = state.records[id] {
+                        if let sample = prepared.sample {
+                            let analysis = try await recognition.analyze(sample,
+                                screenshot: asset.mediaSubtypes.contains(.photoScreenshot),
+                                checks: needed, smart: needsSmart, timings: timings)
+                            try Task.checkCancellation()
+                            if previewBudget > 0 && (!analysis.labels.isEmpty || analysis.pendingText != nil)
+                                && sample.pixels.bytesPerRow * sample.pixels.height <= 4 * 1024 * 1024 {
+                                previewBudget -= 1
+                                await MainActor.run {
+                                    PhotoPreviewCache.shared.store(sample.image, asset: asset, target: .zero, final: false)
+                                }
+                            }
+                            guard !deleted.contains(id), var record = state.records[id] else { continue }
                             let old = Set(record.labels.compactMap(PhotoUtility.init(rawValue:)))
                             var next = old.filter { kind in
                                 kind.isSmart ? !(needsSmart && analysis.smartComplete) : !(needed.covers(kind) && analysis.utilityComplete)
@@ -1023,9 +1040,8 @@ private actor PhotoUtilityIndex {
                     let affected = original?.captured == record.captured ? before.symmetricDifference(labels) : before.union(labels)
                     for kind in affected { edits[kind, default: []].insert(id) }
                     changed = changed || !affected.isEmpty
-                    if !labels.isSubset(of: published) {
-                        if published.isEmpty { LaunchDiagnostics.mark("First utility matches after \(status.checked) completed items") }
-                        published.formUnion(labels)
+                    if publication.record(labels.subtracting(before)) {
+                        publication.published()
                         update(publishEdits())
                         changed = false
                         lastPublication = Date()
@@ -1041,7 +1057,8 @@ private actor PhotoUtilityIndex {
                 lastReport = now
                 lastProgress = status; progress(status)
             }
-            if changed && now.timeIntervalSince(lastPublication) >= 1 {
+            if changed && now.timeIntervalSince(lastPublication) >= publication.interval {
+                publication.published()
                 update(publishEdits()); changed = false; lastPublication = now
             }
             if dirty && now.timeIntervalSince(lastCheckpoint) >= 15 {
@@ -1277,9 +1294,13 @@ private struct SmartScanStatus: View {
                         ProgressView(value: Double(progress.checked), total: Double(progress.total))
                             .progressViewStyle(.circular).controlSize(.small).tint(.mint)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(progress.advanced
-                                ? L10n.text("Advanced scan · \(progress.checked) of \(progress.total)")
-                                : L10n.text("Quick scan · \(progress.checked) of \(progress.total)"))
+                            if progress.smart {
+                                Text(L10n.text("Smart Albums · \(progress.checked) of \(progress.total)"))
+                            } else if progress.advanced {
+                                Text(L10n.text("Advanced scan · \(progress.checked) of \(progress.total)"))
+                            } else {
+                                Text(L10n.text("Camera metadata · \(progress.checked) of \(progress.total)"))
+                            }
                             if progress.checkingText {
                                 Text(L10n.text("Queued text checks: \(progress.pendingDetails)"))
                                     .font(.caption2.monospacedDigit())
@@ -1455,7 +1476,9 @@ private struct PhotoUtilityPage: View {
         .task(id: index.revision) {
             guard ready, !selecting, !busy, selected == nil, !showingPicker else { return }
             if let kind, snapshot == index.ids(for: kind) { return }
-            do { try await PhotoAnalysisGate.shared.waitForIdle() } catch { return }
+            if !assets.isEmpty {
+                do { try await PhotoAnalysisGate.shared.waitForIdle() } catch { return }
+            }
             await refresh(preserveVisible: true)
         }
         .onChange(of: selecting) { _, value in if !value { Task { await refresh() } } }
@@ -1491,7 +1514,7 @@ private struct PhotoUtilityPage: View {
         let available = revalidate ? [] : assets
         let known = Dictionary(available.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
         let missing = desired.filter { known[$0] == nil }
-        let loadedAssets = await index.worker.assets(missing)
+        let loadedAssets = missing.isEmpty ? [] : await index.worker.assets(missing)
         guard generation == token, !Task.isCancelled, library.hasAccess, !selecting,
               selected == nil, !showingPicker, !busy else { return }
         snapshot = order
@@ -1576,13 +1599,15 @@ private struct SimilarShotGroup: Identifiable {
 
 /// One local-only thumbnail request. Cancellation resumes the continuation once.
 private final class SimilarShotThumbnail: @unchecked Sendable {
-    struct Sample {
+    struct Sample: Sendable {
+        let image: UIImage
         let pixels: CGImage
         let orientation: CGImagePropertyOrientation
         let degraded: Bool
 
         init?(_ image: UIImage, degraded: Bool) {
             guard let pixels = image.cgImage else { return nil }
+            self.image = image
             self.pixels = pixels
             self.degraded = degraded
             switch image.imageOrientation {
@@ -3708,7 +3733,7 @@ private struct SmartAlbumsSection: View {
                     Image(systemName: "magnifyingglass").font(.title3).foregroundStyle(.mint)
                 }.frame(minHeight: 44).contentShape(Rectangle())
             }.buttonStyle(.plain).padding(.horizontal, 24)
-            SmartScanStatus(index: library.utilities).padding(.horizontal, 8)
+            Text(L10n.text("Open an album to scan for matches.")).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 24)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 12) {
                     ForEach(PhotoUtility.smart) { kind in
@@ -3739,7 +3764,7 @@ private struct SmartAlbumBrowser: View {
                         VStack(alignment: .leading, spacing: 10) {
                             Text(L10n.text("Search by subject or combine words like “cats with headphones”."))
                                 .font(.subheadline)
-                            SmartScanStatus(index: library.utilities)
+                            Text(L10n.text("Open an album to scan for matches.")).font(.caption)
                         }.textCase(nil).padding(.bottom, 8)
                     }
                 }.scrollContentBackground(.hidden)

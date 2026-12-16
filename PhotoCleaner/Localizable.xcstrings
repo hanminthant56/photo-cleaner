@@ -1335,31 +1335,60 @@
         }
       }
     },
-    "Quick scan · %@ of %@": {
+    "Camera metadata · %@ of %@": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Quick scan · %@ of %@"
+            "value": "Camera metadata · %@ of %@"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "簡易スキャン · %@ / %@"
+            "value": "カメラ情報 · %@ / %@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "快速扫描 · %@ / %@"
+            "value": "相机元数据 · %@ / %@"
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "အမြန်စစ်ဆေးမှု · %@ / %@"
+            "value": "ကင်မရာအချက်အလက် · %@ / %@"
+          }
+        }
+      }
+    },
+    "Smart Albums · %@ of %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Smart Albums · %@ of %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スマートアルバム · %@ / %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "智能相簿 · %@ / %@"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "စမတ်အယ်လ်ဘမ်များ · %@ / %@"
           }
         }
       }

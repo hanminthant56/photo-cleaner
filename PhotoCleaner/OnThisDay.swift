@@ -505,6 +505,7 @@ struct PhotoPreparationProgress: Equatable, Sendable {
     var pendingDetails = 0
     var checkingText = false
     var advanced = false
+    var smart = false
 }
 
 enum ScanPacing: Equatable {
@@ -676,6 +677,38 @@ struct UtilityResumePlan {
         }
     }
 
+    /// A burst can occupy most of the newest page. Sample each capture
+    /// group before working through its tail. Keep the fetch indices intact
+    /// for OCR and let UtilityAlbumOrder maintain the display order.
+    mutating func interleaveBursts(captured: (Int) -> TimeInterval?) {
+        guard previews.count > 3 else { return }
+        var groups: [ArraySlice<Int>] = []
+        var start = 0
+        var previous: TimeInterval?
+        for (position, index) in previews.enumerated() {
+            let date = captured(index)
+            if position > 0, let date, let previous, previous - date > 2 {
+                groups.append(previews[start..<position])
+                start = position
+            }
+            previous = date
+        }
+        guard !groups.isEmpty else { return }
+        groups.append(previews[start...])
+        guard groups.contains(where: { $0.count > 3 }) else { return }
+        var order: [Int] = []
+        order.reserveCapacity(previews.count)
+        while !groups.isEmpty {
+            for i in groups.indices {
+                let batch = groups[i].prefix(3)
+                order.append(contentsOf: batch)
+                groups[i].removeFirst(batch.count)
+            }
+            groups.removeAll { $0.isEmpty }
+        }
+        previews = order
+    }
+
     init(checks: AdvancedChecks, smart: Bool = false) { self.checks = checks; self.smart = smart }
 
     func schedule() -> UtilityScanSchedule {
@@ -731,6 +764,25 @@ struct UtilityScanSchedule {
     }
 }
 
+/// Publish actual matches promptly while the first screen fills. Once
+/// populated, batch later additions to avoid rebuilding long lists per photo.
+struct MatchPublication {
+    private var shown: [PhotoUtility: Int] = [:]
+    private(set) var fillingFirstScreen = false
+    mutating func record(_ additions: Set<PhotoUtility>) -> Bool {
+        var immediate = false
+        for kind in additions {
+            shown[kind, default: 0] += 1
+            let count = shown[kind] ?? 0
+            if count == 1 || (kind != .cameraPhotos && count <= 3) { immediate = true }
+            if kind != .cameraPhotos && count <= 12 { fillingFirstScreen = true }
+        }
+        return immediate
+    }
+    mutating func published() { fillingFirstScreen = false }
+    var interval: TimeInterval { fillingFirstScreen ? 0.16 : 1 }
+}
+
 enum UtilityAlbumOrder {
     /// Existing IDs outside the batch are already in capture order.
     static func merging(_ current: [String], changed: Set<String>,
@@ -755,8 +807,7 @@ enum UtilityAlbumOrder {
     }
 }
 
-/// Smart Albums and camera metadata are always eligible. These bits represent
-/// only additional work, so finishing a quick pass never marks it completed.
+/// Camera metadata and Smart Album predictions do not complete these checks.
 struct AdvancedChecks: OptionSet, Sendable {
     let rawValue: Int
     static let text = Self(rawValue: 1)

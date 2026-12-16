@@ -2,6 +2,52 @@ import XCTest
 @testable import PhotoCleanerPolicies
 
 final class UtilityScanScheduleTests: XCTestCase {
+    func testEarlyCoverageWithoutDroppingPhotosOrReorderingCachedOCR() {
+        var smart = UtilityResumePlan(checks: [], smart: true)
+        var text = UtilityResumePlan(checks: .text)
+        for i in 0..<64 {
+            smart.include(i, smartReady: false, cameraReady: true, completed: [], pendingText: false)
+            text.include(i, smartReady: false, cameraReady: true, completed: i < 5 ? .text : [], pendingText: i == 4)
+        }
+        smart.interleaveBursts { $0 < 50 ? 1000 : 500 }
+        text.interleaveBursts { $0 < 50 ? 1000 : 500 }
+        XCTAssertEqual(Array(smart.previews.prefix(6)), [0, 1, 2, 50, 51, 52])
+        XCTAssertEqual(smart.previews.sorted(), Array(0..<64))
+        XCTAssertEqual(Array(text.previews.prefix(6)), [5, 6, 7, 50, 51, 52])
+        XCTAssertEqual(text.details, [4])
+        XCTAssertEqual(text.previews.sorted(), Array(5..<64))
+    }
+
+    func testOrdinaryChronologyAndUndatedImagesRemainStable() {
+        for size in [0, 1, 4, 64, 512] {
+            var plan = UtilityResumePlan(checks: .qr)
+            for i in 0..<size {
+                plan.include(i, smartReady: false, cameraReady: true, completed: [], pendingText: false)
+            }
+            plan.interleaveBursts { _ in nil }
+            XCTAssertEqual(plan.previews, Array(0..<size))
+            plan.interleaveBursts { -Double($0 * 10) }
+            XCTAssertEqual(plan.previews, Array(0..<size))
+        }
+    }
+
+    func testFirstRowsPublishPerAlbumThenBatch() {
+        var policy = MatchPublication()
+        for _ in 1...3 {
+            XCTAssertTrue(policy.record([.nature]))
+            policy.published()
+        }
+        for _ in 4...12 {
+            XCTAssertFalse(policy.record([.nature]))
+            XCTAssertLessThan(policy.interval, 0.2)
+            policy.published()
+        }
+        XCTAssertFalse(policy.record([.nature]))
+        XCTAssertEqual(policy.interval, 1)
+        XCTAssertTrue(policy.record([.pets]))
+        XCTAssertFalse(policy.record([]))
+    }
+
     func testCloseAndReopenRestoresCompletedAndPendingWork() {
         var quick = UtilityResumePlan(checks: [])
         var focused = UtilityResumePlan(checks: .text)

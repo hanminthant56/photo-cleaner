@@ -338,6 +338,44 @@ private enum UtilityActivity {
     }
 }
 
+// Aggregate latency only. Stage times overlap across photos and are not additive.
+private final class UtilityTimings: @unchecked Sendable {
+    enum Stage: String, CaseIterable { case camera, thumbnail, gate, vision, detail }
+#if DEBUG
+    private let started = ProcessInfo.processInfo.systemUptime
+    private let lock = NSLock()
+    private var totals: [Stage: (seconds: Double, count: Int)] = [:]
+#endif
+    func stamp() -> Double {
+#if DEBUG
+        ProcessInfo.processInfo.systemUptime
+#else
+        0
+#endif
+    }
+    func record(_ stage: Stage, from start: Double) {
+#if DEBUG
+        let elapsed = stamp() - start
+        lock.lock()
+        let old = totals[stage] ?? (0, 0)
+        totals[stage] = (old.0 + elapsed, old.1 + 1)
+        lock.unlock()
+#endif
+    }
+    func report(checked: Int) {
+#if DEBUG
+        lock.lock()
+        let snapshot = totals
+        lock.unlock()
+        let summary = Stage.allCases.compactMap { stage -> String? in
+            guard let value = snapshot[stage] else { return nil }
+            return "\(stage.rawValue) \(Int(value.seconds * 1000 / Double(value.count)))ms avg (\(value.count))"
+        }.joined(separator: ", ")
+        LaunchDiagnostics.mark("Utilities \(checked) checked in \(Int(stamp() - started))s. \(summary)")
+#endif
+    }
+}
+
 /// Vision runs synchronously. Isolate it from the actor serving gallery pages,
 /// corrections and searches, even while text recognition is in progress.
 private actor UtilityRecognition {
@@ -425,13 +463,20 @@ private actor UtilityRecognition {
         }
     }
 
-    func analyze(_ asset: PHAsset, checks: AdvancedChecks, smart: Bool, prioritizeQR: Bool) async throws -> Analysis? {
+    func analyze(_ asset: PHAsset, checks: AdvancedChecks, smart: Bool, prioritizeQR: Bool, timings: UtilityTimings) async throws -> Analysis? {
         // Preserve the smaller shared preview during unattended scans.
         let fullQR = checks.contains(.qr) && (prioritizeQR || !checks.contains(.text))
         let side: CGFloat = fullQR ? 1600 : (checks.isEmpty ? 512 : 896)
-        guard let sample = try await SimilarShotThumbnail().read(asset, forRecognition: true, previewSide: side) else { return nil }
+        let loading = timings.stamp()
+        let preview = try await SimilarShotThumbnail().read(asset, forRecognition: true, previewSide: side)
+        timings.record(.thumbnail, from: loading)
+        guard let sample = preview else { return nil }
+        let waiting = timings.stamp()
         return try await PhotoAnalysisGate.shared.perform {
-            await self.classify(sample, screenshot: asset.mediaSubtypes.contains(.photoScreenshot), checks: checks, smart: smart)
+            timings.record(.gate, from: waiting)
+            let start = timings.stamp()
+            defer { timings.record(.vision, from: start) }
+            return await self.classify(sample, screenshot: asset.mediaSubtypes.contains(.photoScreenshot), checks: checks, smart: smart)
         }
     }
 
@@ -738,14 +783,52 @@ private actor PhotoUtilityIndex {
         return matches.map(\.id)
     }
 
-    private static func cameraMetadata(_ asset: PHAsset, needed: Bool) async -> Bool? {
+    private static func cameraMetadata(_ asset: PHAsset, needed: Bool, timings: UtilityTimings) async -> Bool? {
         guard needed, !Task.isCancelled else { return nil }
         if asset.mediaSubtypes.contains(.photoScreenshot) { return false }
+        let start = timings.stamp()
+        defer { timings.record(.camera, from: start) }
         return try? await CameraPhotoMetadata(asset: asset).read()
     }
 
     private func completedChecks(_ record: Record?) -> AdvancedChecks {
         AdvancedChecks.cached(currentVersion: record?.analysisVersion == recognitionVersion, mask: record?.advancedMask)
+    }
+
+    private struct PreviewResult: Sendable {
+        let analysis: UtilityRecognition.Analysis?
+        let camera: Bool?
+    }
+
+    // Overlap local PhotoKit reads. Vision remains serialized by PhotoAnalysisGate.
+    // Only the ordered consumer below can publish results or change the cache.
+    private func preparePreview(_ asset: PHAsset, checks: AdvancedChecks,
+                                timings: UtilityTimings) -> Task<PreviewResult, Never>? {
+        let id = asset.localIdentifier
+        guard !deleted.contains(id) else { return nil }
+        let existing = state.records[id]
+        let record = existing?.modified == (asset.modificationDate?.timeIntervalSince1970 ?? 0) ? existing : nil
+        let needed = checks.subtracting(completedChecks(record))
+        let smart = record?.smartVersion != smartVersion
+        let camera = record?.cameraPhoto == nil
+        guard smart || camera || !needed.isEmpty else { return nil }
+        return Task(priority: .utility) { [recognition] in
+            let gate = PhotoAnalysisGate.shared
+            try? await gate.waitForIdle()
+            let power = ProcessInfo.processInfo
+            guard !Task.isCancelled, !power.isLowPowerModeEnabled,
+                  power.thermalState != .serious, power.thermalState != .critical else {
+                return PreviewResult(analysis: nil, camera: nil)
+            }
+            async let metadata = Self.cameraMetadata(asset, needed: camera, timings: timings)
+            var analysis: UtilityRecognition.Analysis?
+            if smart || !needed.isEmpty {
+                let focus = await gate.focusedCategory()
+                analysis = try? await recognition.analyze(asset, checks: needed, smart: smart,
+                    prioritizeQR: focus == .qrCodes, timings: timings)
+            }
+            return PreviewResult(analysis: analysis, camera: await metadata)
+        }
     }
 
     func scan(checks: AdvancedChecks, update: @escaping @Sendable (Update) -> Void,
@@ -765,9 +848,13 @@ private actor PhotoUtilityIndex {
         var lastPublication = Date()
         var lastCheckpoint = Date()
         var lastReport = Date()
-        var status = PhotoPreparationProgress(total: result.count)
+        var status = PhotoPreparationProgress(total: result.count, checkingText: checks.contains(.text))
         lastProgress = status; progress(status)
         defer { if dirty { flush() } }
+        let timings = UtilityTimings()
+        // Large QR and document previews need a smaller memory budget.
+        var pendingReads = ScanReadAhead<PreviewResult>(capacity: checks.isEmpty ? 3 : 2)
+        defer { pendingReads.cancel(); timings.report(checked: status.checked) }
         var schedule = UtilityScanSchedule(count: result.count)
         var focus: PhotoUtility?
         var accelerate = false
@@ -800,7 +887,9 @@ private actor PhotoUtilityIndex {
                 if let candidate = state.records[id]?.pendingText, !deleted.contains(id) {
                     let retryQR = checks.contains(.qr) && candidate.checkedLargeQR != true && state.records[id]?.labels.contains(PhotoUtility.qrCodes.rawValue) != true
                     textReads += 1
+                    let detailStart = timings.stamp()
                     let refined = try? await recognition.refine(asset, candidate: candidate, retryQR: retryQR)
+                    timings.record(.detail, from: detailStart)
                     try Task.checkCancellation()
                     if let refined, !deleted.contains(id), var record = state.records[id] {
                         record.labels = Set(record.labels + refined.labels.map(\.rawValue)).sorted()
@@ -812,20 +901,21 @@ private actor PhotoUtilityIndex {
                     }
                 }
             } else {
-                let needsCamera = state.records[id]?.cameraPhoto == nil && !deleted.contains(id)
-                let cached = completedChecks(state.records[id])
-                let needed = checks.subtracting(cached)
-                let needsUtility = !needed.isEmpty
-                let needsSmart = state.records[id]?.smartVersion != smartVersion
-                if (needsCamera || needsUtility || needsSmart) && !deleted.contains(id) {
-                    try await PhotoAnalysisGate.shared.waitForIdle()
-                    focus = await PhotoAnalysisGate.shared.focusedCategory()
-                    // One metadata request overlaps Vision without decoding an original.
-                    async let metadata = Self.cameraMetadata(asset, needed: needsCamera)
+                pendingReads.fill(from: index, count: result.count) { position in
+                    preparePreview(position == index ? asset : result.object(at: position), checks: checks, timings: timings)
+                }
+                if let task = pendingReads.take(index) {
+                    let prepared = await withTaskCancellationHandler {
+                        await task.value
+                    } onCancel: { task.cancel() }
+                    try Task.checkCancellation()
+                    let cached = completedChecks(state.records[id])
+                    let needed = checks.subtracting(cached)
+                    let needsUtility = !needed.isEmpty
+                    let needsSmart = state.records[id]?.smartVersion != smartVersion
                     if needsUtility || needsSmart {
                         recognitionReads += 1
-                        let analysis = try? await recognition.analyze(asset, checks: needed, smart: needsSmart, prioritizeQR: focus == .qrCodes)
-                        try Task.checkCancellation()
+                        let analysis = prepared.analysis
                         if let analysis, !deleted.contains(id), var record = state.records[id] {
                             let old = Set(record.labels.compactMap(PhotoUtility.init(rawValue:)))
                             var next = old.filter { kind in
@@ -848,9 +938,7 @@ private actor PhotoUtilityIndex {
                             changed = changed || old != next || needsSmart
                         }
                     }
-                    let camera = await metadata
-                    try Task.checkCancellation()
-                    if needsCamera, !deleted.contains(id), let camera {
+                    if !deleted.contains(id), let camera = prepared.camera {
                         changed = changed || camera
                         dirty = true
                         state.records[id]?.cameraPhoto = camera
@@ -886,6 +974,7 @@ private actor PhotoUtilityIndex {
             if unavailable { status.unavailable += 1 }
             status.checked = schedule.visited - schedule.remainingDetails
             status.pendingDetails = schedule.remainingDetails
+            if !refining && schedule.visited.isMultiple(of: 250) { timings.report(checked: status.checked) }
             let now = Date()
             if schedule.visited < 4 || now.timeIntervalSince(lastReport) >= 0.5 {
                 lastReport = now
@@ -1144,10 +1233,16 @@ private struct SmartScanStatus: View {
                     if progress.total > 0 {
                         ProgressView(value: Double(progress.checked), total: Double(progress.total))
                             .progressViewStyle(.circular).controlSize(.small).tint(.mint)
-                        Text(progress.pendingDetails > 0 && progress.checked + progress.pendingDetails == progress.total
-                            ? L10n.text("Text checks remaining: \(progress.pendingDetails)")
-                            : L10n.text("Checked \(progress.checked) of \(progress.total) photos"))
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n.text("Checked \(progress.checked) of \(progress.total) photos"))
+                            if progress.checkingText {
+                                Text(L10n.text("Queued text checks: \(progress.pendingDetails)"))
+                                    .font(.caption2.monospacedDigit())
+                                    .opacity(progress.pendingDetails > 0 ? 1 : 0)
+                            }
+                        }
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .accessibilityElement(children: .combine)
                     } else {
                         ProgressView().controlSize(.small)
                         Text(L10n.text("Updating quietly…")).font(.caption).foregroundStyle(.secondary)
@@ -1751,6 +1846,14 @@ private actor SimilarShotScanner {
         return image
     }
 
+    private func prepareHash(_ asset: PHAsset) -> Task<UInt64?, Never>? {
+        if records[asset.localIdentifier]?.modified == modified(asset) { return nil }
+        return Task(priority: .utility) {
+            guard let image = try? await self.preview(asset), !Task.isCancelled else { return nil }
+            return self.fingerprint(image)
+        }
+    }
+
     private func observation(_ asset: PHAsset) async throws -> VNFeaturePrintObservation? {
         let id = asset.localIdentifier
         if let cached = observations[id] { return cached }
@@ -1876,6 +1979,10 @@ private actor SimilarShotScanner {
         var changed = false
         var status = PhotoPreparationProgress(checked: start, total: total, unavailable: cursor.unavailable)
         lastProgress = status; progress(status)
+        // Start the next local thumbnail while comparing the current one.
+        // Only the consumer advances the checkpoint and the comparison window.
+        var hashes = ScanReadAhead<UInt64?>(capacity: 2)
+        defer { hashes.cancel() }
         for index in start..<total {
             try Task.checkCancellation()
             if clock.now >= nextSave {
@@ -1891,11 +1998,17 @@ private actor SimilarShotScanner {
             }
             let asset = result.object(at: index), id = asset.localIdentifier
             present.insert(id)
+            hashes.fill(from: index, count: total) { position in
+                prepareHash(position == index ? asset : result.object(at: position))
+            }
             var record: Record
-            if let cached = records[id], cached.modified == modified(asset) { record = cached }
-            else {
+            if let task = hashes.take(index) {
                 fingerprintReads += 1
-                guard let image = try await preview(asset), let hash = fingerprint(image) else {
+                let value = await withTaskCancellationHandler {
+                    await task.value
+                } onCancel: { task.cancel() }
+                try Task.checkCancellation()
+                guard let hash = value else {
                     records.removeValue(forKey: id)
                     status.checked = index + 1; status.unavailable += 1
                     cursor.lastID = id; cursor.captured = asset.creationDate?.timeIntervalSince1970; cursor.unavailable = status.unavailable
@@ -1908,6 +2021,11 @@ private actor SimilarShotScanner {
                 record = Record(id: id, modified: modified(asset), hash: hash,
                     ratio: Double(asset.pixelWidth) / Double(max(1, asset.pixelHeight)),
                     screenshot: asset.mediaSubtypes.contains(.photoScreenshot))
+            } else if let cached = records[id], cached.modified == modified(asset) {
+                record = cached
+            } else {
+                // A library change invalidated a cache hit during read-ahead.
+                throw CancellationError()
             }
 
             // Keep the same 2,048-photo comparison window and Vision threshold.

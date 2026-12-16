@@ -3,6 +3,38 @@ import Foundation
 @testable import PhotoCleanerPolicies
 
 final class PhotoUtilityTests: XCTestCase {
+    func testReadAheadBoundsAndResumeWithCacheHits() async {
+        var window = ScanReadAhead<Int>(capacity: 3)
+        var started: [Int] = []
+        for index in 4..<12 {
+            window.fill(from: index, count: 12) { position in
+                started.append(position)
+                if position.isMultiple(of: 3) { return nil }
+                return Task { position }
+            }
+            XCTAssertEqual(started.last, min(11, index + 2))
+            let value = await window.take(index)?.value
+            XCTAssertEqual(value, index.isMultiple(of: 3) ? nil : index)
+        }
+        XCTAssertEqual(started, Array(4..<12))
+    }
+
+    func testReadAheadCancelsOutstandingJobs() async {
+        var window = ScanReadAhead<Bool>(capacity: 2)
+        window.fill(from: 0, count: 100) { _ in
+            Task {
+                try? await Task.sleep(for: .seconds(2))
+                return Task.isCancelled
+            }
+        }
+        window.cancel()
+        for index in 0..<2 {
+            let cancelled = await window.take(index)?.value
+            XCTAssertEqual(cancelled, true)
+        }
+        XCTAssertNil(window.take(2))
+    }
+
     func testQRNeedsAnActualBarcodeObservation() {
         XCTAssertEqual(UtilityClassificationPolicy.categories(lines: ["scan QR here"], textRegions: 1,
             coverage: 0.01, pageRectangle: false, labels: [:], hasQR: false), [])

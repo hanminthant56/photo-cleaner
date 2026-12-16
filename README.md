@@ -742,3 +742,11 @@ Charging or running on external power with a full battery enables all checks. Wh
 The recognition cache stores per-photo completion flags separately from Smart Album progress. A legacy version 3 entry with no flags represents the former combined scanner. Pending text candidates are honored independently. Debug log flags are 0 for quick only, 1 for document and receipt recognition, 2 for QR codes, 4 for handwriting and 7 for all three checks.
 
 Device checks should cover launch on battery, opening each advanced source in both tabs, changing albums during OCR, switching tabs, a full-screen preview, unplugging mid-scan, relaunch with pending text checks, and an iOS background grant. Confirm cached matches stay visible and a battery-only quick pass logs zero detailed checks.
+
+### Overlapping photo reads
+
+The utility scanner keeps up to three quick previews or two advanced previews in flight, including the current item. Similar Shots can prepare the next thumbnail hash while comparing the current one. Cached items skip the corresponding work. Both scanners consume results in library order and still share one Vision slot. Cancelling a pass cancels queued reads. Interrupted work resumes from committed results.
+
+The checked count excludes queued text checks. A separate count shows how many candidates are currently waiting for text recognition. More candidates can appear as previews arrive.
+
+In a debug build, filter the Xcode console for “Utilities” to compare wall time and average camera, thumbnail, Vision wait (gate), Vision execution and detailed text check times. Reports run every 250 previews and when a pass ends. Stage durations overlap and include some work on upcoming items. Compare the same library, power state and cache state on a physical device. Check a cold scan, an unchanged relaunch, and cancellation while changing albums.

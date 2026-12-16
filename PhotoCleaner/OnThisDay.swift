@@ -504,6 +504,7 @@ struct PhotoPreparationProgress: Equatable, Sendable {
     var unavailable = 0
     var pendingDetails = 0
     var advancedRemaining = false
+    var checkingText = false
 }
 
 enum PhotoPreparationPolicy {
@@ -587,6 +588,35 @@ struct PhotoConceptQuery {
             if tags.contains(word) { return total + 3 }
             return total + (tags.isDisjoint(with: related[word] ?? []) ? 0 : 1)
         }
+    }
+}
+
+/// Only preview jobs advance this window. Interleaved OCR jobs leave it intact.
+/// Cached indices consume no tasks and even a stalled first item bounds memory.
+struct ScanReadAhead<Value: Sendable> {
+    let capacity: Int
+    private var nextIndex = 0
+    private var jobs: [Int: Task<Value, Never>] = [:]
+
+    init(capacity: Int) {
+        precondition(capacity > 0)
+        self.capacity = capacity
+    }
+
+    mutating func fill(from index: Int, count: Int, start: (Int) -> Task<Value, Never>?) {
+        nextIndex = max(index, nextIndex)
+        while nextIndex < min(count, index + capacity) {
+            jobs[nextIndex] = start(nextIndex)
+            nextIndex += 1
+        }
+    }
+
+    mutating func take(_ index: Int) -> Task<Value, Never>? {
+        jobs.removeValue(forKey: index)
+    }
+
+    func cancel() {
+        for task in jobs.values { task.cancel() }
     }
 }
 

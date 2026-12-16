@@ -10702,6 +10702,35 @@
         }
       }
     },
+    "Queued text checks: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queued text checks: %@"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "စာသားစစ်ဆေးရန် စောင့်ဆိုင်းနေသည် - %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "テキスト確認待ち：%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待检查文字的照片：%@"
+          }
+        }
+      }
+    },
     "Advanced Recognition": {
       "extractionState": "manual",
       "localizations": {

@@ -228,10 +228,21 @@ struct SimilarShotClusters {
 /// Stable app-owned utility keys; these do not claim access to Apple's private
 /// classifications or Photos viewing/sharing history.
 enum PhotoUtility: String, CaseIterable, Identifiable, Codable, Sendable {
+    case food, pets, nature, vehicles, buildings, people, flowers, beaches
+    static let smart: [Self] = [.food, .pets, .nature, .vehicles, .buildings, .people, .flowers, .beaches]
+    var isSmart: Bool { Self.smart.contains(self) }
     case receipts, documents, handwriting, qrCodes, recentlyViewed, recentlyShared, cameraPhotos
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .food: return "Food"
+        case .pets: return "Pets"
+        case .nature: return "Nature"
+        case .vehicles: return "Vehicles"
+        case .buildings: return "Buildings"
+        case .people: return "People"
+        case .flowers: return "Flowers"
+        case .beaches: return "Beaches"
         case .receipts: return "Receipts"
         case .documents: return "Documents"
         case .handwriting: return "Handwriting"
@@ -243,6 +254,14 @@ enum PhotoUtility: String, CaseIterable, Identifiable, Codable, Sendable {
     }
     var symbol: String {
         switch self {
+        case .food: return "fork.knife"
+        case .pets: return "pawprint.fill"
+        case .nature: return "leaf.fill"
+        case .vehicles: return "car.fill"
+        case .buildings: return "building.2.fill"
+        case .people: return "person.2.fill"
+        case .flowers: return "camera.macro"
+        case .beaches: return "beach.umbrella.fill"
         case .receipts: return "receipt"
         case .documents: return "doc.text"
         case .handwriting: return "pencil.tip"
@@ -254,8 +273,8 @@ enum PhotoUtility: String, CaseIterable, Identifiable, Codable, Sendable {
     }
     var analyzesPhotos: Bool {
         switch self {
-        case .receipts, .documents, .handwriting, .qrCodes, .cameraPhotos: return true
-        default: return false
+        case .recentlyViewed, .recentlyShared: return false
+        default: return true
         }
     }
 }
@@ -346,6 +365,10 @@ enum AlbumSwipeReviewPolicy {
 enum SwipeUtilitySource: Hashable, Identifiable {
     case similarShots
     case category(PhotoUtility)
+    var isSmart: Bool {
+        if case .category(let kind) = self { return kind.isSmart }
+        return false
+    }
     static var all: [Self] { [.similarShots] + PhotoUtility.allCases.map { .category($0) } }
     var id: String {
         switch self {
@@ -411,12 +434,13 @@ struct PhotoMonth: Hashable, Identifiable {
 }
 
 enum SwipeAlbumCategory: String, CaseIterable, Identifiable {
-    case albums = "Albums", fromPhotos = "From Photos", utilities = "Utilities", months = "Months"
+    case albums = "Albums", fromPhotos = "From Photos", utilities = "Utilities", months = "Months", smart = "Smart Albums"
     var id: String { rawValue }
     var symbol: String {
         switch self {
         case .albums: return "rectangle.stack"
         case .fromPhotos: return "photo.on.rectangle"
+        case .smart: return "sparkles"
         case .utilities: return "square.grid.2x2"
         case .months: return "calendar"
         }
@@ -491,5 +515,65 @@ struct PhotoUtilitySnapshotVersions {
             versions[kind] = version; accepted.insert(kind)
         }
         return accepted
+    }
+}
+
+/// Two strongest distinct Vision labels per topic, in the model's topic order.
+enum SmartTopics {
+    static let terms: [PhotoUtility: Set<String>] = [
+        .food: ["food","meal","dish","cuisine","breakfast","lunch","dinner","dessert","cake","pizza","ramen","noodle","noodles","bread","fruit","vegetable","sushi","salad","sandwich","meat","seafood","pasta","drink","coffee","beverage","soup","rice","ice_cream"],
+        .pets: ["pet","dog","puppy","canine","cat","kitten","feline","hamster","rabbit","parrot","domestic_cat","domestic_dog"],
+        .nature: ["nature","landscape","forest","mountain","tree","waterfall","lake","river","ocean","sea","beach","sunset","sunrise","scenery","flower","grassland","meadow","desert","valley","wildflower","jungle"],
+        .vehicles: ["vehicle","car","automobile","truck","bus","motorcycle","bicycle","train","airplane","aircraft","boat","ship","scooter","taxi","van","sports_car"],
+        .buildings: ["building","architecture","house","skyscraper","tower","church","castle","temple","cathedral","palace","cityscape","apartment","office_building"],
+        .people: ["people","person","human","face","portrait","selfie","baby","child","man","woman","crowd","bride","family","human_face"],
+        .flowers: ["flower","blossom","rose","tulip","orchid","sunflower","bouquet","daisy","lily","wildflower","cherry_blossom","floral"],
+        .beaches: ["beach","seashore","coast","coastline","shore","seaside","sandy_beach","shoreline"]
+    ]
+    static func evidence(_ labels: [String: Float]) -> [Float] {
+        PhotoUtility.smart.flatMap { topic -> [Float] in
+            var top: Float = 0, second: Float = 0
+            for key in terms[topic] ?? [] {
+                guard let value = labels[key] else { continue }
+                if value > top { second = top; top = value }
+                else if value > second { second = value }
+            }
+            return [top, second]
+        }
+    }
+}
+
+/// Search only visual concepts and category names. Never retain OCR text or QR data.
+struct PhotoConceptQuery {
+    private static let filler: Set<String> = ["a","an","the","my","of","me","show","find","all","pictures","photos","photo","picture","images","image","with","at","in","on","and","near","wearing","from","by","some","please","for","that","are","is"]
+    private static let aliases = ["dogs":"dog","cats":"cat","kittens":"kitten","puppies":"puppy","sunsets":"sunset","cars":"car","headphones":"headphone","receipts":"receipt","documents":"document","flowers":"flower","trees":"tree","mountains":"mountain","beaches":"beach","pets":"pet","buildings":"building","vehicles":"vehicle","seashore":"beach","seaside":"beach","coast":"beach","puppy":"dog","kitten":"cat","automobile":"car","noodles":"noodle","codes":"code","ramen":"noodle",
+        "猫":"cat", "ねこ":"cat", "犬":"dog", "狗":"dog", "花":"flower", "海":"sea",
+        "夕日":"sunset", "夕焼け":"sunset", "日落":"sunset", "ラーメン":"noodle", "拉面":"noodle",
+        "ヘッドホン":"headphone", "耳机":"headphone", "レシート":"receipt", "收据":"receipt",
+        "日本語":"japanese", "餐厅":"restaurant", "レストラン":"restaurant", "ペット":"pet", "宠物":"pet"]
+    static func tokens(_ value: String) -> Set<String> {
+        let words = value.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        return Set(words.filter { !filler.contains($0) }.map { aliases[$0] ?? $0 })
+    }
+    let words: Set<String>
+    init(_ text: String) { words = Self.tokens(text) }
+
+    /// Coarse concepts only. Never index user-specific numbers, addresses or names.
+    static func receiptConcepts(_ lines: [String]) -> Set<String> {
+        let text = lines.joined(separator: " ").lowercased()
+        var result = Set<String>()
+        if text.unicodeScalars.contains(where: { (0x3040...0x30ff).contains($0.value) }) {
+            result.insert("japanese")
+        }
+        if ["restaurant", "cafe", "diner", "レストラン", "お食事", "飲食", "餐厅", "餐饮"].contains(where: { text.contains($0) }) {
+            result.insert("restaurant")
+        }
+        return result
+    }
+    func score(_ tags: Set<String>, related: [String: Set<String>]) -> Int {
+        words.reduce(0) { total, word in
+            if tags.contains(word) { return total + 3 }
+            return total + (tags.isDisjoint(with: related[word] ?? []) ? 0 : 1)
+        }
     }
 }

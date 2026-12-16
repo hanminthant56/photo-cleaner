@@ -44,6 +44,6 @@ final class PhotoMonthTests: XCTestCase {
             memberIDs: ["photo"], removed: false, history: history))
         XCTAssertTrue(AlbumSwipeReviewPolicy.needsReview(id: "photo", albumID: february.id,
             memberIDs: ["photo"], removed: false, history: history))
-        XCTAssertEqual(SwipeAlbumCategory.allCases, [.albums, .fromPhotos, .utilities, .months])
+        XCTAssertEqual(SwipeAlbumCategory.allCases, [.albums, .fromPhotos, .utilities, .months, .smart])
     }
 }

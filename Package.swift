@@ -7,7 +7,7 @@ let package = Package(
     products: [.library(name: "PhotoCleanerPolicies", targets: ["PhotoCleanerPolicies"])],
     targets: [
         .target(name: "PhotoCleanerPolicies", path: "PhotoCleaner",
-                exclude: ["ContentView.swift", "PhotoCleanerApp.swift", "Assets.xcassets", "Localizable.xcstrings", "InfoPlist.xcstrings", "PrivacyInfo.xcprivacy", "BackgroundInfo.plist"],
+                exclude: ["AlbumEvidence.mlmodel", "ContentView.swift", "PhotoCleanerApp.swift", "Assets.xcassets", "Localizable.xcstrings", "InfoPlist.xcstrings", "PrivacyInfo.xcprivacy", "BackgroundInfo.plist"],
                 sources: ["OnThisDay.swift", "Localization.swift"]),
         .testTarget(name: "PhotoCleanerPolicyTests", dependencies: ["PhotoCleanerPolicies"],
                     path: "Tests/PhotoCleanerPolicyTests")

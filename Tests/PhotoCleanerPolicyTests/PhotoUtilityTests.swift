@@ -64,7 +64,7 @@ final class PhotoUtilityTests: XCTestCase {
         XCTAssertFalse(labels.contains(.recentlyShared))
         XCTAssertTrue(PhotoUtility.cameraPhotos.analyzesPhotos)
         XCTAssertTrue(PhotoUtility.receipts.analyzesPhotos)
-        XCTAssertEqual(Set(PhotoUtility.allCases.map(\.rawValue)).count, 7)
+        XCTAssertEqual(Set(PhotoUtility.allCases.map(\.rawValue)).count, 15)
     }
     func testCameraPhotosUseCaptureMetadataWithoutClaimingOwnership() {
         XCTAssertTrue(CameraPhotoPolicy.matches(make: "Apple", model: "iPhone 15", isScreenshot: false))

@@ -8,6 +8,8 @@ import MapKit
 import ImageIO
 import UniformTypeIdentifiers
 import Vision
+import CoreML
+import NaturalLanguage
 import BackgroundTasks
 
 private enum LibrarySection: String, CaseIterable, Hashable {
@@ -66,6 +68,9 @@ private actor PhotoAnalysisGate {
         }
         while let until = interactionUntil, clock.now < until {
             try await Task.sleep(for: .milliseconds(120))
+        }
+        if ProcessInfo.processInfo.thermalState == .fair {
+            try await Task.sleep(for: .milliseconds(60))
         }
         try Task.checkCancellation()
         return try await operation()
@@ -282,7 +287,9 @@ private actor PhotoUtilityIndex {
     private struct Record: Codable {
         let modified: Double
         let captured: Double
-        let labels: [String]
+        var labels: [String]
+        var terms: [String]? = nil
+        var smartVersion: Int? = nil
         var analysisVersion: Int? = nil
         var cameraPhoto: Bool? = nil
     }
@@ -293,6 +300,7 @@ private actor PhotoUtilityIndex {
         var included: [String: [String: Double]] = [:]
         var excluded: [String: Set<String>] = [:]
     }
+    private let smartVersion = 1
     private let recognitionVersion = 3
     private var lastProgress = PhotoPreparationProgress()
     func progressSnapshot() -> PhotoPreparationProgress { lastProgress }
@@ -417,49 +425,155 @@ private actor PhotoUtilityIndex {
         }
         return ids.compactMap { found[$0] }
     }
-    private func analyze(_ asset: PHAsset) async throws -> (labels: Set<PhotoUtility>, complete: Bool)? {
-        guard let sample = try await SimilarShotThumbnail().read(asset, forRecognition: true) else { return nil }
-        let image = sample.pixels
+    private lazy var albumModel: MLModel? = {
+        guard let url = Bundle.main.url(forResource: "AlbumEvidence", withExtension: "mlmodelc") else { return nil }
+        let config = MLModelConfiguration()
+        config.computeUnits = .cpuOnly // A 16 x 8 projection costs less than scheduling GPU work.
+        return try? MLModel(contentsOf: url, configuration: config)
+    }()
+
+    private func predict(_ labels: [String: Float]) -> Set<PhotoUtility> {
+        let values = SmartTopics.evidence(labels)
+        guard values.contains(where: { $0 > 0 }) else { return [] }
+        do {
+            if let model = albumModel {
+                let input = try MLMultiArray(shape: [16], dataType: .double)
+                for (i, value) in values.enumerated() { input[i] = NSNumber(value: value) }
+                let features = try MLDictionaryFeatureProvider(dictionary: ["evidence": MLFeatureValue(multiArray: input)])
+                let output = try model.prediction(from: features)
+                if let scores = output.featureValue(for: "scores")?.multiArrayValue, scores.count == PhotoUtility.smart.count {
+                    return Set(PhotoUtility.smart.enumerated().compactMap { i, kind in
+                        scores[i].doubleValue >= 0.5 ? kind : nil
+                    })
+                }
+            }
+        } catch { LaunchDiagnostics.mark("Album model unavailable") }
+        return Set(PhotoUtility.smart.enumerated().compactMap { i, kind in
+            values[2 * i] >= 0.5 ? kind : nil
+        })
+    }
+
+    private lazy var vocabulary = NLEmbedding.wordEmbedding(for: .english)
+    func search(_ text: String) -> [String] {
+        load()
+        let query = PhotoConceptQuery(String(text.prefix(160)))
+        guard !query.words.isEmpty else { return [] }
+        var related: [String: Set<String>] = [:]
+        for word in query.words.sorted().prefix(10) where word.count > 2 {
+            guard !Task.isCancelled else { return [] }
+            for (term, distance) in vocabulary?.neighbors(for: word, maximumCount: 6) ?? [] where distance < 0.42 {
+                related[word, default: []].formUnion(PhotoConceptQuery.tokens(term))
+            }
+        }
+        let categories = PhotoUtility.allCases.filter { $0.analyzesPhotos }
+        let keywords = Dictionary(uniqueKeysWithValues: categories.map {
+            ($0.rawValue, PhotoConceptQuery.tokens($0.title + " " + L10n.key($0.title)))
+        })
+        var matches: [(id: String, score: Int, date: Double)] = []
+        var manual: [String: Set<String>] = [:]
+        for (key, entries) in state.included {
+            for id in entries.keys { manual[id, default: []].formUnion(keywords[key] ?? []) }
+        }
+        for (id, tags) in manual where state.records[id] == nil && !deleted.contains(id) {
+            let score = query.score(tags, related: related)
+            if score > 0 { matches.append((id, score, 0)) }
+        }
+        for (id, record) in state.records where !deleted.contains(id) {
+            if Task.isCancelled { return [] }
+            var tags = Set(record.terms ?? [])
+            for key in record.labels where state.excluded[key]?.contains(id) != true {
+                tags.formUnion(keywords[key] ?? [])
+            }
+            if let added = manual[id] { tags.formUnion(added) }
+            if record.cameraPhoto == true && state.excluded["cameraPhotos"]?.contains(id) != true {
+                tags.formUnion(keywords["cameraPhotos"] ?? [])
+            }
+            let score = query.score(tags, related: related)
+            if score > 0 { matches.append((id, score, record.captured)) }
+        }
+        matches.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date
+        }
+        return matches.map(\.id)
+    }
+
+    private struct Analysis {
+        var labels: Set<PhotoUtility>
+        let terms: [String]
+        let smartComplete: Bool
+        let utilityComplete: Bool
+    }
+
+    private lazy var recognitionLanguages: [String] = {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        let supported = (try? request.supportedRecognitionLanguages()) ?? []
+        return ["ja-JP", "zh-Hans", "zh-Hant", "en-US"].filter { supported.contains($0) }
+    }()
+
+    private func analyze(_ asset: PHAsset, utilities: Bool, smart: Bool) async throws -> Analysis? {
+        guard let sample = try await SimilarShotThumbnail().read(asset, forRecognition: true, compact: !utilities) else { return nil }
         try Task.checkCancellation()
-        return autoreleasepool { () -> (labels: Set<PhotoUtility>, complete: Bool)? in
+        return autoreleasepool { () -> Analysis? in
             let qr = VNDetectBarcodesRequest(); qr.symbologies = [.qr, .microQR]
             let classifier = VNClassifyImageRequest()
+            let faces = VNDetectFaceRectanglesRequest()
             let rectangles = VNDetectRectanglesRequest()
             rectangles.maximumObservations = 1; rectangles.minimumConfidence = 0.65; rectangles.minimumSize = 0.3
             let regions = VNDetectTextRectanglesRequest()
-            let requests: [VNRequest] = [qr, classifier, rectangles, regions]
+            var requests: [VNRequest] = [classifier]
+            if utilities { requests += [qr, rectangles, regions] }
+            if smart { requests.append(faces) }
             for request in requests { request.preferBackgroundProcessing = true }
-            let handler = VNImageRequestHandler(cgImage: image, orientation: sample.orientation, options: [:])
-            var completedRequest = false
-            var allRequestsSucceeded = true
-            for request in requests {
-                if (try? handler.perform([request])) != nil { completedRequest = true }
-                else { allRequestsSucceeded = false }
+            let handler = VNImageRequestHandler(cgImage: sample.pixels, orientation: sample.orientation, options: [:])
+            var failed = Set<ObjectIdentifier>()
+            do { try handler.perform(requests) }
+            catch {
+                // Isolate failed requests so one error cannot suppress the other albums.
+                for request in requests where request.results == nil {
+                    do { try handler.perform([request]) }
+                    catch { failed.insert(ObjectIdentifier(request)) }
+                }
             }
-            guard completedRequest else { return nil }
-            let labels: [String: Float] = Dictionary((classifier.results ?? []).prefix(12).map { ($0.identifier.lowercased(), $0.confidence) }, uniquingKeysWith: max)
+            let classified = !failed.contains(ObjectIdentifier(classifier))
+            var labels = Dictionary((classifier.results ?? []).prefix(20).map {
+                ($0.identifier.lowercased().replacingOccurrences(of: " ", with: "_"), $0.confidence)
+            }, uniquingKeysWith: max)
+            if faces.results?.contains(where: { $0.confidence > 0.7 }) == true { labels["face"] = 1 }
+            let terms = Set(labels.filter { $0.value >= 0.20 }.keys.flatMap { PhotoConceptQuery.tokens($0) })
+            var result = Analysis(labels: smart ? predict(labels) : [], terms: terms.sorted(),
+                                  smartComplete: classified && !sample.degraded && !failed.contains(ObjectIdentifier(faces)),
+                                  utilityComplete: false)
+            guard utilities else { return result }
             let textRegions = regions.results ?? []
             let coverage = min(CGFloat(1), textRegions.reduce(CGFloat.zero) { $0 + $1.boundingBox.width * $1.boundingBox.height })
             var lines: [String] = []
-            if !textRegions.isEmpty || asset.mediaSubtypes.contains(.photoScreenshot) ||
-                !(rectangles.results ?? []).isEmpty || labels.keys.contains(where: {
-                    $0.contains("text") || $0.contains("document") || $0.contains("receipt") || $0.contains("handwrit")
-                }) {
+            let page = !(rectangles.results ?? []).isEmpty
+            if !textRegions.isEmpty || asset.mediaSubtypes.contains(.photoScreenshot) || page || labels.keys.contains(where: {
+                $0.contains("text") || $0.contains("document") || $0.contains("receipt") || $0.contains("handwrit")
+            }) {
+                if Task.isCancelled { return nil }
                 let text = VNRecognizeTextRequest()
                 text.recognitionLevel = .accurate; text.usesLanguageCorrection = true
                 text.automaticallyDetectsLanguage = true; text.preferBackgroundProcessing = true
-                if let supported = try? text.supportedRecognitionLanguages() {
-                    let desired = ["ja-JP", "zh-Hans", "zh-Hant", "en-US"].filter { supported.contains($0) }
-                    if !desired.isEmpty { text.recognitionLanguages = desired }
-                }
-                if (try? VNImageRequestHandler(cgImage: image, orientation: sample.orientation, options: [:]).perform([text])) == nil { allRequestsSucceeded = false }
+                if !recognitionLanguages.isEmpty { text.recognitionLanguages = recognitionLanguages }
+                do { try handler.perform([text]) } catch { failed.insert(ObjectIdentifier(text)) }
                 lines = (text.results ?? []).prefix(160).compactMap { $0.topCandidates(1).first?.string }
             }
-            let categories = UtilityClassificationPolicy.categories(lines: lines, textRegions: textRegions.count, coverage: Double(coverage),
-                pageRectangle: !(rectangles.results ?? []).isEmpty, labels: labels, hasQR: !(qr.results ?? []).isEmpty)
-            return (categories, allRequestsSucceeded && !sample.degraded)
+            result.labels.formUnion(UtilityClassificationPolicy.categories(lines: lines, textRegions: textRegions.count,
+                coverage: Double(coverage), pageRectangle: page, labels: labels, hasQR: !(qr.results ?? []).isEmpty))
+            let searchTerms = result.labels.contains(.receipts) ? terms.union(PhotoConceptQuery.receiptConcepts(lines)) : terms
+            return Analysis(labels: result.labels, terms: searchTerms.sorted(), smartComplete: result.smartComplete,
+                            utilityComplete: !sample.degraded && failed.subtracting([ObjectIdentifier(faces)]).isEmpty)
         }
     }
+    private static func cameraMetadata(_ asset: PHAsset, needed: Bool) async -> Bool? {
+        guard needed, !Task.isCancelled else { return nil }
+        if asset.mediaSubtypes.contains(.photoScreenshot) { return false }
+        return try? await CameraPhotoMetadata(asset: asset).read()
+    }
+
     func scan(update: @escaping @Sendable (Update) -> Void,
               progress: @escaping @Sendable (PhotoPreparationProgress) -> Void) async throws -> Update {
         load()
@@ -470,6 +584,10 @@ private actor PhotoUtilityIndex {
         options.wantsIncrementalChangeDetails = false
         let result = PHAsset.fetchAssets(with: options)
         var present: Set<String> = [], changed = false
+        var published = Set<PhotoUtility>()
+        var lastPublication = Date()
+        var lastCheckpoint = Date()
+        var lastReport = Date()
         var status = PhotoPreparationProgress(total: result.count)
         lastProgress = status; progress(status)
         defer { flush() }
@@ -485,46 +603,73 @@ private actor PhotoUtilityIndex {
                 changed = changed || !(state.records[id]?.labels.isEmpty ?? true) || state.records[id]?.cameraPhoto == true
                 state.records[id] = Record(modified: modified, captured: captured, labels: [])
             }
-            if state.records[id]?.analysisVersion != recognitionVersion && !deleted.contains(id) {
-                try await Task.sleep(for: .milliseconds(30))
-                let labels = try? await PhotoAnalysisGate.shared.perform { try await self.analyze(asset) }
-                try Task.checkCancellation()
-                if let labels, !deleted.contains(id) {
-                    let previousLabels = Set(state.records[id]?.labels ?? [])
-                    var newLabels = Set(labels.labels.map(\.rawValue))
-                    if !labels.complete { newLabels.formUnion(previousLabels) }
-                    state.records[id] = Record(modified: modified, captured: captured,
-                        labels: Array(newLabels), analysisVersion: labels.complete ? recognitionVersion : 0, cameraPhoto: state.records[id]?.cameraPhoto)
-                    if !labels.complete { unavailable = true }
-                    changed = changed || previousLabels != newLabels
-                    if !newLabels.subtracting(previousLabels).isDisjoint(with: [PhotoUtility.receipts.rawValue, PhotoUtility.qrCodes.rawValue]) {
-                        update(snapshot())
-                        changed = false
-                        saveSoon()
+            let needsCamera = state.records[id]?.cameraPhoto == nil && !deleted.contains(id)
+            let needsUtility = state.records[id]?.analysisVersion != recognitionVersion
+            let needsSmart = state.records[id]?.smartVersion != smartVersion
+            if needsCamera || needsUtility || needsSmart {
+                // Metadata uses ImageIO properties only. Vision still has one shared slot.
+                async let metadata = Self.cameraMetadata(asset, needed: needsCamera)
+                if (needsUtility || needsSmart) && !deleted.contains(id) {
+                    let analysis = try? await PhotoAnalysisGate.shared.perform {
+                        try await self.analyze(asset, utilities: needsUtility, smart: needsSmart)
                     }
-                } else { unavailable = true }
-            }
-            if state.records[id]?.cameraPhoto == nil && !deleted.contains(id) {
-                try await Task.sleep(for: .milliseconds(20))
-                let camera: Bool?
-                if asset.mediaSubtypes.contains(.photoScreenshot) { camera = false }
-                else { camera = try? await PhotoAnalysisGate.shared.perform { try await CameraPhotoMetadata(asset: asset).read() } }
-                try Task.checkCancellation()
-                if !deleted.contains(id), let camera {
-                    changed = changed || ((state.records[id]?.cameraPhoto == true) != camera)
-                    state.records[id]?.cameraPhoto = camera
-                } else { unavailable = true }
+                    try Task.checkCancellation()
+                    if let analysis, !deleted.contains(id), var record = state.records[id] {
+                        let old = Set(record.labels.compactMap(PhotoUtility.init(rawValue:)))
+                        var next = old.filter { kind in
+                            kind.isSmart ? !(needsSmart && analysis.smartComplete) : !(needsUtility && analysis.utilityComplete)
+                        }
+                        next.formUnion(analysis.labels)
+                        record.labels = next.map(\.rawValue).sorted()
+                        if needsSmart {
+                            if analysis.smartComplete {
+                                record.smartVersion = smartVersion
+                                record.terms = analysis.terms
+                            } else {
+                                record.terms = Set((record.terms ?? []) + analysis.terms).sorted()
+                                unavailable = true
+                            }
+                        }
+                        if needsUtility {
+                            if !needsSmart, analysis.labels.contains(.receipts) {
+                                record.terms = Set((record.terms ?? []) + analysis.terms).sorted()
+                            }
+                            if analysis.utilityComplete { record.analysisVersion = recognitionVersion }
+                            else { unavailable = true }
+                        }
+                        state.records[id] = record
+                        changed = changed || old != next || needsSmart
+                        if !next.subtracting(published).isEmpty {
+                            published.formUnion(next)
+                            update(snapshot())
+                            changed = false
+                            lastPublication = Date()
+                        }
+                    } else { unavailable = true }
+                }
+                let camera = await metadata
+                if needsCamera {
+                    try Task.checkCancellation()
+                    if !deleted.contains(id), let camera {
+                        changed = changed || ((state.records[id]?.cameraPhoto == true) != camera)
+                        state.records[id]?.cameraPhoto = camera
+                    } else { unavailable = true }
+                }
             }
             if unavailable { status.unavailable += 1 }
             status.checked = index + 1
-            if index < 8 || index % 8 == 0 || index + 1 == result.count {
+            let now = Date()
+            if index < 4 || now.timeIntervalSince(lastReport) >= 0.5 {
+                lastReport = now
                 lastProgress = status; progress(status)
-                if changed { update(snapshot()); changed = false; saveSoon() }
             }
-            if index % 24 == 0 {
-                saveSoon()
-                try await Task.sleep(for: .milliseconds(10))
+            if changed && now.timeIntervalSince(lastPublication) >= 2 {
+                update(snapshot()); changed = false; lastPublication = now
             }
+            if now.timeIntervalSince(lastCheckpoint) >= 15 {
+                flush(); lastCheckpoint = now
+            }
+            if index % 32 == 0 { await Task.yield() }
         }
         // Remove old automatic labels, never a user's manual ownership/history.
         state.records = state.records.filter { present.contains($0.key) }
@@ -634,12 +779,43 @@ private final class PhotoUtilitiesModel: ObservableObject {
     func flush() async { await worker.flush() }
 }
 
+private struct SmartScanStatus: View {
+    @ObservedObject var index: PhotoUtilitiesModel
+
+    var body: some View {
+        VStack(spacing: 6) {
+            if index.running {
+                HStack(spacing: 8) {
+                    if index.progress.total > 0 {
+                        ProgressView(value: Double(index.progress.checked), total: Double(index.progress.total))
+                            .progressViewStyle(.circular).controlSize(.small).tint(.mint)
+                        Text(L10n.text("Checked \(index.progress.checked) of \(index.progress.total) photos"))
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    } else {
+                        ProgressView().controlSize(.small)
+                        Text(L10n.text("Updating quietly…")).font(.caption).foregroundStyle(.secondary)
+                    }
+                }.padding(.horizontal, 16)
+            }
+            if !index.finished, let message = PhotoPreparationRuntime.pauseMessage {
+                Label(message, systemImage: "pause.circle").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
+            }
+            if index.finished && index.progress.unavailable > 0 {
+                Text(L10n.text("Some photos aren’t available to check yet. Available photos are still included."))
+                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
+            }
+        }
+    }
+}
+
 private struct PhotoUtilityPage: View {
     @Environment(\.locale) private var appLanguageLocale
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var library: PhotoLibrary
     @ObservedObject var index: PhotoUtilitiesModel
-    let kind: PhotoUtility
+    let kind: PhotoUtility?
+    var query: String = ""
+    private var analyzesPhotos: Bool { kind?.analyzesPhotos ?? true }
     @State private var assets: [PHAsset] = []
     @State private var snapshot: [String] = []
     @State private var cursor = 0
@@ -657,6 +833,7 @@ private struct PhotoUtilityPage: View {
     @State private var generation = UUID()
     private var chosen: [PHAsset] { assets.filter { checked.contains($0.localIdentifier) } }
     private var detail: String {
+        guard let kind else { return L10n.text("Closest matches first. Results may include related subjects.") }
         switch kind {
         case .recentlyViewed: return L10n.text("Photos and videos viewed in Keepora.")
         case .recentlyShared: return L10n.text("Shares completed through Keepora.")
@@ -667,30 +844,13 @@ private struct PhotoUtilityPage: View {
     var body: some View {
         let _ = appLanguageLocale
         ScrollView {
-            CollectionReturnAllButton(library: library, scope: .utility(.category(kind)), busyChanged: { busy = $0 })
-                .padding(.horizontal, 16).padding(.top, 12).disabled(busy || selecting)
+            if let kind {
+                CollectionReturnAllButton(library: library, scope: .utility(.category(kind)), busyChanged: { busy = $0 })
+                    .padding(.horizontal, 16).padding(.top, 12).disabled(busy || selecting)
+            }
             Text(detail).font(.subheadline).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(16)
-            if kind.analyzesPhotos && index.running {
-                HStack(spacing: 8) {
-                    if index.progress.total > 0 {
-                        ProgressView(value: Double(index.progress.checked), total: Double(index.progress.total))
-                            .progressViewStyle(.circular).controlSize(.small).tint(.mint)
-                        Text(L10n.text("Checked \(index.progress.checked) of \(index.progress.total) photos"))
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    } else {
-                        ProgressView().controlSize(.small)
-                        Text(L10n.text("Updating quietly…")).font(.caption).foregroundStyle(.secondary)
-                    }
-                }.padding(.horizontal, 16)
-            }
-            if kind.analyzesPhotos, !index.finished, let message = PhotoPreparationRuntime.pauseMessage {
-                Label(message, systemImage: "pause.circle").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
-            }
-            if kind.analyzesPhotos && index.finished && index.progress.unavailable > 0 {
-                Text(L10n.text("Some photos aren’t available to check yet. Available photos are still included."))
-                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
-            }
+            if analyzesPhotos { SmartScanStatus(index: index) }
             if !library.hasAccess {
                 ContentUnavailableView(L10n.text("Photo Access"), systemImage: "photo.badge.exclamationmark",
                     description: Text(L10n.text("Allow access to see your albums. Limited access shows only the items you allow.")))
@@ -699,8 +859,8 @@ private struct PhotoUtilityPage: View {
                 }
             } else if !ready { ProgressView().frame(maxWidth: .infinity).padding() }
             else if assets.isEmpty && !loading {
-                ContentUnavailableView(L10n.text("No photos here yet"), systemImage: kind.symbol,
-                    description: Text(kind.analyzesPhotos && !index.finished ? L10n.text("Matches appear automatically as they’re found.") : detail))
+                ContentUnavailableView(kind == nil ? L10n.text("No matching items") : L10n.text("No photos here yet"), systemImage: kind?.symbol ?? "magnifyingglass",
+                    description: Text(analyzesPhotos && !index.finished ? L10n.text("Matches appear automatically as they’re found.") : detail))
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 104, maximum: 180), spacing: 4)], spacing: 4) {
                 ForEach(assets, id: \.localIdentifier) { asset in
@@ -742,19 +902,19 @@ private struct PhotoUtilityPage: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if !selecting && kind.analyzesPhotos && kind != .cameraPhotos {
+                if let kind, !selecting && analyzesPhotos && kind != .cameraPhotos {
                     Button { showingPicker = true } label: { Image(systemName: "plus") }
                         .accessibilityLabel(L10n.text("Add Photos")).disabled(busy || !library.hasAccess)
                 }
-                if selecting && !chosen.isEmpty {
+                if let kind, selecting && !chosen.isEmpty {
                     Menu {
-                        Button(kind.analyzesPhotos ? L10n.text("Remove from this category") : L10n.text("Remove from History"), systemImage: "tag.slash") {
+                        Button(analyzesPhotos ? L10n.text("Remove from this category") : L10n.text("Remove from History"), systemImage: "tag.slash") {
                             let ids = Set(chosen.map(\.localIdentifier))
                             Task { await index.exclude(ids, from: kind); checked.removeAll(); selecting = false; await refresh() }
                         }
                     } label: { Image(systemName: "ellipsis.circle") }
                     .accessibilityLabel(L10n.text("More options")).disabled(busy)
-                } else if !selecting && (kind == .recentlyViewed || kind == .recentlyShared) {
+                } else if let kind, !selecting && (kind == .recentlyViewed || kind == .recentlyShared) {
                     Menu {
                         Button(L10n.text("Clear History"), role: .destructive) { clearingHistory = true }
                     } label: { Image(systemName: "ellipsis.circle") }
@@ -764,12 +924,12 @@ private struct PhotoUtilityPage: View {
                     .disabled(busy || (!selecting && assets.isEmpty))
             }
         }
-        .navigationTitle(L10n.key(kind.title)).navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(L10n.key(kind?.title ?? "Smart Albums")).navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .navigationBarBackButtonHidden(busy)
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .confirmationDialog(L10n.text("Clear History?"), isPresented: $clearingHistory, titleVisibility: .visible) {
-            Button(L10n.text("Clear History"), role: .destructive) { Task { await index.clearHistory(kind); await refresh() } }
+            Button(L10n.text("Clear History"), role: .destructive) { if let kind { Task { await index.clearHistory(kind); await refresh() } } }
             Button(L10n.text("Cancel"), role: .cancel) {}
         } message: { Text(L10n.text("Only Keepora’s history is cleared. Your photos stay in Apple Photos.")) }
         .fullScreenCover(item: $selected) { selection in
@@ -780,14 +940,16 @@ private struct PhotoUtilityPage: View {
                 }, onPage: { viewedPhotoID = $0 })
         }
         .sheet(isPresented: $showingPicker, onDismiss: { Task { await refresh() } }) {
-            UtilityPhotoPicker(library: library, index: index, kind: kind)
+            if let kind { UtilityPhotoPicker(library: library, index: index, kind: kind) }
         }
         .task(id: "\(scenePhase)-\(library.libraryChangeRevision)") {
             guard scenePhase == .active, library.hasAccess else { return }
             await index.restore(); await refresh()
         }
         .onChange(of: index.revision) { _, _ in
-            if !selecting && !busy && selected == nil && !showingPicker && snapshot != index.ids(for: kind) { Task { await refresh() } }
+            guard !selecting, !busy, selected == nil, !showingPicker else { return }
+            if let kind, snapshot == index.ids(for: kind) { return }
+            Task { await refresh() }
         }
         .onChange(of: selecting) { _, value in if !value { Task { await refresh() } } }
         .onChange(of: selected?.id) { _, value in if value == nil { Task { await refresh() } } }
@@ -806,7 +968,12 @@ private struct PhotoUtilityPage: View {
     private func refresh() async {
         guard library.hasAccess, !ready || (!selecting && !busy && selected == nil && !showingPicker) else { return }
         let token = UUID(); generation = token
-        snapshot = index.ids(for: kind)
+        if let kind { snapshot = index.ids(for: kind) }
+        else {
+            let results = await index.worker.search(query)
+            guard generation == token, !Task.isCancelled, !selecting, selected == nil, library.hasAccess else { return }
+            snapshot = results
+        }
         let end = min(max(64, cursor), snapshot.count)
         let desired = Array(snapshot.prefix(end))
         let available = revalidate ? [] : assets
@@ -926,8 +1093,8 @@ private final class SimilarShotThumbnail: @unchecked Sendable {
     private var completed = false
     private var cancelled = false
 
-    func read(_ asset: PHAsset, forRecognition: Bool = false) async throws -> Sample? {
-        let side: CGFloat = forRecognition ? 1600 : 224
+    func read(_ asset: PHAsset, forRecognition: Bool = false, compact: Bool = false) async throws -> Sample? {
+        let side: CGFloat = forRecognition ? (compact ? 512 : 1600) : 224
         let targetSize = CGSize(width: side, height: side)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -1250,8 +1417,7 @@ private actor SimilarShotScanner {
         lastProgress = status; progress(status)
         for index in start..<total {
             try Task.checkCancellation()
-            // Throttle even unavailable/cloud-only previews, not just matches.
-            try await Task.sleep(for: .milliseconds(20))
+            if index % 16 == 0 { await Task.yield() }
             if ProcessInfo.processInfo.isLowPowerModeEnabled || ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical {
                 throw CancellationError()
             }
@@ -2727,6 +2893,7 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
                             AlbumCarouselSection(library: library, title: L10n.text("Albums"), albums: groups.user, coverRevision: coverRevision)
                             AlbumCarouselSection(library: library, title: L10n.text("From Photos"), albums: groups.system.filter { $0.collection.assetCollectionSubtype != .smartAlbumFavorites }, coverRevision: coverRevision, sourceType: .smartAlbum)
                             MonthCollectionsSection(library: library, isActive: isActive)
+                            SmartAlbumsSection(library: library)
                             CollectionUtilitiesSection(library: library)
                             librarySection
                             Label(L10n.text("Hidden and Recently Deleted are managed in Apple Photos."), systemImage: "lock")
@@ -2807,6 +2974,125 @@ private struct CollectionAlbumsPage<ReviewContent: View>: View {
 }
 
 /// Utility destinations share the same links in the carousel and full list.
+private struct SmartAlbumLink: View {
+    @ObservedObject var library: PhotoLibrary
+    @ObservedObject var index: PhotoUtilitiesModel
+    let kind: PhotoUtility
+    let card: Bool
+    @State private var cover: PHAsset?
+    @ScaledMetric private var width: CGFloat = 156
+
+    private var artwork: some View {
+        ZStack {
+            LinearGradient(colors: [.mint.opacity(0.22), .indigo.opacity(0.18)], startPoint: .topLeading, endPoint: .bottomTrailing)
+            if let cover { AlbumCoverImage(asset: cover).id(cover.localIdentifier) }
+            else { Image(systemName: kind.symbol).font(card ? .largeTitle : .title3).foregroundStyle(.mint) }
+        }
+        .accessibilityHidden(true)
+    }
+
+    var body: some View {
+        let ids = index.ids(for: kind)
+        let title = L10n.key(kind.title)
+        NavigationLink {
+            PhotoUtilityPage(library: library, index: index, kind: kind)
+        } label: {
+            if card {
+                artwork.frame(width: width, height: width * 1.18)
+                    .overlay(LinearGradient(colors: [.clear, .black.opacity(0.88)], startPoint: .center, endPoint: .bottom))
+                    .overlay(alignment: .bottomLeading) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(title).font(.headline)
+                            Text(ids.count.formatted()).font(.caption.monospacedDigit()).opacity(0.85)
+                        }.foregroundStyle(.white).padding(14)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 22))
+            } else {
+                HStack(spacing: 14) {
+                    artwork.frame(width: 54, height: 54).clipShape(RoundedRectangle(cornerRadius: 13))
+                    Text(title).foregroundStyle(.primary)
+                    Spacer()
+                    Text(ids.count.formatted()).monospacedDigit().foregroundStyle(.secondary)
+                }.contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title).accessibilityValue(ids.count.formatted())
+        .task(id: "\(ids.first ?? "")-\(library.libraryChangeRevision)-\(library.authorization.rawValue)") {
+            cover = nil
+            guard library.hasAccess, !ids.isEmpty else { return }
+            let choices = await index.worker.assets(Array(ids.prefix(4)))
+            if !Task.isCancelled { cover = choices.first }
+        }
+    }
+}
+
+private struct SmartAlbumsSection: View {
+    @ObservedObject var library: PhotoLibrary
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            NavigationLink { SmartAlbumBrowser(library: library) } label: {
+                HStack(spacing: 8) {
+                    Text(L10n.text("Smart Albums")).font(.title2.bold())
+                    Image(systemName: "chevron.right").font(.headline).foregroundStyle(.secondary)
+                    Spacer()
+                    Image(systemName: "magnifyingglass").font(.title3).foregroundStyle(.mint)
+                }.frame(minHeight: 44).contentShape(Rectangle())
+            }.buttonStyle(.plain).padding(.horizontal, 24)
+            SmartScanStatus(index: library.utilities).padding(.horizontal, 8)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 12) {
+                    ForEach(PhotoUtility.smart) { kind in
+                        SmartAlbumLink(library: library, index: library.utilities, kind: kind, card: true)
+                    }
+                }.scrollTargetLayout()
+            }
+            .contentMargins(.horizontal, 24, for: .scrollContent)
+            .scrollTargetBehavior(.viewAligned)
+        }
+    }
+}
+
+private struct SmartAlbumBrowser: View {
+    @ObservedObject var library: PhotoLibrary
+    @State private var text = ""
+    @State private var query = ""
+
+    var body: some View {
+        Group {
+            if query.isEmpty {
+                List {
+                    Section {
+                        ForEach(PhotoUtility.smart) { kind in
+                            SmartAlbumLink(library: library, index: library.utilities, kind: kind, card: false)
+                        }
+                    } header: {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(L10n.text("Search by subject or combine words like “cats with headphones”."))
+                                .font(.subheadline)
+                            SmartScanStatus(index: library.utilities)
+                        }.textCase(nil).padding(.bottom, 8)
+                    }
+                }.scrollContentBackground(.hidden)
+            } else {
+                PhotoUtilityPage(library: library, index: library.utilities, kind: nil, query: query).id(query)
+            }
+        }
+        .navigationTitle(L10n.text("Smart Albums")).navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
+        .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always),
+                    prompt: L10n.text("Search photos"))
+        .task(id: text) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            }
+            if !Task.isCancelled { query = trimmed }
+        }
+    }
+}
+
 /// Showing a tile never starts analysis or requests photo previews.
 private struct UtilityCollectionLink: View {
     @Environment(\.locale) private var appLanguageLocale
@@ -2871,7 +3157,7 @@ private struct CollectionUtilitiesSection: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
                     UtilityCollectionLink(library: library, card: true)
-                    ForEach(PhotoUtility.allCases) { kind in
+                    ForEach(PhotoUtility.allCases.filter { !$0.isSmart }) { kind in
                         UtilityCollectionLink(library: library, kind: kind, card: true)
                     }
                 }
@@ -2891,7 +3177,7 @@ private struct UtilityCollectionsList: View {
         let _ = appLanguageLocale
         List {
             UtilityCollectionLink(library: library)
-            ForEach(PhotoUtility.allCases) { kind in
+            ForEach(PhotoUtility.allCases.filter { !$0.isSmart }) { kind in
                 UtilityCollectionLink(library: library, kind: kind)
             }
         }
@@ -4532,7 +4818,8 @@ private struct SwipeModesSheet: View {
         switch category {
         case .albums: return library.swipeAlbum?.collection.assetCollectionType == .album
         case .fromPhotos: return library.swipeAlbum?.collection.assetCollectionType == .smartAlbum
-        case .utilities: return library.swipeUtility != nil
+        case .smart: return library.swipeUtility?.isSmart == true
+        case .utilities: return library.swipeUtility?.isSmart == false
         case .months: return library.swipeMonth != nil
         }
     }
@@ -4540,6 +4827,7 @@ private struct SwipeModesSheet: View {
         switch category {
         case .albums: return L10n.text("Your albums in Apple Photos.")
         case .fromPhotos: return L10n.text("Collections organized by Photos.")
+        case .smart: return L10n.text("People, pets, places and more.")
         case .utilities: return L10n.text("Similar shots, documents and more.")
         case .months: return L10n.text("Every month, across the years.")
         }
@@ -4589,9 +4877,12 @@ private struct SwipeAlbumPicker: View {
         return query.isEmpty ? albums : albums.filter { $0.title.localizedStandardContains(query) }
     }
 
+    private var usesIndex: Bool { category == .utilities || category == .smart }
     private var utilitySources: [SwipeUtilitySource] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return SwipeUtilitySource.all.filter { query.isEmpty || L10n.key($0.title).localizedStandardContains(query) }
+        return SwipeUtilitySource.all.filter {
+            $0.isSmart == (category == .smart) && (query.isEmpty || L10n.key($0.title).localizedStandardContains(query))
+        }
     }
 
     var body: some View {
@@ -4603,8 +4894,8 @@ private struct SwipeAlbumPicker: View {
                 if category == .albums { albumSection(L10n.text("Albums"), albums: matches(groups.user)) }
                 if category == .fromPhotos { albumSection(L10n.text("From Photos"), albums: matches(groups.system)) }
             }
-            if category == .utilities && !utilitySources.isEmpty {
-                Section(L10n.text("Utilities")) {
+            if usesIndex && !utilitySources.isEmpty {
+                Section(L10n.key(category.rawValue)) {
                     ForEach(utilitySources) { source in
                         Button { chooseUtility(source) } label: {
                             HStack(spacing: 14) {
@@ -4626,8 +4917,8 @@ private struct SwipeAlbumPicker: View {
             }
         }
         .overlay {
-            if !loaded && category != .utilities { ProgressView(L10n.text("Loading albums…")) }
-            else if (category == .utilities && utilitySources.isEmpty) ||
+            if !loaded && !usesIndex { ProgressView(L10n.text("Loading albums…")) }
+            else if (usesIndex && utilitySources.isEmpty) ||
                 (loaded && category == .albums && matches(groups.user).isEmpty) ||
                 (loaded && category == .fromPhotos && matches(groups.system).isEmpty) {
                 ContentUnavailableView(L10n.text("No matching items"), systemImage: category.symbol)
@@ -4639,7 +4930,7 @@ private struct SwipeAlbumPicker: View {
         .background(Color(red: 0.035, green: 0.055, blue: 0.09).ignoresSafeArea())
         .task(id: "\(library.albumRevision)-\(library.libraryChangeRevision)-\(library.authorization.rawValue)") {
             guard library.hasAccess else { groups = AlbumGroups(); loaded = true; return }
-            if category == .utilities { loaded = true; return }
+            if usesIndex { loaded = true; return }
             let fetched = await Task.detached(priority: .userInitiated) { AlbumGroups.fetch() }.value
             guard !Task.isCancelled, library.hasAccess else { return }
             groups = fetched; coverRevision = UUID(); loaded = true
@@ -4779,7 +5070,7 @@ struct ContentView: View {
             await library.similarShots.restore()
             await library.utilities.restore()
             do {
-                try await Task.sleep(for: .seconds(8))
+                await Task.yield()
                 while isDismissing || isSavingAlbum || isUpdatingFavorite || cardPinching || offset != .zero || playing != nil || inspected != nil || similarViewer.session != nil {
                     try await Task.sleep(for: .seconds(1))
                 }

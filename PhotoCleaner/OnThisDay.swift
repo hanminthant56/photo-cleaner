@@ -503,9 +503,26 @@ struct PhotoPreparationProgress: Equatable, Sendable {
     var total = 0
     var unavailable = 0
     var pendingDetails = 0
-    var advancedRemaining = false
     var checkingText = false
     var advanced = false
+}
+
+enum ScanPacing: Equatable {
+    case normal, reduced, lowPower, cooling
+
+    static func current(lowPower: Bool, thermal: ProcessInfo.ThermalState) -> Self {
+        if lowPower { return .lowPower }
+        switch thermal {
+        case .nominal: return .normal
+        case .fair: return .reduced
+        case .serious, .critical: return .cooling
+        @unknown default: return .cooling
+        }
+    }
+
+    var canRun: Bool { self == .normal || self == .reduced }
+    var delayMilliseconds: Int { self == .reduced ? 200 : 0 }
+    func capacity(metadata: Bool) -> Int { self == .normal ? (metadata ? 3 : 2) : 1 }
 }
 
 enum PhotoPreparationPolicy {
@@ -621,26 +638,45 @@ struct ScanReadAhead<Value: Sendable> {
     }
 }
 
-/// Rebuild work from the current fetch order. A saved array offset would skip
-/// inserted photos and could accidentally reuse results after an edit.
+/// Only the active album can opt into recognition. Power sources never grant it.
+enum ScanDemand: Equatable, Sendable {
+    case metadata, smart, similar, advanced(AdvancedChecks)
+
+    static func current(foreground: Bool, source: SwipeUtilitySource?) -> Self {
+        guard foreground, let source else { return .metadata }
+        if source == .similarShots { return .similar }
+        if source.isSmart { return .smart }
+        let checks = AdvancedChecks.requested(foreground: foreground, source: source)
+        return checks.isEmpty ? .metadata : .advanced(checks)
+    }
+
+    var checks: AdvancedChecks {
+        if case .advanced(let value) = self { return value }
+        return []
+    }
+}
+
+/// Plan the newest page first. All positions refer to the current fetch only.
 struct UtilityResumePlan {
+    static func pageEnd(start: Int, total: Int) -> Int {
+        min(total, start + (start == 0 ? 64 : 512))
+    }
+
     let checks: AdvancedChecks
+    let smart: Bool
     private(set) var previews: [Int] = []
     private(set) var details: [Int] = []
-    private(set) var advancedRemaining = false
 
     mutating func include(_ index: Int, smartReady: Bool, cameraReady: Bool,
                           completed: AdvancedChecks, pendingText: Bool) {
-        if !smartReady || !cameraReady || !completed.isSuperset(of: checks) {
+        if (smart && !smartReady) || !cameraReady || !completed.isSuperset(of: checks) {
             previews.append(index)
         } else if checks.contains(.text) && pendingText {
             details.append(index)
-        } else if completed != .all || pendingText {
-            advancedRemaining = true
         }
     }
 
-    init(checks: AdvancedChecks) { self.checks = checks }
+    init(checks: AdvancedChecks, smart: Bool = false) { self.checks = checks; self.smart = smart }
 
     func schedule() -> UtilityScanSchedule {
         var queue = UtilityScanSchedule(count: previews.count)
@@ -674,11 +710,11 @@ struct UtilityScanSchedule {
         return visible.filter { available.contains($0) } + incoming.filter { !shown.contains($0) }
     }
 
-    mutating func next(focus: PhotoUtility?, charging: Bool = false) -> Job? {
+    mutating func next(focus: PhotoUtility?) -> Job? {
         let stride: Int
         switch focus {
         case .receipts, .documents, .handwriting: stride = 1
-        case .none: stride = charging ? 3 : 6
+        case .none: stride = 6
         default: stride = 16
         }
         if remainingDetails > 0 && (visited == count || previewsSinceDetail >= stride) {
@@ -737,8 +773,7 @@ struct AdvancedChecks: OptionSet, Sendable {
         }
     }
 
-    static func requested(charging: Bool, foreground: Bool, source: SwipeUtilitySource?) -> Self {
-        if charging { return .all }
+    static func requested(foreground: Bool, source: SwipeUtilitySource?) -> Self {
         guard foreground, case .category(let kind) = source else { return [] }
         return required(for: kind)
     }

@@ -3,6 +3,35 @@ import Foundation
 @testable import PhotoCleanerPolicies
 
 final class PhotoPreparationTests: XCTestCase {
+    func testPacingUsesThermalStateAndLowPowerMode() {
+        for state in [ProcessInfo.ThermalState.nominal, .fair, .serious, .critical] {
+            XCTAssertFalse(ScanPacing.current(lowPower: true, thermal: state).canRun)
+        }
+        for state in [ProcessInfo.ThermalState.serious, .critical] {
+            XCTAssertFalse(ScanPacing.current(lowPower: false, thermal: state).canRun)
+        }
+        let cool = ScanPacing.current(lowPower: false, thermal: .nominal)
+        let warm = ScanPacing.current(lowPower: false, thermal: .fair)
+        XCTAssertTrue(cool.canRun && warm.canRun)
+        XCTAssertEqual(cool.capacity(metadata: false), 2)
+        XCTAssertEqual(warm.capacity(metadata: false), 1)
+        XCTAssertGreaterThan(warm.delayMilliseconds, cool.delayMilliseconds)
+    }
+
+    func testFirstPageBoundedAndRemainingPagesCoverEveryAssetOnce() {
+        for total in [0, 1, 63, 64, 65, 576, 577, 100_000] {
+            var start = 0
+            XCTAssertEqual(UtilityResumePlan.pageEnd(start: 0, total: total), min(total, 64))
+            while start < total {
+                let end = UtilityResumePlan.pageEnd(start: start, total: total)
+                guard end > start else { return XCTFail("Page did not advance") }
+                XCTAssertLessThanOrEqual(end - start, 512)
+                start = end
+            }
+            XCTAssertEqual(start, total)
+        }
+    }
+
     func testBackgroundCoordinatorStartsUnfinishedWorkWithoutDuplicateWorkers() {
         XCTAssertTrue(PhotoPreparationPolicy.shouldStart(running: false, finished: false,
             unavailable: 0, allowRetry: true, lastFinished: nil, now: Date()))

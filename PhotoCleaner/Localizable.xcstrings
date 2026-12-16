@@ -10818,60 +10818,60 @@
         }
       }
     },
-    "Open an album to scan for matches. All four albums update while charging.": {
+    "Open an album to scan for matches.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open an album to scan for matches. All four albums update while charging."
+            "value": "Open an album to scan for matches."
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "ရှာဖွေရန် အယ်လ်ဘမ်တစ်ခုကို ဖွင့်ပါ။ အားသွင်းနေစဉ် အယ်လ်ဘမ်လေးခုလုံးကို အပ်ဒိတ်လုပ်ပါမည်။"
+            "value": "ရှာဖွေရန် အယ်လ်ဘမ်တစ်ခုကို ဖွင့်ပါ။"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "アルバムを開くと該当する写真を探します。充電中は4つすべてを更新します。"
+            "value": "アルバムを開くと該当する写真を探します。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "打开相簿即可查找匹配的照片。充电时会更新全部四个相簿。"
+            "value": "打开相簿即可查找匹配的照片。"
           }
         }
       }
     },
-    "Scans while this album is open or your device is charging. Results are saved on this device.": {
+    "Scans while this album is open. Results are saved on this device.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scans while this album is open or your device is charging. Results are saved on this device."
+            "value": "Scans while this album is open. Results are saved on this device."
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "ဤအယ်လ်ဘမ်ကို ဖွင့်ထားချိန် သို့မဟုတ် အားသွင်းနေချိန်တွင် ရှာဖွေပါမည်။ ရလဒ်များကို ဤစက်တွင် သိမ်းဆည်းထားပါသည်။"
+            "value": "ဤအယ်လ်ဘမ်ကို ဖွင့်ထားချိန် ရှာဖွေပါမည်။ ရလဒ်များကို ဤစက်တွင် သိမ်းဆည်းထားပါသည်။"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "このアルバムを開いている間や充電中に写真を探します。結果はこのデバイスに保存されます。"
+            "value": "このアルバムを開いている間に写真を探します。結果はこのデバイスに保存されます。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "打开此相簿时或设备充电时扫描。结果保存在本机。"
+            "value": "打开此相簿时扫描。结果保存在本机。"
           }
         }
       }

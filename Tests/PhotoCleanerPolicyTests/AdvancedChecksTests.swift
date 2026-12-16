@@ -2,19 +2,19 @@ import XCTest
 @testable import PhotoCleanerPolicies
 
 final class AdvancedChecksTests: XCTestCase {
-    func testUnpluggedQuickPassDoesNotScheduleAdvancedRecognition() {
-        XCTAssertTrue(AdvancedChecks.requested(charging: false, foreground: true, source: nil).isEmpty)
+    func testQuickPassDoesNotScheduleAdvancedRecognition() {
+        XCTAssertTrue(AdvancedChecks.requested(foreground: true, source: nil).isEmpty)
         for source in SwipeUtilitySource.all {
-            XCTAssertTrue(AdvancedChecks.requested(charging: false, foreground: false, source: source).isEmpty)
+            XCTAssertTrue(AdvancedChecks.requested(foreground: false, source: source).isEmpty)
         }
         for kind in PhotoUtility.smart + [.cameraPhotos, .recentlyViewed, .recentlyShared] {
-            XCTAssertTrue(AdvancedChecks.requested(charging: false, foreground: true, source: .category(kind)).isEmpty)
+            XCTAssertTrue(AdvancedChecks.requested(foreground: true, source: .category(kind)).isEmpty)
         }
-        XCTAssertTrue(AdvancedChecks.requested(charging: false, foreground: true, source: .similarShots).isEmpty)
+        XCTAssertTrue(AdvancedChecks.requested(foreground: true, source: .similarShots).isEmpty)
     }
 
     func testOnDemandWorkIsIsolatedAndTextIsShared() {
-        let documents = AdvancedChecks.requested(charging: false, foreground: true, source: .category(.documents))
+        let documents = AdvancedChecks.requested(foreground: true, source: .category(.documents))
         XCTAssertEqual(documents, .text)
         XCTAssertEqual(documents, AdvancedChecks.required(for: .receipts))
         XCTAssertTrue(documents.covers(.documents))
@@ -27,12 +27,24 @@ final class AdvancedChecksTests: XCTestCase {
                        [.receipts, .documents, .qrCodes, .handwriting])
     }
 
-    func testUnpluggingKeepsOnlyTheVisibleAlbumEligible() {
-        let source = SwipeUtilitySource.category(.qrCodes)
-        XCTAssertEqual(AdvancedChecks.requested(charging: true, foreground: false, source: nil), .all)
-        XCTAssertEqual(AdvancedChecks.requested(charging: true, foreground: true, source: source), .all)
-        XCTAssertEqual(AdvancedChecks.requested(charging: false, foreground: true, source: source), .qr)
-        XCTAssertTrue(AdvancedChecks.requested(charging: false, foreground: false, source: source).isEmpty)
+    func testBackgroundGrantsAndLaunchAreAlwaysMetadataOnly() {
+        for source in SwipeUtilitySource.all {
+            XCTAssertEqual(ScanDemand.current(foreground: false, source: source), .metadata)
+        }
+        XCTAssertEqual(ScanDemand.current(foreground: true, source: nil), .metadata)
+        XCTAssertEqual(ScanDemand.current(foreground: true, source: .category(.cameraPhotos)), .metadata)
+    }
+
+    func testRecognitionRequiresItsVisibleAlbum() {
+        for kind in PhotoUtility.smart {
+            XCTAssertEqual(ScanDemand.current(foreground: true, source: .category(kind)), .smart)
+        }
+        XCTAssertEqual(ScanDemand.current(foreground: true, source: .similarShots), .similar)
+        for kind in [PhotoUtility.documents, .receipts] {
+            XCTAssertEqual(ScanDemand.current(foreground: true, source: .category(kind)), .advanced(.text))
+        }
+        XCTAssertEqual(ScanDemand.current(foreground: true, source: .category(.qrCodes)), .advanced(.qr))
+        XCTAssertEqual(ScanDemand.current(foreground: true, source: .category(.handwriting)), .advanced(.handwriting))
     }
 
     func testPartialCacheAndMigration() {

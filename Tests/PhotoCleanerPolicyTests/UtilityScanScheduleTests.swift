@@ -2,26 +2,25 @@ import XCTest
 @testable import PhotoCleanerPolicies
 
 final class UtilityScanScheduleTests: XCTestCase {
-    func testUnplugAndReconnectRestoresCompletedAndPendingWork() {
+    func testCloseAndReopenRestoresCompletedAndPendingWork() {
         var quick = UtilityResumePlan(checks: [])
-        var plugged = UtilityResumePlan(checks: .all)
+        var focused = UtilityResumePlan(checks: .text)
         for index in 0..<3600 {
             // 200 completed, 8 waiting only on OCR, and 92 quick-only photos.
             let completed: AdvancedChecks = index < 208 ? .all : []
-            plugged.include(index, smartReady: index < 300, cameraReady: index < 300,
+            focused.include(index, smartReady: index < 300, cameraReady: index < 300,
                             completed: completed, pendingText: (200..<208).contains(index))
             quick.include(index, smartReady: index < 300, cameraReady: index < 300,
                           completed: completed, pendingText: (200..<208).contains(index))
         }
         XCTAssertEqual(3600 - quick.schedule().outstanding, 300)
-        XCTAssertTrue(quick.advancedRemaining)
         XCTAssertTrue(quick.details.isEmpty)
-        var queue = plugged.schedule()
+        var queue = focused.schedule()
         XCTAssertEqual(3600 - queue.outstanding, 200)
-        XCTAssertEqual(plugged.previews.first, 208)
-        XCTAssertEqual(plugged.details, Array(200..<208))
+        XCTAssertEqual(focused.previews.first, 208)
+        XCTAssertEqual(focused.details, Array(200..<208))
         XCTAssertEqual(queue.next(focus: .receipts), .preview(0))
-        queue.deferDetail(plugged.previews[0])
+        queue.deferDetail(focused.previews[0])
         XCTAssertEqual(3600 - queue.outstanding, 200)
         XCTAssertEqual(queue.next(focus: .receipts), .detail(200))
         XCTAssertEqual(3600 - queue.outstanding, 201)
@@ -50,15 +49,19 @@ final class UtilityScanScheduleTests: XCTestCase {
         XCTAssertNil(queue.next(focus: nil))
     }
 
-    func testIdleChargingBringsTextForward() {
-        var queue = UtilityScanSchedule(count: 12)
-        XCTAssertEqual(queue.next(focus: nil), .preview(0))
-        queue.deferDetail(0)
-        XCTAssertEqual(queue.next(focus: nil), .preview(1))
-        XCTAssertEqual(queue.next(focus: nil), .preview(2))
-        var charging = queue
-        XCTAssertEqual(charging.next(focus: nil, charging: true), .detail(0))
-        XCTAssertEqual(queue.next(focus: nil), .preview(3))
+    func testMissingSmartCacheOnlyRetriesInSmartAlbums() {
+        var quick = UtilityResumePlan(checks: [])
+        var smart = UtilityResumePlan(checks: [], smart: true)
+        var text = UtilityResumePlan(checks: .text)
+        for i in 0..<6 {
+            quick.include(i, smartReady: false, cameraReady: true, completed: [], pendingText: true)
+            smart.include(i, smartReady: i < 2, cameraReady: true, completed: [], pendingText: false)
+            text.include(i, smartReady: false, cameraReady: true, completed: .text, pendingText: i == 3)
+        }
+        XCTAssertEqual(quick.schedule().outstanding, 0)
+        XCTAssertEqual(smart.previews, [2, 3, 4, 5])
+        XCTAssertTrue(text.previews.isEmpty)
+        XCTAssertEqual(text.details, [3])
     }
 
     func testResumedPendingFlagsDrainOnceWithMonotonicCounts() {

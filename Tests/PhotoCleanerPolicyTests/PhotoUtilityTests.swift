@@ -19,6 +19,24 @@ final class PhotoUtilityTests: XCTestCase {
             textRegions: 2, coverage: 0.1, pageRectangle: false, labels: [:], hasQR: false)
         XCTAssertFalse(ordinary.contains(.receipts))
     }
+    func testReceiptPricesWithSuffixesAndSpacedCharacters() {
+        for lines in [["小 計", "消費税", "合 計", "１，２８０ 円"], ["領 収 証", "350円"],
+                      ["收據", "108元"], ["Receipt", "15,000 MMK"], ["VAT", "Total", "€ 9,50"]] {
+            let result = UtilityClassificationPolicy.categories(lines: lines, textRegions: 1,
+                coverage: 0.01, pageRectangle: false, labels: [:], hasQR: false)
+            XCTAssertTrue(result.contains(.receipts), "\(lines)")
+            XCTAssertTrue(result.contains(.documents))
+            XCTAssertFalse(result.contains(.qrCodes))
+        }
+    }
+
+    func testReceiptNeedsMoreThanOneGenericPriceOrAnInvoiceReference() {
+        for lines in [["Total", "¥ 500"], ["Invoice #1234"], ["Totally", "Taxi", "1,000円", "2,000円"]] {
+            XCTAssertFalse(UtilityClassificationPolicy.categories(lines: lines, textRegions: 1,
+                coverage: 0, pageRectangle: false, labels: [:], hasQR: false).contains(.receipts))
+        }
+    }
+
     func testJapaneseAndChineseReceiptMarkers() {
         for lines in [["領収書", "合計 ￥1200"], ["收据", "合计 ￥300"]] {
             XCTAssertTrue(UtilityClassificationPolicy.categories(lines: lines, textRegions: 2,

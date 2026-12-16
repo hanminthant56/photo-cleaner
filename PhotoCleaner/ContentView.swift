@@ -293,6 +293,7 @@ private actor PhotoUtilityIndex {
         var included: [String: [String: Double]] = [:]
         var excluded: [String: Set<String>] = [:]
     }
+    private let recognitionVersion = 3
     private var lastProgress = PhotoPreparationProgress()
     func progressSnapshot() -> PhotoPreparationProgress { lastProgress }
     private var state = State()
@@ -417,17 +418,18 @@ private actor PhotoUtilityIndex {
         return ids.compactMap { found[$0] }
     }
     private func analyze(_ asset: PHAsset) async throws -> (labels: Set<PhotoUtility>, complete: Bool)? {
-        guard let image = try await SimilarShotThumbnail().read(asset, targetSize: CGSize(width: 1024, height: 1024)) else { return nil }
+        guard let sample = try await SimilarShotThumbnail().read(asset, forRecognition: true) else { return nil }
+        let image = sample.pixels
         try Task.checkCancellation()
         return autoreleasepool { () -> (labels: Set<PhotoUtility>, complete: Bool)? in
-            let qr = VNDetectBarcodesRequest(); qr.symbologies = [.qr]
+            let qr = VNDetectBarcodesRequest(); qr.symbologies = [.qr, .microQR]
             let classifier = VNClassifyImageRequest()
             let rectangles = VNDetectRectanglesRequest()
             rectangles.maximumObservations = 1; rectangles.minimumConfidence = 0.65; rectangles.minimumSize = 0.3
             let regions = VNDetectTextRectanglesRequest()
             let requests: [VNRequest] = [qr, classifier, rectangles, regions]
             for request in requests { request.preferBackgroundProcessing = true }
-            let handler = VNImageRequestHandler(cgImage: image, options: [:])
+            let handler = VNImageRequestHandler(cgImage: image, orientation: sample.orientation, options: [:])
             var completedRequest = false
             var allRequestsSucceeded = true
             for request in requests {
@@ -439,20 +441,23 @@ private actor PhotoUtilityIndex {
             let textRegions = regions.results ?? []
             let coverage = min(CGFloat(1), textRegions.reduce(CGFloat.zero) { $0 + $1.boundingBox.width * $1.boundingBox.height })
             var lines: [String] = []
-            if textRegions.count >= 2 || !(rectangles.results ?? []).isEmpty || labels.keys.contains(where: { $0.contains("document") || $0.contains("receipt") || $0.contains("handwrit") }) {
+            if !textRegions.isEmpty || asset.mediaSubtypes.contains(.photoScreenshot) ||
+                !(rectangles.results ?? []).isEmpty || labels.keys.contains(where: {
+                    $0.contains("text") || $0.contains("document") || $0.contains("receipt") || $0.contains("handwrit")
+                }) {
                 let text = VNRecognizeTextRequest()
                 text.recognitionLevel = .accurate; text.usesLanguageCorrection = true
                 text.automaticallyDetectsLanguage = true; text.preferBackgroundProcessing = true
                 if let supported = try? text.supportedRecognitionLanguages() {
-                    let desired = ["en-US", "ja-JP", "zh-Hans"].filter { supported.contains($0) }
+                    let desired = ["ja-JP", "zh-Hans", "zh-Hant", "en-US"].filter { supported.contains($0) }
                     if !desired.isEmpty { text.recognitionLanguages = desired }
                 }
-                if (try? VNImageRequestHandler(cgImage: image, options: [:]).perform([text])) == nil { allRequestsSucceeded = false }
-                lines = (text.results ?? []).prefix(80).compactMap { $0.topCandidates(1).first?.string }
+                if (try? VNImageRequestHandler(cgImage: image, orientation: sample.orientation, options: [:]).perform([text])) == nil { allRequestsSucceeded = false }
+                lines = (text.results ?? []).prefix(160).compactMap { $0.topCandidates(1).first?.string }
             }
             let categories = UtilityClassificationPolicy.categories(lines: lines, textRegions: textRegions.count, coverage: Double(coverage),
                 pageRectangle: !(rectangles.results ?? []).isEmpty, labels: labels, hasQR: !(qr.results ?? []).isEmpty)
-            return (categories, allRequestsSucceeded && max(image.width, image.height) >= 384)
+            return (categories, allRequestsSucceeded && !sample.degraded)
         }
     }
     func scan(update: @escaping @Sendable (Update) -> Void,
@@ -480,6 +485,25 @@ private actor PhotoUtilityIndex {
                 changed = changed || !(state.records[id]?.labels.isEmpty ?? true) || state.records[id]?.cameraPhoto == true
                 state.records[id] = Record(modified: modified, captured: captured, labels: [])
             }
+            if state.records[id]?.analysisVersion != recognitionVersion && !deleted.contains(id) {
+                try await Task.sleep(for: .milliseconds(30))
+                let labels = try? await PhotoAnalysisGate.shared.perform { try await self.analyze(asset) }
+                try Task.checkCancellation()
+                if let labels, !deleted.contains(id) {
+                    let previousLabels = Set(state.records[id]?.labels ?? [])
+                    var newLabels = Set(labels.labels.map(\.rawValue))
+                    if !labels.complete { newLabels.formUnion(previousLabels) }
+                    state.records[id] = Record(modified: modified, captured: captured,
+                        labels: Array(newLabels), analysisVersion: labels.complete ? recognitionVersion : 0, cameraPhoto: state.records[id]?.cameraPhoto)
+                    if !labels.complete { unavailable = true }
+                    changed = changed || previousLabels != newLabels
+                    if !newLabels.subtracting(previousLabels).isDisjoint(with: [PhotoUtility.receipts.rawValue, PhotoUtility.qrCodes.rawValue]) {
+                        update(snapshot())
+                        changed = false
+                        saveSoon()
+                    }
+                } else { unavailable = true }
+            }
             if state.records[id]?.cameraPhoto == nil && !deleted.contains(id) {
                 try await Task.sleep(for: .milliseconds(20))
                 let camera: Bool?
@@ -491,22 +515,9 @@ private actor PhotoUtilityIndex {
                     state.records[id]?.cameraPhoto = camera
                 } else { unavailable = true }
             }
-            if state.records[id]?.analysisVersion != 2 && !deleted.contains(id) {
-                try await Task.sleep(for: .milliseconds(30))
-                let labels = try? await PhotoAnalysisGate.shared.perform { try await self.analyze(asset) }
-                try Task.checkCancellation()
-                if let labels, !deleted.contains(id) {
-                    let previousLabels = Set(state.records[id]?.labels ?? [])
-                    let newLabels = labels.labels.map(\.rawValue)
-                    state.records[id] = Record(modified: modified, captured: captured,
-                        labels: newLabels, analysisVersion: labels.complete ? 2 : 0, cameraPhoto: state.records[id]?.cameraPhoto)
-                    if !labels.complete { unavailable = true }
-                    changed = changed || previousLabels != Set(newLabels)
-                } else { unavailable = true }
-            }
             if unavailable { status.unavailable += 1 }
             status.checked = index + 1
-            if index % 8 == 0 || index + 1 == result.count {
+            if index < 8 || index % 8 == 0 || index + 1 == result.count {
                 lastProgress = status; progress(status)
                 if changed { update(snapshot()); changed = false; saveSoon() }
             }
@@ -662,8 +673,15 @@ private struct PhotoUtilityPage: View {
                 .frame(maxWidth: .infinity, alignment: .leading).padding(16)
             if kind.analyzesPhotos && index.running {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(L10n.text("Updating quietly…")).font(.caption).foregroundStyle(.secondary)
+                    if index.progress.total > 0 {
+                        ProgressView(value: Double(index.progress.checked), total: Double(index.progress.total))
+                            .progressViewStyle(.circular).controlSize(.small).tint(.mint)
+                        Text(L10n.text("Checked \(index.progress.checked) of \(index.progress.total) photos"))
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    } else {
+                        ProgressView().controlSize(.small)
+                        Text(L10n.text("Updating quietly…")).font(.caption).foregroundStyle(.secondary)
+                    }
                 }.padding(.horizontal, 16)
             }
             if kind.analyzesPhotos, !index.finished, let message = PhotoPreparationRuntime.pauseMessage {
@@ -877,15 +895,41 @@ private struct SimilarShotGroup: Identifiable {
 
 /// One local-only thumbnail request. Cancellation resumes the continuation once.
 private final class SimilarShotThumbnail: @unchecked Sendable {
+    struct Sample {
+        let pixels: CGImage
+        let orientation: CGImagePropertyOrientation
+        let degraded: Bool
+
+        init?(_ image: UIImage, degraded: Bool) {
+            guard let pixels = image.cgImage else { return nil }
+            self.pixels = pixels
+            self.degraded = degraded
+            switch image.imageOrientation {
+            case .up: orientation = .up
+            case .down: orientation = .down
+            case .left: orientation = .left
+            case .right: orientation = .right
+            case .upMirrored: orientation = .upMirrored
+            case .downMirrored: orientation = .downMirrored
+            case .leftMirrored: orientation = .leftMirrored
+            case .rightMirrored: orientation = .rightMirrored
+            @unknown default: orientation = .up
+            }
+        }
+    }
+
+    private var fallback: Sample?
     private let lock = NSLock()
-    private var continuation: CheckedContinuation<CGImage?, Error>?
+    private var continuation: CheckedContinuation<Sample?, Error>?
     private var request: PHImageRequestID?
     private var deadline: Task<Void, Never>?
     private var completed = false
     private var cancelled = false
 
-    func read(_ asset: PHAsset, targetSize: CGSize = CGSize(width: 224, height: 224)) async throws -> CGImage? {
-        try await withTaskCancellationHandler {
+    func read(_ asset: PHAsset, forRecognition: Bool = false) async throws -> Sample? {
+        let side: CGFloat = forRecognition ? 1600 : 224
+        let targetSize = CGSize(width: side, height: side)
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
                 if cancelled { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
@@ -902,17 +946,21 @@ private final class SimilarShotThumbnail: @unchecked Sendable {
                 if alreadyCompleted { timeout.cancel(); return }
                 let options = PHImageRequestOptions()
                 options.isNetworkAccessAllowed = false
-                options.deliveryMode = .fastFormat
-                options.resizeMode = .fast
+                options.deliveryMode = forRecognition ? .opportunistic : .fastFormat
+                options.resizeMode = forRecognition ? .exact : .fast
                 let id = PHImageManager.default().requestImage(for: asset,
                     targetSize: targetSize, contentMode: .aspectFit, options: options) { [self] image, info in
-                    // Fast/local requests may return a degraded image or a
-                    // cloud-only/error callback without a later full image.
-                    // Every terminal path must release the shared analysis gate.
-                    if let image = image?.cgImage { finish(image); return }
                     let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
                     let cloudOnly = (info?[PHImageResultIsInCloudKey] as? Bool) == true
                     let stopped = (info?[PHImageCancelledKey] as? Bool) == true || info?[PHImageErrorKey] != nil
+                    if let image, let sample = Sample(image, degraded: degraded) {
+                        if !forRecognition || !degraded { finish(sample); return }
+                        // A small preview is useful for positive matches only. Wait
+                        // for the final local image before accepting a negative.
+                        lock.lock()
+                        if !completed { fallback = sample }
+                        lock.unlock()
+                    }
                     if !degraded || cloudOnly || stopped { finish(nil) }
                 }
                 lock.lock(); request = id; let shouldCancel = completed || cancelled; lock.unlock()
@@ -920,16 +968,18 @@ private final class SimilarShotThumbnail: @unchecked Sendable {
             }
         } onCancel: { [self] in cancel() }
     }
-    private func finish(_ image: CGImage?) {
+    private func finish(_ image: Sample?) {
         lock.lock()
         guard !completed else { lock.unlock(); return }
         completed = true
         let continuation = self.continuation, request = self.request, deadline = self.deadline
         self.continuation = nil; self.deadline = nil
+        let result = image ?? fallback
+        fallback = nil
         lock.unlock()
         deadline?.cancel()
         if let request { PHImageManager.default().cancelImageRequest(request) }
-        continuation?.resume(returning: image)
+        continuation?.resume(returning: result)
     }
     private func cancel() {
         lock.lock(); cancelled = true
@@ -1133,7 +1183,7 @@ private actor SimilarShotScanner {
     }
 
     private func makeRecord(_ asset: PHAsset) async throws -> (Record, VNFeaturePrintObservation)? {
-        guard let image = try await SimilarShotThumbnail().read(asset), let hash = fingerprint(image) else { return nil }
+        guard let image = try await SimilarShotThumbnail().read(asset)?.pixels, let hash = fingerprint(image) else { return nil }
         try Task.checkCancellation()
         let request = VNGenerateImageFeaturePrintRequest()
         request.revision = VNGenerateImageFeaturePrintRequestRevision2

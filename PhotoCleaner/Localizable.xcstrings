@@ -7918,6 +7918,35 @@
         }
       }
     },
+    "Checked %@ of %@ photos": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checked %@ of %@ photos"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認済み %@ 枚 / 全 %@ 枚"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已检查 %@ 张，共 %@ 张"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "စစ်ပြီး %@ ပုံ / စုစုပေါင်း %@ ပုံ"
+          }
+        }
+      }
+    },
     "Updating quietly…": {
       "extractionState": "manual",
       "localizations": {

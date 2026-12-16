@@ -273,22 +273,30 @@ enum CameraPhotoPolicy {
 /// Conservative OCR/classifier evidence. Text is used transiently; only category
 /// identifiers are persisted. A low OCR confidence alone never means handwriting.
 enum UtilityClassificationPolicy {
+    // Count each price once, including currency after an integer and grouped thousands.
+    private static let pricePattern = try? NSRegularExpression(pattern:
+        #"(?:[¥￥$€£]|\b(?:jpy|usd|mmk|ks|cny))\s*\p{Nd}+(?:[.,]\p{Nd}+)*|\p{Nd}+(?:[.,]\p{Nd}+)*\s*(?:円|元|ကျပ်|jpy\b|usd\b|mmk\b|ks\b|cny\b)|\p{Nd}+[.,]\p{Nd}{2}(?!\p{Nd})"#)
+
     static func categories(lines: [String], textRegions: Int, coverage: Double,
                            pageRectangle: Bool, labels: [String: Float], hasQR: Bool) -> Set<PhotoUtility> {
         var result: Set<PhotoUtility> = hasQR ? [.qrCodes] : []
-        let text = lines.joined(separator: " ").lowercased()
-        let markers = ["subtotal", "total", "tax", "cash", "tender", "change", "合計", "税込", "税額", "小計", "支払", "合计", "总计", "税额", "စုစုပေါင်း"]
-        let strong = ["receipt", "invoice", "領収書", "レシート", "收据", "发票", "ပြေစာ"].contains { text.contains($0) }
-        let markerCount = markers.enumerated().filter { index, marker in
-            if index < 6 {
-                return text.range(of: "\\b" + NSRegularExpression.escapedPattern(for: marker) + "\\b", options: .regularExpression) != nil
-            }
-            return text.contains(marker)
-        }.count
-        let amountPattern = try? NSRegularExpression(pattern: #"[0-9]+[.,][0-9]{2}|[¥￥$€£]\s*[0-9]+"#)
-        let amounts = amountPattern?.numberOfMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) ?? 0
+        // Normalize full-width prices and OCR spaces such as "合 計" and "1,280 円".
+        let text = lines.joined(separator: " ").precomposedStringWithCompatibilityMapping.lowercased()
+        let compact = text.filter { !$0.isWhitespace }
+        let words = Set(text.split { !$0.isLetter }.map(String.init))
+        let strong = !words.isDisjoint(with: ["receipt", "invoice"]) ||
+            ["領収書", "領収証", "レシート", "收据", "收據", "发票", "發票", "ပြေစာ"].contains { compact.contains($0) }
+        let total = words.contains("total") ||
+            ["合計", "合计", "总计", "總計", "お会計", "စုစုပေါင်း"].contains { compact.contains($0) }
+        let english = words.intersection(["subtotal", "tax", "cash", "tender", "change", "vat", "paid"])
+        let other = ["税込", "税額", "消費税", "小計", "支払", "お預り", "お釣", "小计", "税额", "实付", "支付"]
+        let markers = english.count + other.filter { compact.contains($0) }.count + (total ? 1 : 0)
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        let amounts = pricePattern?.numberOfMatches(in: text, range: range) ?? 0
         let receipt = labels.contains { $0.key.contains("receipt") && $0.value >= 0.65 } ||
-            (strong && amounts >= 1) || (markerCount >= 2 && amounts >= 2)
+            (strong && amounts >= 1) || (markers >= 2 && amounts >= 2) ||
+            (total && markers >= 2 && amounts >= 1) ||
+            (total && amounts >= 2 && (pageRectangle || lines.count >= 4))
         let handwritten = labels.contains {
             ($0.key.contains("handwrit") || $0.key.contains("handwritten") || $0.key.contains("calligraphy")) && $0.value >= 0.45
         }

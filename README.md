@@ -717,7 +717,7 @@ Run `swift test` on macOS to exercise the model compilation and policy tests. Bu
 
 A normal shared pass requests an 896-pixel local preview. Smart-only backfills use 384 pixels. Opening QR Codes requests 1,600 pixels for upcoming unprocessed utility images. A text, screenshot or page candidate queues a separate 1,600-pixel accurate OCR check, which also retries missing QR detection. Tiny text and barcodes can escape preview detection. Existing completed records keep their versions. Pending text geometry is saved in the index and the queue is rebuilt from those flags after a restart. A previously completed library does not need a full recognition pass after this upgrade.
 
-Accurate text checks are interleaved with previews. Opening Receipts, Handwriting or Documents advances queued text work. Smart Albums, QR Codes and Camera Photos favor preview coverage. Idle charging at nominal thermal state increases the share of text checks. Photo viewing slows both workers. Dragging defers new recognition work until the interaction settles. iOS still determines available background time. A running Vision request can finish before yielding.
+Accurate text checks are interleaved with previews. Opening Receipts, Handwriting or Documents advances queued text work. Smart Albums, QR Codes and Camera Photos favor preview coverage. Photo viewing slows both workers. Dragging defers new recognition work until the interaction settles. iOS still determines available background time. A running Vision request can finish before yielding.
 
 Gallery and search requests use a separate actor from Vision. Batch results merge into affected lists, and loaded gallery items keep their relative order while new results arrive. Reopening restores normal capture or relevance order. Progress changes only update the status view. Recent activity writes a small protected history file. Older index-only history is read automatically on first use.
 
@@ -735,9 +735,9 @@ For device validation, compare the Xcode debug lines “Utilities finished” an
 
 ### Automatic and on-demand recognition
 
-On battery, the normal automatic pass prepares Smart Albums, Camera Photos and Similar Shots. Opening Receipts or Documents in Collection or Swipe enables shared document detection and OCR. QR Codes enables barcode detection and Handwriting enables handwriting classification. Leaving the advanced album pauses its outstanding work on battery. Results, manual corrections and pending text checks are retained. Other advanced categories can remain incomplete until opened or charged, including their contributions to search.
+Keepora prepares camera metadata first. After four seconds with no selected utility, it waits for gestures to settle and starts Similar Shots, followed by Smart Albums. These automatic image checks use one preview at a time while Keepora is active and the device is cool. Selecting a utility takes priority. At elevated temperatures, automatic recognition stops and selected checks slow down. Low Power Mode or serious thermal pressure pauses scanning.
 
-Charging or running on external power with a full battery enables all checks. When only advanced work remains, Keepora requests a background processing opportunity on external power. iOS controls grant timing, and Low Power Mode, thermal limits, permissions and unavailable local previews still apply. No preference switches or new permissions are required.
+Open Receipts or Documents for shared text recognition, QR Codes for barcodes, or Handwriting for handwriting classification. Leaving the album pauses that work. Connecting a charger never requests additional recognition. Background grants allow metadata preparation only. Saved results and pending text checks survive interruptions.
 
 The recognition cache stores per-photo completion flags separately from Smart Album progress. A legacy version 3 entry with no flags represents the former combined scanner. Pending text candidates are honored independently. Debug log flags are 0 for quick only, 1 for document and receipt recognition, 2 for QR codes, 4 for handwriting and 7 for all three checks.
 
@@ -751,8 +751,10 @@ The checked count excludes queued text checks. A separate count shows how many c
 
 In a debug build, filter the Xcode console for “Utilities” to compare wall time and average camera, thumbnail, Vision wait (gate), Vision execution and detailed text check times. Reports run every 250 previews and when a pass ends. Stage durations overlap and include some work on upcoming items. Compare the same library, power state and cache state on a physical device. Check a cold scan, an unchanged relaunch, and cancellation while changing albums.
 
-### Resuming after a power change
+### Checking scan interruptions
 
-Quick and advanced scans count different work. Keepora checks the saved local identifiers, modification dates and completed recognition flags against the current Photos library before showing a count. A completed photo needs no preview. A photo waiting only on text goes straight to the detailed queue. Edited or unavailable items can require another attempt. In-flight checks may be interrupted when power changes. The debug message “Utilities resumed” reports how many photos were reused and how many need previews or text checks.
+On a physical device, connect and disconnect power during text recognition. Confirm the active album stays selected and completed work survives leaving and reopening it. Check that opening Documents reuses receipt checks. Test automatic scanning after returning to the main screen, selecting another utility during idle preparation, and leaving the app while the phone is warm.
 
-For device validation, unplug during a charging scan, let the quick scan advance, then reconnect. Compare the advanced count with the previous advanced count. Repeat after editing one previously checked photo and after relaunch. Check small faces and distant subjects on the smaller quick preview. Document, receipt and QR preview sizes are unchanged.
+### Xcode localization settings
+
+Keepora uses runtime keys through Bundle. Both app target configurations disable string catalog symbol generation because distinct localized prompts can map to the same Swift identifier. Keep the catalog in the target resources so all four languages remain available.

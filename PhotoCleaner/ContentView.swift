@@ -122,7 +122,9 @@ private actor PhotoAnalysisGate {
         }
         try await waitForIdle()
         // Revalidate after waiting: read-ahead tasks can outlive their parent.
-        let delay = max(PhotoPreparationRuntime.pacing.delayMilliseconds, viewing.isEmpty ? 0 : 90)
+        let automatic = await MainActor.run { PhotoUtilitiesModel.shared.automaticRecognition }
+        let delay = max(PhotoPreparationRuntime.pacing.delayMilliseconds, viewing.isEmpty ? 0 : 90,
+                        automatic ? 120 : 0)
         if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
         try await waitForIdle()
         guard await MainActor.run(body: {
@@ -893,7 +895,8 @@ private actor PhotoUtilityIndex {
                 if Task.isCancelled { saveSoon() } else { flush() }
             }
         }
-        let capacity = PhotoPreparationRuntime.pacing.capacity(metadata: metadata)
+        let automatic = await MainActor.run { PhotoUtilitiesModel.shared.automaticRecognition }
+        let capacity = automatic ? 1 : PhotoPreparationRuntime.pacing.capacity(metadata: metadata)
         var pendingReads = ScanReadAhead<PreviewResult>(capacity: capacity)
         defer { pendingReads.cancel(); timings.report(checked: status.checked) }
         while true {
@@ -1106,6 +1109,59 @@ private final class PhotoUtilitiesModel: ObservableObject {
     private var showingSwipe = true
     private var foreground = false
     private(set) var demand: ScanDemand = .metadata
+    private var idleTask: Task<Void, Never>?
+    private var idleComplete = false
+    private var activeSource: SwipeUtilitySource? { showingSwipe ? swipeSource : page?.source }
+
+    private var idleEligible: Bool {
+        PhotoPreparationRuntime.pacing.allowsIdleRecognition(foreground: foreground, source: activeSource)
+    }
+    private var savedMetadata: PhotoPreparationProgress?
+
+    // Metadata comes first. Never start two recognition workers together or
+    // opt into OCR from a charger, a background grant or an inactive tab.
+    private func queueIdleWork() {
+        guard idleEligible, demand == .metadata, finished, !idleComplete, idleTask == nil else { return }
+        idleTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(4))
+                try await PhotoAnalysisGate.shared.waitForIdle()
+                try Task.checkCancellation()
+            } catch { return }
+            guard let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.idleTask = nil
+                    self.restoreMetadataProgress()
+                }
+            }
+            guard self.idleEligible, self.finished else { return }
+            self.savedMetadata = self.progress
+            self.demand = .similar
+            let similar = SimilarShotsModel.shared
+            similar.prepare()
+            await similar.waitForCurrentPass()
+            guard !Task.isCancelled, self.idleEligible, self.finished else { return }
+            self.demand = .smart
+            self.finished = false
+            self.prepare()
+            await self.task?.value
+            if !Task.isCancelled { self.idleComplete = self.finished && similar.finished }
+        }
+    }
+
+    // Idle recognition temporarily borrows the progress UI. A cancellation
+    // must not erase metadata completion or reuse a Smart Album retry count.
+    private func restoreMetadataProgress() {
+        demand = .metadata
+        if let savedMetadata {
+            progress = savedMetadata
+            finished = true
+            self.savedMetadata = nil
+        }
+    }
+
+    var automaticRecognition: Bool { idleTask != nil && demand != .metadata }
 
     func pageChanged(_ source: SwipeUtilitySource?, owner: UUID) {
         if let source { page = (owner, source) }
@@ -1125,9 +1181,15 @@ private final class PhotoUtilitiesModel: ObservableObject {
     }
 
     private func reconcile(start: Bool = true) {
-        let source = showingSwipe ? swipeSource : page?.source
-        let next = ScanDemand.current(foreground: foreground, source: source)
-        guard next != demand else { return }
+        let next = ScanDemand.current(foreground: foreground, source: activeSource)
+        if idleTask != nil {
+            if foreground && activeSource == nil { return }
+            pause()
+        }
+        guard next != demand else {
+            if start { queueIdleWork() }
+            return
+        }
         if demand == .similar { SimilarShotsModel.shared.pause() }
         demand = next
         // The worker checkpoints on cancellation. Its replacement waits for
@@ -1161,9 +1223,12 @@ private final class PhotoUtilitiesModel: ObservableObject {
         loaded = true; restoreTask = nil; apply(value)
     }
     func prepare(allowRetry: Bool = false) {
-        guard PhotoPreparationRuntime.canRun,
-              PhotoPreparationPolicy.shouldStart(running: task != nil, finished: finished, unavailable: progress.unavailable,
-                allowRetry: allowRetry, lastFinished: lastFinished, now: Date()) else { return }
+        guard PhotoPreparationRuntime.canRun else { return }
+        guard PhotoPreparationPolicy.shouldStart(running: task != nil, finished: finished, unavailable: progress.unavailable,
+                allowRetry: allowRetry, lastFinished: lastFinished, now: Date()) else {
+            queueIdleWork()
+            return
+        }
         finished = false; progress = PhotoPreparationProgress(); invalidatedDuringRun = false
         let id = UUID(); token = id; running = true
         let demand = self.demand
@@ -1187,12 +1252,15 @@ private final class PhotoUtilitiesModel: ObservableObject {
                 self.progress = completedProgress
                 self.apply(final); self.running = false; self.finished = !self.invalidatedDuringRun; self.invalidatedDuringRun = false; self.lastFinished = Date(); self.task = nil
                 LaunchDiagnostics.mark("Utility preparation finished")
+                self.queueIdleWork()
             } catch {
                 guard let self, self.token == id else { return }; self.running = false; self.task = nil
             }
         }
     }
     func invalidate() {
+        idleComplete = false
+        if idleTask != nil { pause(invalidate: true) }
         if task != nil { invalidatedDuringRun = true }
         else { finished = false }
     }
@@ -1203,6 +1271,13 @@ private final class PhotoUtilitiesModel: ObservableObject {
         await worker.flush()
     }
     func pause(invalidate: Bool = false) {
+        if let idleTask {
+            idleTask.cancel()
+            self.idleTask = nil
+            if demand == .similar { SimilarShotsModel.shared.pause() }
+            restoreMetadataProgress()
+        }
+        if invalidate { idleComplete = false }
         token = UUID()
         if let task { task.cancel(); stoppedTask = task }
         task = nil; running = false
@@ -2058,7 +2133,8 @@ private actor SimilarShotScanner {
         lastProgress = status; progress(status)
         // Start the next local thumbnail while comparing the current one.
         // Only the consumer advances the checkpoint and the comparison window.
-        var hashes = ScanReadAhead<UInt64?>(capacity: PhotoPreparationRuntime.pacing.capacity(metadata: false))
+        let automatic = await MainActor.run { PhotoUtilitiesModel.shared.automaticRecognition }
+        var hashes = ScanReadAhead<UInt64?>(capacity: automatic ? 1 : PhotoPreparationRuntime.pacing.capacity(metadata: false))
         defer { hashes.cancel() }
         for index in start..<total {
             try Task.checkCancellation()
@@ -2080,6 +2156,10 @@ private actor SimilarShotScanner {
             }
             var record: Record
             if let task = hashes.take(index) {
+                if automatic {
+                    do { try await Task.sleep(for: .milliseconds(45)) }
+                    catch { task.cancel(); throw error }
+                }
                 fingerprintReads += 1
                 let value = await withTaskCancellationHandler {
                     await task.value
@@ -2209,6 +2289,8 @@ private final class SimilarShotsModel: ObservableObject {
             return assets.count > 1 ? SimilarShotGroup(id: group.id, assets: assets) : nil
         }
     }
+    func waitForCurrentPass() async { await task?.value }
+
     func prepare(allowRetry: Bool = false) {
         guard PhotoUtilitiesModel.shared.demand == .similar, PhotoPreparationRuntime.canRun,
               PhotoPreparationPolicy.shouldStart(running: task != nil, finished: finished, unavailable: progress.unavailable,

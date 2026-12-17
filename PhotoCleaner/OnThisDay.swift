@@ -522,6 +522,9 @@ enum ScanPacing: Equatable {
     }
 
     var canRun: Bool { self == .normal || self == .reduced }
+    func allowsIdleRecognition(foreground: Bool, source: SwipeUtilitySource?) -> Bool {
+        self == .normal && foreground && source == nil
+    }
     var delayMilliseconds: Int { self == .reduced ? 200 : 0 }
     func capacity(metadata: Bool) -> Int { self == .normal ? (metadata ? 3 : 2) : 1 }
 }
@@ -639,7 +642,7 @@ struct ScanReadAhead<Value: Sendable> {
     }
 }
 
-/// Only the active album can opt into recognition. Power sources never grant it.
+/// Only the active album can opt into advanced recognition. Power sources never grant it.
 enum ScanDemand: Equatable, Sendable {
     case metadata, smart, similar, advanced(AdvancedChecks)
 

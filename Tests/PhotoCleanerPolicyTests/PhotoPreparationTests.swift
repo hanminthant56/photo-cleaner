@@ -3,6 +3,17 @@ import Foundation
 @testable import PhotoCleanerPolicies
 
 final class PhotoPreparationTests: XCTestCase {
+    func testAutomaticRecognitionYieldsToEveryVisibleUtilityAndThermalPressure() {
+        XCTAssertTrue(ScanPacing.normal.allowsIdleRecognition(foreground: true, source: nil))
+        XCTAssertFalse(ScanPacing.normal.allowsIdleRecognition(foreground: false, source: nil))
+        for state in [ScanPacing.reduced, .lowPower, .cooling] {
+            XCTAssertFalse(state.allowsIdleRecognition(foreground: true, source: nil))
+        }
+        for source in SwipeUtilitySource.all {
+            XCTAssertFalse(ScanPacing.normal.allowsIdleRecognition(foreground: true, source: source))
+        }
+    }
+
     func testPacingUsesThermalStateAndLowPowerMode() {
         for state in [ProcessInfo.ThermalState.nominal, .fair, .serious, .critical] {
             XCTAssertFalse(ScanPacing.current(lowPower: true, thermal: state).canRun)
